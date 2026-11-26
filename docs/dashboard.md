@@ -39,7 +39,7 @@ Tasks are grouped by repository (a task in several under one header naming them,
 
 ### Chats in the list
 
-Chats come first, in a section of their own, in the order they were made, whatever their repository: the same row as a task's (status, time in it, name, context), the chat's repository where a task has its branch. A chat shows the name you gave it, else the title of its Claude session (its id until it has one). `◔` after the name (the name dimmed) means its last day before autoclean closes it, `∞` that it is kept.
+Chats come first, in a section of their own, in the order they were made, whatever their repository: the same row as a task's (status, time in it, name, context), the chat's repository where a task has its branch. A chat shows the name you gave it, else the name of its session (Claude's title, or the `/name` you gave it in pi; its id until it has one). `◔` after the name (the name dimmed) means its last day before autoclean closes it, `∞` that it is kept.
 
 ### Shells in the list
 
@@ -103,9 +103,9 @@ nvim runs in the directory of what the pane shows (a member's worktree, a chat's
 
 ## Chats
 
-`c` makes a chat: pick its repository in the picker `n` uses (one repository), then what it starts from: `+ new chat`, or one of the repository's past Claude sessions (its title, its last prompt, how long ago), newest first, those a chat already holds left out; the filter matches titles and prompts. `enter` starts it and gives it the keyboard. No name is asked: the chat shows Claude's title until you name it. A session still open in a plain terminal would be written by two processes at once: open sessions from tam.
+`c` makes a chat: pick its repository in the picker `n` uses (one repository), then what it starts from: `+ new chat`, or one of the repository's past sessions of the configured agent (its name, its last prompt, how long ago), newest first, those a chat already holds left out; the filter matches names and prompts. `enter` starts it and gives it the keyboard. No name is asked: the chat shows its session's name until you name it. A session still open in a plain terminal would be written by two processes at once: open sessions from tam.
 
-On a chat: `enter` types into it, starting its agent first when none runs (in the chat's own session: resuming is never a step of its own, and `r`/`R` only say so), `f` and `shift-enter` start it too and attach, `d` closes it after you confirm (its agent stops and tam forgets it; nothing on disk changes and Claude keeps the session, so the chat can be made again from the repository's history), `p` keeps it (never closed for want of turns) or stops keeping it, `N` names it (an empty name goes back to Claude's title), and `x`, `v`, `s` and custom commands work as on a task. The pane of a chat in its last day says on its bottom border when it closes and that `p` keeps it; without an agent, the pane says how its last run ended, what `enter` will do and what it was last asked.
+On a chat: `enter` types into it, starting its agent first when none runs (in the chat's own session: resuming is never a step of its own, and `r`/`R` only say so), `f` and `shift-enter` start it too and attach, `d` closes it after you confirm (its agent stops and tam forgets it; nothing on disk changes and the agent keeps the session, so the chat can be made again from the repository's history), `p` keeps it (never closed for want of turns) or stops keeping it, `N` names it (an empty name goes back to its session's name), and `x`, `v`, `s` and custom commands work as on a task. The pane of a chat in its last day says on its bottom border when it closes and that `p` keeps it; without an agent, the pane says how its last run ended, what `enter` will do and what it was last asked.
 
 ## Shells
 

@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity, Phases};
 
 use super::app::{App, Mode, Purpose};
-use super::{keys, Action};
+use super::Action;
 
 /// A redraw that took this long is logged (`tui.slow`).
 const SLOW: Duration = Duration::from_millis(200);
@@ -330,11 +330,20 @@ fn typed_into_prompt(mode: &str, key: &KeyEvent) -> bool {
 
 /// How the log names a key: `j`, `G`, `enter`, `shift-enter`, `ctrl-]`.
 pub fn key_name(key: &KeyEvent) -> String {
-    if keys::is_leave(*key) {
-        return "ctrl-]".into();
-    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // Without the kitty protocol crossterm reads the bytes 0x1c to 0x1f as
+    // ctrl-4 to ctrl-7: named as the keys that send them (ctrl-] is 0x1d).
+    let code = match key.code {
+        KeyCode::Char(c @ '4'..='7') if ctrl => KeyCode::Char(match c {
+            '4' => '\\',
+            '5' => ']',
+            '6' => '^',
+            _ => '_',
+        }),
+        code => code,
+    };
     let mut name = String::new();
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    if ctrl {
         name.push_str("ctrl-");
     }
     if key.modifiers.contains(KeyModifiers::ALT) {
@@ -344,7 +353,7 @@ pub fn key_name(key: &KeyEvent) -> String {
     if key.modifiers.contains(KeyModifiers::SHIFT) && !matches!(key.code, KeyCode::Char(_)) {
         name.push_str("shift-");
     }
-    match key.code {
+    match code {
         KeyCode::Char(' ') => name.push_str("space"),
         KeyCode::Char(c) => name.push(c),
         KeyCode::Enter => name.push_str("enter"),
@@ -626,6 +635,10 @@ mod tests {
         assert_eq!(
             key_name(&key(KeyCode::Char('5'), KeyModifiers::CONTROL)),
             "ctrl-]"
+        );
+        assert_eq!(
+            key_name(&key(KeyCode::Char('4'), KeyModifiers::CONTROL)),
+            "ctrl-\\"
         );
         assert_eq!(
             key_name(&key(KeyCode::Char('u'), KeyModifiers::CONTROL)),

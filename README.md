@@ -95,7 +95,7 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | Key | Action |
 |---|---|
 | `j` / `k` | Move through the list |
-| `enter` | Type into the agent shown in the pane (`ctrl-]` gives the keyboard back) |
+| `enter` | Type into the agent shown in the pane (`ctrl-]` gives the keyboard back; [another key](docs/configuration.md#the-leave-key)) |
 | `f` | Attach full screen (`ctrl-]` comes back) |
 | `a` | Answer what the agent asks: a permission, a plan, a question |
 | `n` | New task, in one or several repositories |

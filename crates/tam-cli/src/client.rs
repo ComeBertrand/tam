@@ -18,8 +18,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep_until, Duration, Instant};
 
 use crate::script::{self, ErrorKind};
-
-const DETACH_KEY: u8 = 0x1d; // ctrl-]
+use crate::tui::keys::LeaveKey;
 
 /// Minimum spacing between two PTY resizes sent while attached. Dragging a
 /// window edge fires a burst of SIGWINCH; this coalesces it into a few
@@ -413,16 +412,22 @@ impl Client {
     }
 
     /// Attach to an agent from the CLI: enter raw mode, relay, restore on exit.
-    /// `label` names it in the detach message.
+    /// `label` names it in the detach message. The leave key (`[tui]
+    /// leave_key`) detaches.
     pub async fn attach(self, id: &str, label: &str) -> Result<()> {
         anyhow::ensure!(
             std::io::stdin().is_terminal(),
             "cannot attach: stdin is not a terminal"
         );
+        let leave = crate::config::load_config()
+            .context("cannot read tam's config")?
+            .leave_key;
 
         let original = enter_raw_mode()?;
         let (cols, rows) = terminal_size();
-        let result = self.attach_relay(id, cols, rows, terminal_size).await;
+        let result = self
+            .attach_relay(id, cols, rows, leave, terminal_size)
+            .await;
         restore_terminal(&original);
         reset_terminal_state();
         eprintln!("[detached from {}]", label);
@@ -431,7 +436,7 @@ impl Client {
 
     /// Attach handshake + raw byte relay. Does NOT change terminal mode —
     /// caller is responsible for raw mode and cleanup.
-    /// Returns when the user detaches (ctrl-]) or the connection closes.
+    /// Returns when the user detaches (`leave`) or the connection closes.
     ///
     /// `cols`/`rows` size the agent's PTY on attach. When the local terminal
     /// is resized, `on_resize` is called to redraw any caller chrome and
@@ -441,6 +446,7 @@ impl Client {
         id: &str,
         cols: u16,
         rows: u16,
+        leave: LeaveKey,
         on_resize: impl FnMut() -> (u16, u16),
     ) -> Result<()> {
         // Before Attach, so a tty failure doesn't abort an established attach.
@@ -466,17 +472,18 @@ impl Client {
             }
         }
 
-        self.raw_relay(id, &tty, winch, on_resize).await
+        self.raw_relay(id, &tty, winch, leave, on_resize).await
     }
 
     /// Bidirectional relay: stdin→socket, socket→stdout.
-    /// Intercepts the detach key (ctrl-]) to break out, and forwards local
+    /// Intercepts the leave key to break out, and forwards local
     /// terminal resizes to the agent's PTY.
     async fn raw_relay(
         &mut self,
         id: &str,
         tty: &AsyncFd<std::fs::File>,
         mut winch: tokio::signal::unix::Signal,
+        leave: LeaveKey,
         mut on_resize: impl FnMut() -> (u16, u16),
     ) -> Result<()> {
         let mut stdout = tokio::io::stdout();
@@ -508,13 +515,13 @@ impl Client {
                         0 => break,
                         n => &tty_buf[..n],
                     };
-                    if let Some(pos) = data.iter().position(|&b| b == DETACH_KEY) {
-                        if pos > 0 {
-                            self.writer.write_all(&data[..pos]).await?;
-                        }
+                    let (typed, detach) = until_leave(data, leave);
+                    if !typed.is_empty() {
+                        self.writer.write_all(typed).await?;
+                    }
+                    if detach {
                         break;
                     }
-                    self.writer.write_all(data).await?;
                 }
                 // Agent output → terminal (filtered)
                 result = self.reader.read(&mut socket_buf) => {
@@ -936,6 +943,16 @@ impl KbdProtoFilter {
     }
 }
 
+/// What an attach relays of `data`, read from the terminal, and whether the
+/// leave key is in it: the bytes before it go to the agent, those after it
+/// nowhere.
+fn until_leave(data: &[u8], leave: LeaveKey) -> (&[u8], bool) {
+    match data.iter().position(|&b| b == leave.byte()) {
+        Some(pos) => (&data[..pos], true),
+        None => (data, false),
+    }
+}
+
 /// Reopen stdin's terminal as a fresh, non-blocking file description.
 ///
 /// Reading through tokio's `stdin()` would park a blocking-pool thread in
@@ -1029,6 +1046,20 @@ pub(crate) fn reset_terminal_state() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attach_leaves_on_its_leave_key_and_relays_what_came_before() {
+        let bracket = LeaveKey::default();
+        assert_eq!(until_leave(b"ls\r", bracket), (&b"ls\r"[..], false));
+        assert_eq!(until_leave(b"ab\x1dcd", bracket), (&b"ab"[..], true));
+        assert_eq!(until_leave(b"\x1d", bracket), (&b""[..], true));
+        // Another leave key: ctrl-] is the agent's (nvim's jump to tag).
+        let o = LeaveKey::parse("ctrl-o").unwrap();
+        assert_eq!(until_leave(b"\x1d", o), (&b"\x1d"[..], false));
+        assert_eq!(until_leave(b"x\x0fy", o), (&b"x"[..], true));
+        // An arrow key holds no leave key.
+        assert_eq!(until_leave(b"\x1b[A", o), (&b"\x1b[A"[..], false));
+    }
 
     #[test]
     fn a_request_the_daemon_does_not_know_says_to_restart_it() {

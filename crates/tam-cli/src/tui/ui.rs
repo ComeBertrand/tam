@@ -323,7 +323,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::raw(":close"),
             ],
             Mode::Terminal { ref agent } => vec![
-                Span::styled(" ctrl-]", Style::new().bold()),
+                Span::styled(format!(" {}", app.leave.name()), Style::new().bold()),
                 Span::raw(":back to the list  "),
                 Span::raw(match app.shells.iter().any(|s| s.id == *agent) {
                     true => "every other key goes to the shell",
@@ -337,7 +337,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::raw(":oldest/live  "),
                 Span::styled("enter", Style::new().bold()),
                 Span::raw(":type  "),
-                Span::styled("ctrl-]", Style::new().bold()),
+                Span::styled(app.leave.name(), Style::new().bold()),
                 Span::raw(":back to the list"),
             ],
             Mode::Answer(ref dialog) => {
@@ -605,9 +605,10 @@ fn render_pane(frame: &mut Frame, area: Rect, app: &App, peek: &mut Peek) {
         })
         .border_style(Style::new().fg(if keyboard { color } else { t.subtle }))
         .title(Line::styled(title, Style::new().fg(color).bold()));
+    let leave = app.leave.name();
     let chip = match app.mode {
-        Mode::Terminal { .. } => Some(" typing · ctrl-] back to the list "),
-        Mode::Scroll { .. } => Some(" scrolling · j/k · ctrl-] back to the list "),
+        Mode::Terminal { .. } => Some(format!(" typing · {leave} back to the list ")),
+        Mode::Scroll { .. } => Some(format!(" scrolling · j/k · {leave} back to the list ")),
         _ => None,
     };
     if let Some(chip) = chip {
@@ -1215,7 +1216,7 @@ fn item_help(app: &App) -> Vec<(String, String)> {
     };
     let mut keys = vec![
         entry("j/k ↑/↓", "select"),
-        entry("enter", "type (ctrl-] back)"),
+        entry("enter", &format!("type ({} back)", app.leave.name())),
         entry("f", "full screen (⇧enter)"),
         entry("r/R", "run (R: new session)"),
         yielding('x', "stop / close a shell"),
@@ -3795,6 +3796,35 @@ mod tests {
         let s = screen(&mut app, 50, 20);
         show("help 50x20", &s);
         assert!(s.contains("type (ctrl-] back)"), "{s}");
+    }
+
+    #[test]
+    fn the_hints_name_the_leave_key() {
+        let mut app = shell_dashboard();
+        app.leave = crate::tui::keys::LeaveKey::parse("ctrl-o").unwrap();
+        select_shell(&mut app, "sh-0000000b");
+        app.peek = agent_screen("sh-0000000b", &["$ nvim"]);
+        app.mode = Mode::Terminal {
+            agent: "sh-0000000b".into(),
+        };
+        let s = screen(&mut app, 120, 40);
+        show("typing, ctrl-o", &s);
+        assert!(s.contains("typing · ctrl-o back to the list"), "{s}");
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("ctrl-o:back to the list"), "{footer}");
+        app.mode = Mode::Scroll {
+            agent: "sh-0000000b".into(),
+        };
+        let s = screen(&mut app, 120, 40);
+        assert!(
+            s.contains("scrolling · j/k · ctrl-o back to the list"),
+            "{s}"
+        );
+        assert!(s.lines().last().unwrap().contains("ctrl-o:back"), "{s}");
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 120, 40);
+        assert!(s.contains("type (ctrl-o back)"), "{s}");
+        assert!(!s.contains("ctrl-]"), "{s}");
     }
 
     /// The screen, and where the terminal's cursor is (when shown).

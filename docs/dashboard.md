@@ -76,7 +76,7 @@ The footer shows the keys that fit.
 
 The pane, always shown, is the selected agent's screen, which takes the pane's size.
 
-The pane is the terminal of the selected task's (or chat's) agent, or of the selected shell, as it is right now. `enter` gives it the keyboard: every key goes to the agent, the dashboard's own keys too (`q`, `d`…), a paste arrives as one paste, `shift-enter` or `alt-enter` is a new line in the agent's prompt, and the pane's border says so until `ctrl-]` (or a click in the list) gives the keyboard back. While you type to an agent, tam sends no notification about it. If the agent exits meanwhile, the keys you were still typing are dropped, not run as dashboard keys. `f` attaches on the whole screen instead, as `tam attach` does. Its bottom border keeps what the terminal may no longer show: why its turn failed, what auto mode refused, and messages still waiting for the agent. Without an agent there is no terminal, and the pane says instead how the last run ended or what is wrong with the worktree, the branch against the default branch with its diff stat, and the latest messages. In a task with several members it shows the one that needs you; `←`/`→` show another, and the member keys (`enter`, `f`, `x`, `r`, `R`, `a`, `!`) act on the member shown. From 136 columns the pane is beside the list (wide enough for an agent's 80-column screen), else below it.
+The pane is the terminal of the selected task's (or chat's) agent, or of the selected shell, as it is right now. `enter` gives it the keyboard: every key goes to the agent, the dashboard's own keys too (`q`, `d`…), a paste arrives as one paste, `shift-enter` or `alt-enter` is a new line in the agent's prompt, and the pane's border says so until `ctrl-]` (or a click in the list) gives the keyboard back. `ctrl-]` is the leave key: `[tui] leave_key` sets another one, for an AZERTY keyboard or a program that needs `ctrl-]` (see [Configuration](configuration.md#the-leave-key)); the hints name the one set. While you type to an agent, tam sends no notification about it. If the agent exits meanwhile, the keys you were still typing are dropped, not run as dashboard keys. `f` attaches on the whole screen instead, as `tam attach` does. Its bottom border keeps what the terminal may no longer show: why its turn failed, what auto mode refused, and messages still waiting for the agent. Without an agent there is no terminal, and the pane says instead how the last run ended or what is wrong with the worktree, the branch against the default branch with its diff stat, and the latest messages. In a task with several members it shows the one that needs you; `←`/`→` show another, and the member keys (`enter`, `f`, `x`, `r`, `R`, `a`, `!`) act on the member shown. From 136 columns the pane is beside the list (wide enough for an agent's 80-column screen), else below it.
 
 ### Scrolling
 
@@ -87,7 +87,7 @@ The pane is the terminal of the selected task's (or chat's) agent, or of the sel
 | `j` / `k` | A line at a time |
 | `g` / `G` | To the oldest line, and back to live |
 | `enter` | Type into the agent, at the live screen |
-| `ctrl-]` | Back to the list, on the live screen |
+| `ctrl-]` | Back to the list, on the live screen (or the [leave key](configuration.md#the-leave-key) set) |
 
 The wheel over the pane scrolls too, `Home` goes to the oldest line, `End` back to live.
 

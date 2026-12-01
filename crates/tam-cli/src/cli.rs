@@ -508,7 +508,8 @@ pub enum Commands {
     /// checkout, then attach
     ///
     /// Your $SHELL, run by the daemon in your environment, through [spawn]
-    /// wrapper: it keeps running once you detach (ctrl-]), until it exits
+    /// wrapper: it keeps running once you detach (ctrl-], or [tui]
+    /// leave_key), until it exits
     /// or tam stop closes it; dropping its task closes it too. It is named
     /// by its id (tam attach ID, tam stop ID), and tam ps lists it.
     Shell {

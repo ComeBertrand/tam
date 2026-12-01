@@ -5,12 +5,83 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const ESC: u8 = 0x1b;
 
-/// The key that gives the keyboard back to the task list: ctrl-], as when
-/// attached. (Without the kitty protocol crossterm reads its byte, 0x1d, as
-/// ctrl-5.)
-pub fn is_leave(key: KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
+/// The key that gives the keyboard back: from the pane to the task list,
+/// and out of an attach (`[tui] leave_key`, ctrl-] by default). A control
+/// character: an attach relays the terminal's bytes as they come and finds
+/// it among them, as one byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaveKey(u8);
+
+impl Default for LeaveKey {
+    fn default() -> Self {
+        Self(0x1d)
+    }
+}
+
+impl LeaveKey {
+    /// `ctrl-<key>` (or `ctrl+<key>`): a letter, `space`, `\` or `]`, keys
+    /// typed without shift (with the kitty protocol a shifted one comes as
+    /// its unshifted key: ctrl-_ as ctrl-shift-minus, on a US keyboard).
+    /// Refused: the control characters that also come from other keys,
+    /// escape sequences or pastes, which would leave an attach in their
+    /// midst (see [`LeaveKey::refused`]).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        let lower = name.trim().to_ascii_lowercase();
+        let key = lower
+            .strip_prefix("ctrl-")
+            .or_else(|| lower.strip_prefix("ctrl+"))
+            .ok_or_else(|| format!("'{name}' is not ctrl-<key> (e.g. ctrl-] or ctrl-o)"))?;
+        let mut chars = key.chars();
+        let c = match (key, chars.next(), chars.next()) {
+            ("space", _, _) => ' ',
+            (_, Some(c @ ('a'..='z' | '[' | '\\' | ']')), None) => c,
+            _ => {
+                return Err(format!(
+                    "'{name}': the key after ctrl- is a letter, space, \\ or ]"
+                ))
+            }
+        };
+        let leave = Self(control(c).expect("a control character"));
+        match leave.refused() {
+            Some(why) => Err(format!("'{name}' {why}: pick another")),
+            None => Ok(leave),
+        }
+    }
+
+    /// Why this key cannot be the leave key: an attach would leave when
+    /// its byte comes otherwise.
+    fn refused(self) -> Option<&'static str> {
+        Some(match self.0 {
+            0x1b => "is esc, which begins the bytes of the arrows and other keys",
+            0x07 => "ends the answers terminals send to programs' queries",
+            0x08 => "is backspace in some terminals",
+            0x09 => "is tab",
+            0x0a | 0x0d => "is a line end, which enter and pastes send",
+            _ => return None,
+        })
+    }
+
+    /// The byte an attach finds.
+    pub fn byte(self) -> u8 {
+        self.0
+    }
+
+    /// How hints name it: `ctrl-]`, `ctrl-o`, `ctrl-space`.
+    pub fn name(self) -> String {
+        match self.0 {
+            0 => "ctrl-space".into(),
+            byte @ 1..=26 => format!("ctrl-{}", char::from(b'a' + byte - 1)),
+            byte => format!("ctrl-{}", char::from(byte + 0x40)),
+        }
+    }
+
+    /// `key` is this one, however the terminal reports it: without the
+    /// kitty protocol crossterm reads 0x1d as ctrl-5 and 0x00 as
+    /// ctrl-space. Shift or alt held too: an attach finds the same byte.
+    pub fn matches(self, key: KeyEvent) -> bool {
+        key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char(c) if control(c) == Some(self.0))
+    }
 }
 
 /// The bytes of `key`, as xterm sends them; `None` for a key a terminal has
@@ -159,13 +230,57 @@ mod tests {
     #[test]
     fn ctrl_bracket_leaves_however_the_terminal_reports_it() {
         let ctrl = KeyModifiers::CONTROL;
-        assert!(is_leave(key(KeyCode::Char(']'), ctrl)));
-        assert!(is_leave(key(KeyCode::Char('5'), ctrl)));
-        assert!(!is_leave(key(KeyCode::Char(']'), KeyModifiers::NONE)));
-        assert!(!is_leave(key(KeyCode::Char('c'), ctrl)));
+        let leave = LeaveKey::default();
+        assert!(leave.matches(key(KeyCode::Char(']'), ctrl)));
+        assert!(leave.matches(key(KeyCode::Char('5'), ctrl)));
+        assert!(!leave.matches(key(KeyCode::Char(']'), KeyModifiers::NONE)));
+        assert!(!leave.matches(key(KeyCode::Char('c'), ctrl)));
+        assert_eq!((leave.byte(), leave.name().as_str()), (0x1d, "ctrl-]"));
         // The other control bytes crossterm reads as digits go back as bytes.
         assert_eq!(bytes(KeyCode::Char('4'), ctrl), [0x1c]);
         assert_eq!(bytes(KeyCode::Char('7'), ctrl), [0x1f]);
+    }
+
+    #[test]
+    fn the_leave_key_is_a_control_character_that_comes_from_no_other_key() {
+        let ctrl = KeyModifiers::CONTROL;
+        let o = LeaveKey::parse("ctrl-o").unwrap();
+        assert_eq!((o.byte(), o.name().as_str()), (0x0f, "ctrl-o"));
+        assert_eq!(LeaveKey::parse(" Ctrl+O ").unwrap(), o);
+        assert!(o.matches(key(KeyCode::Char('o'), ctrl)));
+        // The kitty protocol tells shift apart; an attach gets one byte.
+        assert!(o.matches(key(KeyCode::Char('O'), ctrl | KeyModifiers::SHIFT)));
+        assert!(o.matches(key(KeyCode::Char('o'), ctrl | KeyModifiers::ALT)));
+        assert!(!o.matches(key(KeyCode::Char('o'), KeyModifiers::NONE)));
+        assert!(!o.matches(key(KeyCode::Char(']'), ctrl)));
+        // Named as parsed, matched as the kitty protocol reports it and as
+        // crossterm reads its byte without.
+        for (name, byte, read) in [
+            ("ctrl-space", 0x00, ' '),
+            ("ctrl-\\", 0x1c, '4'),
+            ("ctrl-]", 0x1d, '5'),
+            ("ctrl-a", 0x01, 'a'),
+            ("ctrl-z", 0x1a, 'z'),
+        ] {
+            let leave = LeaveKey::parse(name).unwrap();
+            assert_eq!((leave.byte(), leave.name().as_str()), (byte, name));
+            assert!(leave.matches(key(KeyCode::Char(read), ctrl)), "{name}");
+            let typed = name.strip_prefix("ctrl-").unwrap().replace("space", " ");
+            let typed = key(KeyCode::Char(typed.chars().next().unwrap()), ctrl);
+            assert!(leave.matches(typed), "{name}");
+        }
+        // Their bytes come from other keys, escape sequences or pastes.
+        for name in ["ctrl-[", "ctrl-g", "ctrl-h", "ctrl-i", "ctrl-j", "ctrl-m"] {
+            let refused = LeaveKey::parse(name).unwrap_err();
+            assert!(refused.contains("pick another"), "{name}: {refused}");
+        }
+        // Shifted: the kitty protocol reports ctrl-_ as ctrl-shift-minus.
+        for name in [
+            "o", "alt-o", "ctrl-", "ctrl-1", "ctrl-é", "ctrl-oo", "ctrl-?", "ctrl-_", "ctrl-^",
+            "ctrl-@",
+        ] {
+            assert!(LeaveKey::parse(name).is_err(), "{name}");
+        }
     }
 
     #[test]

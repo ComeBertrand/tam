@@ -36,6 +36,7 @@ keep_days = 30                          # its files older than this are removed 
 theme = "dark"                          # 24-bit palette; "unicorn": brighter, with rainbows; "ansi": the terminal's 16 colours. Default: dark when COLORTERM says truecolor
 animate = true                          # unicorn: the rainbows move (the logo, the selection's bar, the spinners, the rules, the pane's border)
 leave_key = "ctrl-]"                    # gives the keyboard back: from the pane to the list, out of an attach (default)
+scroll_mode = "standard"                # v scrolls the pane (default); "nvim": v opens the agent's text in nvim, in the pane
 
 [[tui.commands]]                        # on the selected task's focused member, or the selected chat
 name = "open in editor"
@@ -55,6 +56,10 @@ A custom command's key is a single character the dashboard does not use: a confi
 ### The leave key
 
 `leave_key` is the key that gives the keyboard back: from the dashboard's pane to its list, and out of an attach (`f`, `tam attach`, `tam new`…). It is `ctrl-]` unless set; set another one when `]` is hard to type (on an AZERTY keyboard) or when a program you type into needs `ctrl-]` (vim's jump to a tag). It is `ctrl-` and a letter, `space`, `\` or `]` (keys typed without shift): an attach finds it among the bytes the terminal sends, so `ctrl-[` (esc, which begins the arrows' bytes), `ctrl-g`, `ctrl-h`, `ctrl-i` (tab), `ctrl-j` and `ctrl-m` (line ends, which pastes hold) are refused. The pane never gets it; anywhere else in the dashboard it is `esc` (it closes a dialog or a prompt, and in the list does nothing).
+
+### Scroll mode
+
+`scroll_mode` says what `v` does in the dashboard. `"standard"` (the default) scrolls the pane through the agent's history: `j`/`k` a line, `ctrl-b`/`ctrl-f` a page, `g`/`G` to the oldest line and back to live, the mouse dragged over it to copy. `"nvim"` opens a copy of the agent's text (its history, then its screen) in nvim, inside the pane, read-only and with your nvim config: motions, search, visual mode, yanks through your `clipboard` option; `:q` or the leave key come back to the list. nvim must be on the `PATH` the dashboard runs with. Any other value refuses the config, as an unknown `theme` does. See [Reading in nvim](dashboard.md#reading-in-nvim).
 
 ### Brief patterns
 

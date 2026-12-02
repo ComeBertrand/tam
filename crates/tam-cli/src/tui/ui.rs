@@ -8,12 +8,15 @@ use ratatui::Frame;
 use tam_proto::{AgentDetail, AgentState};
 
 use crate::chat::{time_left, Closes};
+use crate::config::ScrollMode;
 use crate::task::TaskStatus;
 
 use super::app::{
     App, Focused, MemberChoice, Mode, Order, PickerState, Purpose, SessionPicker, NEW_SESSION,
 };
+use super::editor::Editor;
 use super::input::TextInput;
+use super::keys::LeaveKey;
 use super::peek::{Peek, ScreenView};
 use super::{answer, fuzzy, table, theme, triage};
 
@@ -47,19 +50,24 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.hits.pane = pane;
     if pane.is_none() {
         app.peek.area = Rect::default();
+        if let Some(editor) = &mut app.editor {
+            editor.view.area = Rect::default();
+        }
     }
     if let Some(pane) = pane {
         // Out of the app while drawn: the pane reads the rest of it.
         let mut peek = std::mem::take(&mut app.peek);
-        render_pane(frame, pane, app, &mut peek);
+        let mut editor = app.editor.take();
+        render_pane(frame, pane, app, &mut peek, editor.as_mut());
         app.peek = peek;
+        app.editor = editor;
     }
     render_footer(frame, footer_area, app);
 
     // Overlay popups, over a dimmed dashboard
     if !matches!(
         app.mode,
-        Mode::Normal | Mode::Terminal { .. } | Mode::Scroll { .. }
+        Mode::Normal | Mode::Terminal { .. } | Mode::Scroll { .. } | Mode::Editor { .. }
     ) {
         let dim = Style::reset().fg(theme::get().muted);
         // Not the footer: it has the dialog's keys.
@@ -78,6 +86,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Normal
         | Mode::Terminal { .. }
         | Mode::Scroll { .. }
+        | Mode::Editor { .. }
         | Mode::PickProject(..)
         | Mode::PickSession(_)
         | Mode::Answer(_) => {}
@@ -349,15 +358,24 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                     false => "every other key goes to the agent",
                 }),
             ],
-            Mode::Scroll { .. } => vec![
-                Span::styled(" j/k", Style::new().bold()),
-                Span::raw(":line down/up  "),
-                Span::styled("g/G", Style::new().bold()),
-                Span::raw(":oldest/live  "),
-                Span::styled("enter", Style::new().bold()),
-                Span::raw(":type  "),
-                Span::styled(app.leave.name(), Style::new().bold()),
-                Span::raw(":back to the list"),
+            Mode::Scroll { .. } => {
+                let leave = app.leave.name();
+                let (pages, what) = page_keys(app.leave);
+                let hints = vec![
+                    ("j/k", "line down/up".into(), 1),
+                    (pages, what.into(), 1),
+                    ("g/G", "oldest/live".into(), 2),
+                    ("enter", "type".into(), 2),
+                    (leave.as_str(), "back to the list".into(), 0),
+                ];
+                frame.render_widget(fit_hints(hints, area.width).fg(t.muted), area);
+                return;
+            }
+            Mode::Editor { .. } => vec![
+                Span::styled(format!(" {}", app.leave.name()), Style::new().bold()),
+                Span::raw(":back to the list  "),
+                Span::styled(":q", Style::new().bold()),
+                Span::raw(" in nvim too  every other key is nvim's"),
             ],
             Mode::Answer(ref dialog) => {
                 let mut hints = vec![Span::raw(" ")];
@@ -428,6 +446,16 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
 /// matters (0 most: kept when the footer cannot show them all).
 type Hint<'a> = (&'a str, String, u8);
 
+/// The page keys of scroll mode (ctrl-b/ctrl-f), as the hints name them,
+/// and what they do: the leave key is not one of them when set to one.
+fn page_keys(leave: LeaveKey) -> (&'static str, &'static str) {
+    match leave.byte() {
+        0x02 => ("ctrl-f", "page down"),
+        0x06 => ("ctrl-b", "page up"),
+        _ => ("ctrl-b/f", "page up/down"),
+    }
+}
+
 /// The list's keys, for the selection.
 fn normal_hints(app: &App) -> Vec<Hint<'_>> {
     let selected = app.selected_task();
@@ -437,12 +465,8 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
     let has_agent = agent.is_some();
     // An agent's terminal, or a shell's.
     let terminal = has_agent || shell.is_some();
-    let asks = agent.is_some_and(|a| a.detail.ask.is_some());
     let free = |key: char| app.key_taken(key).is_none();
     let mut hints = Vec::new();
-    if asks {
-        hints.push(("a", "answer".into(), 0));
-    }
     if terminal {
         hints.push(("enter", "type".into(), 0));
         hints.push(("f", "full screen".into(), 3));
@@ -475,7 +499,11 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
             hints.push(("h/l", "member".into(), 1));
         }
         if terminal && free('v') {
-            hints.push(("v", "scroll".into(), 3));
+            let v = match app.scroll_mode {
+                ScrollMode::Standard => "scroll",
+                ScrollMode::Nvim => "nvim",
+            };
+            hints.push(("v", v.into(), 3));
         }
         if peek.from.is_some() {
             hints.push(("end", "live".into(), 1));
@@ -590,8 +618,15 @@ pub(super) fn first_line(s: &str) -> &str {
 /// branch (a member's) and its messages (see `triage`). The bottom border
 /// says what the screen may no longer show: why its turn failed, what auto
 /// mode refused, messages waiting for the agent, and when a chat in its
-/// last day closes.
-fn render_pane(frame: &mut Frame, area: Rect, app: &App, peek: &mut Peek) {
+/// last day closes. With nvim open on its text (`editor`), nvim's screen.
+fn render_pane(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    peek: &mut Peek,
+    editor: Option<&mut Editor>,
+) {
+    let editor = editor.filter(|_| matches!(app.mode, Mode::Editor { .. }));
     let focused = app.focused();
     let mut label = focused.map_or_else(|| "—".to_string(), |f| f.label());
     // A shell: what it is doing too.
@@ -601,18 +636,20 @@ fn render_pane(frame: &mut Frame, area: Rect, app: &App, peek: &mut Peek) {
     let agent = focused.and_then(|f| f.agent());
 
     let title = match peek.scrolled_back() {
+        _ if editor.is_some() => format!(" {label} · a copy in nvim "),
         Some(0) => format!(" {label} · scrolled back "),
         Some(1) => format!(" {label} · 1 line into history "),
         Some(n) => format!(" {label} · {n} lines into history "),
         None => format!(" {label} "),
     };
     let t = theme::get();
-    // The pane has the keyboard (typed into, or scrolled): its border says
-    // so. Scrolling (`v`) in a colour of its own: never taken for typing.
+    // The pane has the keyboard (typed into, scrolled, read in nvim): its
+    // border says so. Scrolling (`v`, in either mode) in a colour of its
+    // own: never taken for typing.
     let typing = matches!(app.mode, Mode::Terminal { .. });
     let keyboard = app.mode.pane_agent().is_some();
     let color = match app.mode {
-        Mode::Scroll { .. } => t.scrolled,
+        Mode::Scroll { .. } | Mode::Editor { .. } => t.scrolled,
         _ => t.accent,
     };
     let mut block = Block::default()
@@ -627,7 +664,13 @@ fn render_pane(frame: &mut Frame, area: Rect, app: &App, peek: &mut Peek) {
     let leave = app.leave.name();
     let chip = match app.mode {
         Mode::Terminal { .. } => Some(format!(" typing · {leave} back to the list ")),
-        Mode::Scroll { .. } => Some(format!(" scrolling · j/k · {leave} back to the list ")),
+        Mode::Scroll { .. } => {
+            let (pages, _) = page_keys(app.leave);
+            Some(format!(
+                " scrolling · j/k {pages} · {leave} back to the list "
+            ))
+        }
+        Mode::Editor { .. } => Some(format!(" nvim · {leave} or :q back to the list ")),
         _ => None,
     };
     if let Some(chip) = chip {
@@ -675,6 +718,15 @@ fn render_pane(frame: &mut Frame, area: Rect, app: &App, peek: &mut Peek) {
         rainbow_border(frame, area, app.spin.unwrap_or(0));
     }
     peek.room = (inner.width, inner.height);
+
+    // nvim's screen, its cursor where it is: the agent's is not drawn (nor
+    // selected on).
+    if let Some(editor) = editor {
+        editor.view.room = (inner.width, inner.height);
+        render_screen(frame, inner, &mut editor.view, true);
+        peek.area = Rect::default();
+        return;
+    }
 
     let view = match focused {
         Some(Focused::Member(task, member)) if agent.is_none() => triage::triage(
@@ -1225,9 +1277,13 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
 /// `v`, unless a custom command took it (the custom commands' section
 /// says which).
 fn scroll_help(app: &App) -> (String, String) {
-    match app.key_taken('v') {
-        None => ("v".into(), "scroll (j/k, wheel)".into()),
-        Some(_) => ("(v)".into(), "scroll: taken (wheel)".into()),
+    match (app.key_taken('v'), app.scroll_mode) {
+        (None, ScrollMode::Standard) => {
+            let (pages, _) = page_keys(app.leave);
+            ("v".into(), format!("scroll (j/k, {pages}, wheel)"))
+        }
+        (None, ScrollMode::Nvim) => ("v".into(), "read it in nvim (:q back)".into()),
+        (Some(_), _) => ("(v)".into(), "scroll: taken (wheel)".into()),
     }
 }
 
@@ -1244,7 +1300,6 @@ fn item_help(app: &App) -> Vec<(String, String)> {
         entry("f", "full screen (⇧enter)"),
         entry("r/R", "run (R: new session)"),
         yielding('x', "stop / close a shell"),
-        entry("a", "answer what it asks"),
         entry("d", "drop / close a chat or shell"),
         yielding('p', "keep a chat, or not"),
         yielding('N', "name a chat or shell"),
@@ -1920,6 +1975,7 @@ mod tests {
             let chip = row
                 .find(" typing ·")
                 .or_else(|| row.find(" scrolling ·"))
+                .or_else(|| row.find(" nvim ·"))
                 .map(|i| buf[(row[..i].chars().count() as u16, y)].bg);
             (row, buf[(x, y)].fg, buf[(x + 2, y)].fg, chip)
         };
@@ -1955,6 +2011,22 @@ mod tests {
             assert!(row.contains("┏ — · 6 lines into history"), "{row}");
             let scrolling = (border, title, chip);
             assert_eq!(scrolling, (t.scrolled, t.scrolled, Some(t.scrolled)));
+
+            // nvim reading it (`v`, scroll_mode = "nvim"): as scrolling.
+            app.mode = Mode::Editor {
+                agent: "m-1".into(),
+            };
+            app.editor = Some(Editor::drawn("m-1", &live_screen));
+            let (row, border, title, chip) = colours(&mut app);
+            assert!(
+                row.contains("┏ — · a copy in nvim") && row.contains(" nvim ·"),
+                "{row}"
+            );
+            assert_eq!(
+                (border, title, chip),
+                (t.scrolled, t.scrolled, Some(t.scrolled))
+            );
+            app.editor = None;
 
             // Scrolled back with the wheel outside `v`: the accent colour,
             // in the list's mode and typing.
@@ -2191,6 +2263,22 @@ mod tests {
                 ],
             },
         }
+    }
+
+    #[test]
+    fn a_request_is_answered_in_the_pane_no_a_key_says_otherwise() {
+        let mut app = triage_app(
+            vec![member_info("m-1", "app")],
+            vec![agent_in("m-1", AgentState::Blocked, 30, asking(bash("ls")))],
+        );
+        let s = screen(&mut app, 200, 30);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("enter:type"), "{footer}");
+        assert!(!footer.contains("a:"), "{footer}");
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 120, 40);
+        assert!(!s.contains("answer"), "{s}");
+        assert!(!s.lines().any(|l| l.contains("│  a ")), "{s}");
     }
 
     /// The dashboard with the answer dialog open on `ask`, as drawn.
@@ -2829,19 +2917,48 @@ mod tests {
         show("scrolling", &s);
         // The pane has the keyboard: a thick border, and how to leave.
         assert!(
-            s.contains("scrolling · j/k · ctrl-] back to the list"),
+            s.contains("scrolling · j/k ctrl-b/f · ctrl-] back to the list"),
             "{s}"
         );
         assert!(s.contains('┏'), "{s}");
         let footer = s.lines().last().unwrap();
         for hint in [
             "j/k:line down/up",
+            "ctrl-b/f:page up/down",
             "g/G:oldest/live",
             "enter:type",
             "ctrl-]:back to the list",
         ] {
             assert!(footer.contains(hint), "{hint}: {footer}");
         }
+        // Narrow: the way back stays.
+        let s = screen(&mut app, 60, 40);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("ctrl-]:back to the list"), "{footer}");
+        assert!(!footer.contains("enter:type"), "{footer}");
+        // The help says so.
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("scroll (j/k, ctrl-b/f, wheel)"), "{s}");
+
+        // The leave key set to a page key: it leaves, the hints keep the
+        // other one only.
+        app.leave = crate::tui::keys::LeaveKey::parse("ctrl-f").unwrap();
+        app.mode = Mode::Scroll {
+            agent: app.peek_agent().unwrap(),
+        };
+        let s = screen(&mut app, 160, 40);
+        assert!(
+            s.contains("scrolling · j/k ctrl-b · ctrl-f back to the list"),
+            "{s}"
+        );
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("ctrl-b:page up "), "{footer}");
+        assert!(!footer.contains("page down"), "{footer}");
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("scroll (j/k, ctrl-b, wheel)"), "{s}");
+        app.leave = crate::tui::keys::LeaveKey::default();
 
         // A custom command took `v`: its key, in the help too.
         app.mode = Mode::Normal;
@@ -2860,6 +2977,60 @@ mod tests {
         let s = screen(&mut app, 100, 30);
         show("help, v taken", &s);
         assert!(s.contains("(v)       scroll: taken (wheel)"), "{s}");
+    }
+
+    /// nvim's screen (`rows`), as an editor in the pane shows it.
+    fn nvim_screen(rows: &[&str]) -> tam_proto::ScreenInfo {
+        let size = |n| std::num::NonZeroU16::new(n).unwrap();
+        let mut vt = vt100::Parser::new(size(24), size(80), 0);
+        vt.process(format!("\x1b[?1049h{}", rows.join("\r\n")).as_bytes());
+        tam_proto::ScreenInfo {
+            cols: 80,
+            rows: 24,
+            contents: vt.screen().contents_formatted(),
+            top: 0,
+            oldest: 0,
+            live: 0,
+        }
+    }
+
+    #[test]
+    fn v_reads_the_pane_in_nvim_and_says_how_to_leave() {
+        let mut app = dashboard();
+        select(&mut app, "unit-pricing");
+        let mut app = with_pane(app);
+        app.scroll_mode = ScrollMode::Nvim;
+        let agent = app.peek_agent().expect("an agent");
+        let s = screen(&mut app, 160, 40);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("v:nvim"), "{footer}");
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("read it in nvim (:q back)"), "{s}");
+        assert!(!s.contains("j/k, ctrl-b/f"), "{s}");
+
+        app.editor = Some(Editor::drawn(&agent, &nvim_screen(&["  nvim's line", "~"])));
+        app.mode = Mode::Editor { agent };
+        let s = screen(&mut app, 160, 40);
+        show("nvim", &s);
+        // nvim's screen, not the agent's; a thick border, a copy, how to
+        // leave.
+        assert!(s.contains("  nvim's line"), "{s}");
+        assert!(!s.contains("Do you want to proceed?"), "{s}");
+        assert!(
+            s.contains("┏ unit-pricing/frontend · a copy in nvim"),
+            "{s}"
+        );
+        assert!(s.contains("nvim · ctrl-] or :q back to the list"), "{s}");
+        let footer = s.lines().last().unwrap();
+        assert!(
+            footer.contains("ctrl-]:back to the list  :q in nvim too  every other key is nvim's"),
+            "{footer}"
+        );
+        // Another leave key: named.
+        app.leave = crate::tui::keys::LeaveKey::parse("ctrl-o").unwrap();
+        let s = screen(&mut app, 160, 40);
+        assert!(s.contains("nvim · ctrl-o or :q back to the list"), "{s}");
     }
 
     #[test]
@@ -3993,7 +4164,7 @@ mod tests {
         };
         let s = screen(&mut app, 120, 40);
         assert!(
-            s.contains("scrolling · j/k · ctrl-o back to the list"),
+            s.contains("scrolling · j/k ctrl-b/f · ctrl-o back to the list"),
             "{s}"
         );
         assert!(s.lines().last().unwrap().contains("ctrl-o:back"), "{s}");
@@ -4200,6 +4371,9 @@ mod tests {
                 Mode::Scroll {
                     agent: "m-5".into(),
                 },
+                Mode::Editor {
+                    agent: "m-5".into(),
+                },
             ]
         };
         for (width, height) in [(1, 1), (10, 3), (24, 6), (40, 10), (80, 24), (250, 70)] {
@@ -4212,6 +4386,9 @@ mod tests {
                     }
                     app.filter_active = true;
                     let normal = matches!(mode, Mode::Normal);
+                    if matches!(mode, Mode::Editor { .. }) {
+                        app.editor = Some(Editor::drawn("m-5", &nvim_screen(&["~"])));
+                    }
                     app.mode = mode;
                     let s = screen(&mut app, width, height);
                     if normal && pane && width >= 80 {

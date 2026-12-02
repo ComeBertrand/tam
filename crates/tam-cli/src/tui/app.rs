@@ -9,13 +9,14 @@ use tam_proto::{
 };
 
 use crate::chat::Chat;
-use crate::config::CustomCommand;
+use crate::config::{CustomCommand, ScrollMode};
 use crate::task::{Member, Task, TaskStatus};
 
 use ratatui::layout::Rect;
 
 use super::answer::AnswerDialog;
 use super::branch::{self, BranchState, Observation};
+use super::editor::Editor;
 use super::fuzzy::fuzzy;
 use super::input::TextInput;
 use super::keys::LeaveKey;
@@ -86,6 +87,13 @@ pub enum Mode {
     Scroll {
         agent: String,
     },
+    /// A copy of this agent's text is open in nvim, in the pane (`[tui]
+    /// scroll_mode = "nvim"`, see `editor`): every key but the leave key is
+    /// nvim's, until nvim exits or the leave key hangs it up. `App::editor`
+    /// is the editor while in this mode only.
+    Editor {
+        agent: String,
+    },
     /// Asks to close a chat.
     ConfirmCloseChat {
         id: String,
@@ -114,10 +122,13 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The agent whose pane has the keyboard: typed into, or scrolled.
+    /// The agent whose pane has the keyboard: typed into, scrolled, or
+    /// read in nvim.
     pub fn pane_agent(&self) -> Option<&str> {
         match self {
-            Mode::Terminal { agent } | Mode::Scroll { agent } => Some(agent),
+            Mode::Terminal { agent } | Mode::Scroll { agent } | Mode::Editor { agent } => {
+                Some(agent)
+            }
             _ => None,
         }
     }
@@ -608,6 +619,10 @@ pub struct App {
     pub commands: Vec<CustomCommand>,
     /// The key that gives the keyboard back (`[tui] leave_key`).
     pub leave: LeaveKey,
+    /// What `v` does (`[tui] scroll_mode`).
+    pub scroll_mode: ScrollMode,
+    /// nvim, open on an agent's text in `Mode::Editor` (see `check_editor`).
+    pub editor: Option<Editor>,
     /// See [`App::focused_member`].
     pub focus: Option<Focus>,
     /// A first `g` was pressed: a second one goes to the first task.
@@ -648,6 +663,8 @@ impl App {
             filter_active: false,
             commands: Vec::new(),
             leave: LeaveKey::default(),
+            scroll_mode: ScrollMode::default(),
+            editor: None,
             focus: None,
             pending_g: false,
             detail: None,
@@ -1274,10 +1291,33 @@ impl App {
     /// key, a click in the list): scrolled, it shows the live screen again (the
     /// event loop fetches it when `peek.from` changed).
     pub fn leave_pane(&mut self) {
-        if matches!(self.mode, Mode::Scroll { .. }) {
+        if matches!(self.mode, Mode::Scroll { .. } | Mode::Editor { .. }) {
             self.peek.from = None;
         }
         self.mode = Mode::Normal;
+    }
+
+    /// The editor runs in its mode only: whatever left it (the leave key, a
+    /// click in the list, the pane giving the keyboard back, a dialog), it
+    /// is hung up and its copy removed. Exited (`:q`), it leaves its mode:
+    /// back to the list, the pane live again.
+    pub fn check_editor(&mut self) {
+        if !matches!(self.mode, Mode::Editor { .. }) {
+            self.editor = None;
+            return;
+        }
+        let Some(status) = self.editor.as_mut().and_then(Editor::exited) else {
+            return;
+        };
+        self.editor = None;
+        self.mode = Mode::Normal;
+        self.peek.from = None;
+        if status != 0 {
+            self.set_status(
+                format!("nvim exited with status {status}"),
+                std::time::Duration::from_secs(4),
+            );
+        }
     }
 
     /// The pane gives the keyboard back without having been asked to

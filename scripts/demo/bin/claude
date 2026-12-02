@@ -156,7 +156,7 @@ ${Y}╭─ Permission ───────────────────�
 ${Y}│${R} ${B}Bash${R}: npm test -- rateLimit                          ${Y}│${R}
 ${Y}│${R} ${D}Run the rate limiter tests${R}                           ${Y}│${R}
 ${Y}│${R}                                                      ${Y}│${R}
-${Y}│${R} Allow?  ${D}(answer here, or with a in tam)${R}              ${Y}│${R}
+${Y}│${R} Allow?  ${B}1. Yes${R}  ${B}2. No${R}  ${D}(type it, then enter)${R}         ${Y}│${R}
 ${Y}╰──────────────────────────────────────────────────────╯${R}
 EOF
     } ;;
@@ -288,24 +288,33 @@ record_turn() { # record_turn PROMPT
   transcript_line "{\"type\":\"last-prompt\",\"lastPrompt\":\"$(js "$1")\",\"leafUuid\":\"$(new_id)\",\"sessionId\":\"$session\"}"
 }
 
-# A request waiting on the user: its PermissionRequest hook waits for an
-# answer from tam (`a` in the dashboard); then the tool "runs".
+# The request answered: the tool "runs" (its PostToolUse also ends the
+# hook still waiting on tam, as Claude's does), or it does not (the turn
+# ending does that).
+allowed() {
+  hook PostToolUse "\"tool_name\":\"$tool\",\"tool_input\":$tool_input"
+  printf '\n%s●%s Going on with your answer.\n' "$O" "$R"
+  sleep 3
+  printf '\n%s●%s Done: %s42 passed%s.\n' "$O" "$R" "$G" "$R"
+  hook Stop "\"last_assistant_message\":\"Done: 42 passed.\""
+  prompt_line
+}
+refused() {
+  printf '\n%s●%s Okay, I will not run it. What should I do instead?\n' "$O" "$R"
+  hook Stop "\"last_assistant_message\":\"Okay, I will not run it.\""
+  prompt_line
+}
+
+# A request waiting on the user: answered in its dialog (typed into it:
+# see the end), or by a client of tam through its PermissionRequest hook,
+# which waits for one (the dashboard has no key for it).
 ask() {
   (
     answer=$(printf '{"hook_event_name":"PermissionRequest","session_id":"%s","transcript_path":"%s","cwd":"%s","tool_name":"%s","tool_input":%s}' \
       "$session" "$(js "$transcript")" "$(js "$PWD")" "$tool" "$tool_input" | sh -c "$hook_cmd" 2>/dev/null)
     case $answer in
-      *'"deny"'*)
-        printf '\n%s●%s Okay, I will not run it. What should I do instead?\n' "$O" "$R"
-        hook Stop "\"last_assistant_message\":\"Okay, I will not run it.\""
-        prompt_line ;;
-      *'"allow"'*)
-        hook PostToolUse "\"tool_name\":\"$tool\",\"tool_input\":$tool_input"
-        printf '\n%s●%s Going on with your answer.\n' "$O" "$R"
-        sleep 3
-        printf '\n%s●%s Done: %s42 passed%s.\n' "$O" "$R" "$G" "$R"
-        hook Stop "\"last_assistant_message\":\"Done: 42 passed.\""
-        prompt_line ;;
+      *'"deny"'*) refused ;;
+      *'"allow"'*) allowed ;;
     esac
   ) &
   ask_pid=$!
@@ -342,8 +351,18 @@ case $state in
     prompt_line ;;
 esac
 
-# Anything typed gets a short turn.
+# Anything typed gets a short turn; while a request waits, it answers it,
+# as Claude's dialog takes it: 1 (or enter alone) allows, anything else
+# refuses.
 while IFS= read -r line; do
+  if [ -n "${ask_pid:-}" ] && kill -0 "$ask_pid" 2>/dev/null; then
+    ask_pid=''
+    case $line in
+      '' | 1 | y | Y) allowed ;;
+      *) refused ;;
+    esac
+    continue
+  fi
   [ -n "$line" ] || continue
   unspin
   hook UserPromptSubmit "\"prompt\":\"$(js "$line")\""

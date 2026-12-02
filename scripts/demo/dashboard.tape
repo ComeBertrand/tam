@@ -26,13 +26,17 @@ Sleep 3s
 Screenshot scripts/demo/dashboard.png
 
 # Down to the blocked task (past the chats and the shells), and allow
-# its command.
+# its command in its own dialog: enter types into the pane, ctrl-]
+# comes back to the list.
 Type@600ms "jjjjjj"
 Sleep 1.5s
-Type "a"
-Sleep 2s
-Type "y"
+Enter
+Sleep 1s
+Type "1"
+Enter
 Sleep 4s
+Ctrl+]
+Sleep 1s
 
 # The task across two repositories: the pane shows its member asking a
 # question.

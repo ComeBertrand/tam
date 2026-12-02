@@ -34,6 +34,18 @@ pub struct TuiConfig {
     pub animate: Option<bool>,
     /// The key that gives the keyboard back (default: ctrl-]).
     pub leave_key: Option<String>,
+    /// What `v` does: `standard` (default) or `nvim`.
+    pub scroll_mode: Option<String>,
+}
+
+/// What `v` does in the dashboard (`[tui] scroll_mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScrollMode {
+    /// The pane scrolls through the agent's screen and history.
+    #[default]
+    Standard,
+    /// A copy of the agent's text opens in nvim, in the pane.
+    Nvim,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -59,6 +71,8 @@ pub struct Config {
     /// The key that gives the keyboard back: from the dashboard's pane to
     /// its list, and out of an attach (the dashboard's or `tam attach`).
     pub leave_key: LeaveKey,
+    /// What `v` does: scroll the pane, or open its text in nvim.
+    pub scroll_mode: ScrollMode,
     /// Command every agent's command is given to, in its worktree (e.g.
     /// `["direnv", "exec", "."]`: the worktree's dev environment). Empty:
     /// none.
@@ -73,6 +87,7 @@ impl Default for Config {
             theme: None,
             animate: true,
             leave_key: LeaveKey::default(),
+            scroll_mode: ScrollMode::default(),
             wrapper: Vec::new(),
         }
     }
@@ -103,6 +118,14 @@ pub fn parse_config(toml_str: &str) -> Result<Config> {
         None => LeaveKey::default(),
     };
 
+    let scroll_mode = match file.tui.as_ref().and_then(|t| t.scroll_mode.as_deref()) {
+        None | Some("standard") => ScrollMode::Standard,
+        Some("nvim") => ScrollMode::Nvim,
+        Some(other) => {
+            anyhow::bail!("tui.scroll_mode is 'standard' or 'nvim', not '{other}'")
+        }
+    };
+
     let wrapper = file
         .spawn
         .as_ref()
@@ -121,6 +144,7 @@ pub fn parse_config(toml_str: &str) -> Result<Config> {
         theme,
         animate: file.tui.as_ref().and_then(|t| t.animate).unwrap_or(true),
         leave_key,
+        scroll_mode,
         wrapper,
     })
 }
@@ -346,6 +370,20 @@ mod tests {
         let refused = parse_config("[tui]\nleave_key = \"ctrl-[\"\n").unwrap_err();
         assert!(refused.to_string().contains("tui.leave_key"), "{refused}");
         assert!(parse_config("[tui]\nleave_key = \"F12\"\n").is_err());
+    }
+
+    #[test]
+    fn v_scrolls_the_pane_unless_nvim_reads_it() {
+        assert_eq!(parse_config("").unwrap().scroll_mode, ScrollMode::Standard);
+        let config = parse_config("[tui]\nscroll_mode = \"standard\"\n").unwrap();
+        assert_eq!(config.scroll_mode, ScrollMode::Standard);
+        let config = parse_config("[tui]\nscroll_mode = \"nvim\"\n").unwrap();
+        assert_eq!(config.scroll_mode, ScrollMode::Nvim);
+        for other in ["vim", "less", "NVIM", ""] {
+            let toml = format!("[tui]\nscroll_mode = \"{other}\"\n");
+            let refused = parse_config(&toml).unwrap_err().to_string();
+            assert!(refused.contains("tui.scroll_mode"), "{other}: {refused}");
+        }
     }
 
     #[test]

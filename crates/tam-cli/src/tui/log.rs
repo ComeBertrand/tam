@@ -136,7 +136,7 @@ impl Recorder {
             status: app.status_message().map(str::to_string),
             notice: matches!(app.mode, Mode::Notice { .. }),
             // What `handle_key_event` asks `drops_key`, read only.
-            dropping: !matches!(app.mode, Mode::Terminal { .. })
+            dropping: !matches!(app.mode, Mode::Terminal { .. } | Mode::Editor { .. })
                 && app
                     .dropping_keys_until
                     .is_some_and(|until| Instant::now() < until),
@@ -175,8 +175,9 @@ impl Recorder {
                     self.counted.dropped_keys += 1;
                     return;
                 }
-                // Into the pane: the agent's (`Action::Keys`, counted).
-                if before.mode == "terminal" && !changed {
+                // Into the pane: the agent's or the editor's (`Action::Keys`,
+                // `EditorKeys`, counted).
+                if matches!(before.mode, "terminal" | "editor") && !changed {
                     return;
                 }
                 if typed_into_prompt(before.mode, key) {
@@ -301,6 +302,7 @@ pub fn mode_name(app: &App) -> &'static str {
         Mode::Answer(_) => "answer",
         Mode::Terminal { .. } => "terminal",
         Mode::Scroll { .. } => "scroll",
+        Mode::Editor { .. } => "editor",
         Mode::ConfirmCloseChat { .. } => "confirm_close_chat",
         Mode::ConfirmCloseShell { .. } => "confirm_close_shell",
         Mode::RenameChat { .. } => "chat_name",
@@ -382,7 +384,7 @@ pub fn key_name(key: &KeyEvent) -> String {
 /// (`None`), or counted (`Keys`).
 pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
     let (name, fields) = match action {
-        Action::None | Action::Keys(_) => return None,
+        Action::None | Action::Keys(_) | Action::EditorKeys(_) => return None,
         Action::Quit => ("quit", json!({})),
         Action::SelectNext => ("select_next", json!({})),
         Action::SelectPrev => ("select_prev", json!({})),
@@ -443,6 +445,7 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
             "scroll",
             json!({ "scroll": format!("{scroll:?}").to_lowercase() }),
         ),
+        Action::OpenEditor { agent } => ("editor", json!({ "target": agent })),
         Action::NextTheme => ("next_theme", json!({})),
         Action::Answer {
             agent, ask, answer, ..
@@ -539,6 +542,63 @@ mod tests {
         assert_eq!(lines[3]["mode"], "terminal");
         assert_eq!(lines[3]["typed_bytes"], 6);
         assert_eq!(lines[3]["writes"], 1);
+        assert!(!log.lines().concat().contains("\"s\""));
+    }
+
+    #[test]
+    fn keys_typed_into_nvim_are_counted_never_named() {
+        let (mut rec, log) = recorder();
+        let mut app = App::new();
+        // `v`: the editor opened.
+        let before = rec.before(&mut app);
+        let open = Action::OpenEditor {
+            agent: "m-1".into(),
+        };
+        app.mode = Mode::Editor {
+            agent: "m-1".into(),
+        };
+        let v = char_key('v');
+        rec.input(
+            &mut app,
+            before,
+            Input::Key(&v),
+            describe(&open),
+            Duration::ZERO,
+        );
+        for c in "/secret".chars() {
+            let before = rec.before(&mut app);
+            assert!(!before.dropping);
+            let typed = Action::EditorKeys(vec![c as u8]);
+            assert!(describe(&typed).is_none());
+            rec.typed(1);
+            rec.input(
+                &mut app,
+                before,
+                Input::Key(&char_key(c)),
+                None,
+                Duration::ZERO,
+            );
+        }
+        rec.wrote();
+        // `:q`: nvim exited, the mode left without an input of its own.
+        app.mode = Mode::Normal;
+        rec.sync(&mut app);
+
+        let lines = lines(log);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(lines[0]["action"], "editor");
+        assert_eq!(lines[0]["target"], "m-1");
+        assert_eq!(
+            (&lines[0]["mode"], &lines[0]["to"]),
+            (&"normal".into(), &"editor".into())
+        );
+        assert_eq!(lines[1]["kind"], "tui.mode");
+        assert_eq!(
+            (&lines[1]["from"], &lines[1]["to"]),
+            (&"editor".into(), &"normal".into())
+        );
+        assert_eq!(lines[1]["typed_bytes"], 7);
+        assert!(!log.lines().concat().contains("secret"));
         assert!(!log.lines().concat().contains("\"s\""));
     }
 

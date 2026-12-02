@@ -41,7 +41,7 @@ Running several coding agents at once usually means juggling tmux panes, creatin
 - **One name per piece of work.** `tam new fix-auth` creates the branch, the worktree and the agent. `tam drop fix-auth` removes them, after checking that no work would be lost.
 - **Agents outlive your terminal.** Detach, close the terminal, come back from anywhere: the daemon keeps every agent running.
 - **Know who needs you.** Each agent's state (working, waiting for a prompt, blocked on a permission, asking a question, failed) comes live from Claude Code's own hooks, with optional desktop notifications.
-- **Act without switching.** From the dashboard, watch any agent's screen, type into it, or answer a permission, a plan or a question.
+- **Act without switching.** From the dashboard, watch any agent's screen and type into it: answer a permission, a plan or a question right there, or read back through its output.
 - **Span repositories.** One task can hold a worktree and an agent in each of several repositories. The agents know about each other and message each other.
 - **Script it.** Every command runs without a terminal, with `--json` output and meaningful exit statuses, so scripts and agents can drive tam too.
 - **Nothing to set up.** No hooks to install, no configuration required, no daemon to manage: it starts on first use and exits when idle.
@@ -97,14 +97,13 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | `j` / `k` | Move through the list |
 | `enter` | Type into the agent shown in the pane (`ctrl-]` gives the keyboard back; [another key](docs/configuration.md#the-leave-key)) |
 | `f` | Attach full screen (`ctrl-]` comes back) |
-| `a` | Answer what the agent asks: a permission, a plan, a question |
 | `n` | New task, in one or several repositories |
 | `c` | New chat, fresh or from the repository's Claude history |
 | `s` | Open a shell: in the selected worktree (`s` `enter`), at home, anywhere |
 | `r` / `R` | Start the agent: resume its session / start a new one |
 | `x` | Stop the agent |
 | `d` | Drop the task |
-| `v` | Scroll back through the agent's screen |
+| `v` | Scroll back through the agent's screen (`ctrl-b`/`ctrl-f` by page), or [read it in nvim](docs/configuration.md#scroll-mode) |
 | `/` | Filter |
 | `t` | Group by repository, or most urgent first |
 | `?` | Every key |
@@ -235,7 +234,7 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 | Guide | |
 |---|---|
 | [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging and splitting tasks |
-| [Dashboard](docs/dashboard.md) | Every key, the pane, answering requests, the mouse |
+| [Dashboard](docs/dashboard.md) | Every key, the pane, scrolling or reading in nvim, the mouse |
 | [Chats](docs/chats.md) | Claude sessions on a repository's main checkout |
 | [Shells](docs/shells.md) | Shells the daemon keeps running |
 | [Agents working together](docs/collaboration.md) | Messages, peers, and the task's brief |

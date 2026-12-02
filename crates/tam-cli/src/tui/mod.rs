@@ -3,7 +3,7 @@ mod app;
 mod branch;
 mod fuzzy;
 mod input;
-mod keys;
+pub(crate) mod keys;
 mod log;
 mod peek;
 mod table;
@@ -39,6 +39,7 @@ use self::app::{
     TaskDetail, NEW_SESSION,
 };
 use self::input::TextInput;
+use self::keys::LeaveKey;
 use self::peek::{Peek, Scroll};
 
 /// Actions returned from the event loop.
@@ -196,6 +197,7 @@ pub async fn run() -> Result<()> {
     theme::set(config.theme.as_deref(), config.animate);
     let mut app = App::new();
     app.commands = config.commands.clone();
+    app.leave = config.leave_key;
     // In the list's order: the selection starts on its top entry.
     app.set_chats(chats);
     app.set_shells(shells);
@@ -679,6 +681,15 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
     if !matches!(app.mode, Mode::Terminal { .. }) && app.drops_key() {
         return Action::None;
     }
+    // Outside the pane the leave key is esc: it closes what is open (a
+    // dialog, a prompt, the help), and in the list, where it is pressed to
+    // be sure to be there, does nothing. Never what its letter does: ctrl-x
+    // is no stop, ctrl-y no drop's yes, in a prompt no editing key.
+    let key = match app.mode {
+        Mode::Terminal { .. } | Mode::Scroll { .. } => key,
+        _ if app.leave.matches(key) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        _ => key,
+    };
     if app.filter_active {
         return handle_filter_key(key, app);
     }
@@ -727,10 +738,11 @@ fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
     }
 }
 
-/// The pane has the keyboard: ctrl-] gives it back to the list, every
-/// other key goes to the agent as its bytes.
+/// The pane has the keyboard: the leave key gives it back to the list,
+/// every other key goes to the agent as its bytes (ctrl-] too, when it is
+/// not the leave key).
 fn handle_terminal_key(key: KeyEvent, app: &mut App) -> Action {
-    if keys::is_leave(key) {
+    if app.leave.matches(key) {
         app.leave_pane();
         return Action::None;
     }
@@ -744,11 +756,11 @@ fn handle_terminal_key(key: KeyEvent, app: &mut App) -> Action {
 
 /// The pane scrolls: `j`/`k` (`↓`/`↑`) a line, `g`/`G` (`home`/`end`) to
 /// the oldest line kept or the live screen; `enter` types into the agent,
-/// at the live screen; ctrl-] gives the keyboard back to the list, on the
-/// live screen. Any other key does nothing: neither the agent's nor the
-/// list's (`shift-enter` is no attach).
+/// at the live screen; the leave key gives the keyboard back to the list,
+/// on the live screen. Any other key does nothing: neither the agent's nor
+/// the list's (`shift-enter` is no attach).
 fn handle_scroll_key(key: KeyEvent, app: &mut App) -> Action {
-    if keys::is_leave(key) {
+    if app.leave.matches(key) {
         app.leave_pane();
         return Action::None;
     }
@@ -2123,9 +2135,10 @@ async fn attach_agent(
     terminal.backend_mut().execute(LeaveAlternateScreen)?;
 
     let (cols, rows) = client::terminal_size();
+    let leave = app.leave;
 
     if rows > 2 {
-        draw_status_bar(name, provider, cols, rows);
+        draw_status_bar(name, provider, leave, cols, rows);
     }
 
     let agent_rows = if rows > 2 { rows - 1 } else { rows };
@@ -2136,7 +2149,7 @@ async fn attach_agent(
     let on_resize = move || {
         let (cols, rows) = client::terminal_size();
         let new_bar_row = (rows > 2).then_some(rows);
-        redraw_status_bar(name, provider, cols, bar_row, new_bar_row);
+        redraw_status_bar(name, provider, leave, cols, bar_row, new_bar_row);
         bar_row = new_bar_row;
         match new_bar_row {
             Some(rows) => (cols, rows - 1),
@@ -2146,7 +2159,7 @@ async fn attach_agent(
 
     let attach_client = Client::connect().await?;
     let result = attach_client
-        .attach_relay(id, cols, agent_rows, on_resize)
+        .attach_relay(id, cols, agent_rows, leave, on_resize)
         .await;
 
     client::reset_terminal_state();
@@ -2162,10 +2175,10 @@ async fn attach_agent(
 
 /// Draw the status bar on the bottom row and confine scrolling above it,
 /// leaving the cursor at the top-left for the agent.
-fn draw_status_bar(name: &str, provider: &str, cols: u16, rows: u16) {
+fn draw_status_bar(name: &str, provider: &str, leave: LeaveKey, cols: u16, rows: u16) {
     use std::io::Write;
     let mut out = std::io::stdout();
-    let _ = out.write_all(status_bar_seq(name, provider, cols, rows).as_bytes());
+    let _ = out.write_all(status_bar_seq(name, provider, leave, cols, rows).as_bytes());
     let _ = write!(out, "\x1b[1;1H");
     let _ = out.flush();
 }
@@ -2177,6 +2190,7 @@ fn draw_status_bar(name: &str, provider: &str, cols: u16, rows: u16) {
 fn redraw_status_bar(
     name: &str,
     provider: &str,
+    leave: LeaveKey,
     cols: u16,
     old_row: Option<u16>,
     new_row: Option<u16>,
@@ -2191,7 +2205,7 @@ fn redraw_status_bar(
         }
     }
     match new_row {
-        Some(rows) => seq.push_str(&status_bar_seq(name, provider, cols, rows)),
+        Some(rows) => seq.push_str(&status_bar_seq(name, provider, leave, cols, rows)),
         // No room for a bar: give the agent the whole screen back.
         None => seq.push_str("\x1b[r"),
     }
@@ -2202,13 +2216,13 @@ fn redraw_status_bar(
 }
 
 /// Scroll region above the bottom row, then the bar itself on the bottom row
-/// (a shell's names no provider).
-fn status_bar_seq(name: &str, provider: &str, cols: u16, rows: u16) -> String {
+/// (a shell's names no provider), and the key that detaches.
+fn status_bar_seq(name: &str, provider: &str, leave: LeaveKey, cols: u16, rows: u16) -> String {
     let bar = match provider {
         "" => format!(" tam > {name}"),
         _ => format!(" tam > {name} ({provider})"),
     };
-    let hint = "ctrl-]: detach ";
+    let hint = format!("{}: detach ", leave.name());
     let cols = cols as usize;
     let padding = cols.saturating_sub(bar.chars().count() + hint.len());
     // Cut to the row width so a narrow terminal doesn't wrap the bar.
@@ -3719,6 +3733,68 @@ mod tests {
     }
 
     #[test]
+    fn another_leave_key_gives_the_keyboard_back_and_is_esc_elsewhere() {
+        use tam_proto::AgentState::{Blocked, Working};
+        let config = Config::default();
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
+        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
+        app.sync_focus();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        app.leave = LeaveKey::parse("ctrl-x").unwrap();
+
+        // Typing: ctrl-] is the agent's (nvim's jump to tag), ctrl-x leaves.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_key_event(enter, &mut app, &config);
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "m-2"));
+        assert!(matches!(
+            handle_key_event(ctrl(']'), &mut app, &config),
+            Action::Keys(bytes) if bytes == [0x1d]
+        ));
+        assert!(matches!(
+            handle_key_event(ctrl('x'), &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        // Pressed again in the list, to be sure: no stop (`x`'s).
+        assert!(matches!(
+            handle_key_event(ctrl('x'), &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // Scrolling: back to the list, on the live screen.
+        handle_key_event(press('v'), &mut app, &config);
+        app.peek.from = Some(4);
+        handle_key_event(ctrl('x'), &mut app, &config);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.peek.from, None);
+
+        // In a dialog it is esc, never what its letter does there.
+        app.leave = LeaveKey::parse("ctrl-y").unwrap();
+        handle_key_event(press('d'), &mut app, &config);
+        assert!(matches!(app.mode, Mode::ConfirmDropTask { .. }));
+        assert!(matches!(
+            handle_key_event(ctrl('y'), &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        set_ask(&mut app, "m-2", Some(bash_ask("ask-1")));
+        handle_key_event(press('a'), &mut app, &config);
+        draw(&mut app, 100, 30);
+        assert!(matches!(app.mode, Mode::Answer(_)));
+        assert!(matches!(
+            handle_key_event(ctrl('y'), &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        // In a prompt: no editing key, it closes it.
+        app.leave = LeaveKey::parse("ctrl-w").unwrap();
+        handle_key_event(press('/'), &mut app, &config);
+        handle_key_event(ctrl('w'), &mut app, &config);
+        assert!(!app.filter_active);
+    }
+
+    #[test]
     fn a_answers_the_request_it_opened_on_and_nothing_else() {
         use tam_proto::AgentState::{Blocked, Working};
         let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
@@ -4496,11 +4572,21 @@ mod tests {
 
     #[test]
     fn a_shell_s_status_bar_names_no_provider() {
-        let agent = status_bar_seq("feat", "claude", 80, 24);
+        let leave = LeaveKey::default();
+        let agent = status_bar_seq("feat", "claude", leave, 80, 24);
         assert!(agent.contains(" tam > feat (claude) "), "{agent:?}");
-        let shell = status_bar_seq("Shell #1 · feat", "", 80, 24);
+        assert!(agent.contains("ctrl-]: detach "), "{agent:?}");
+        let shell = status_bar_seq("Shell #1 · feat", "", leave, 80, 24);
         assert!(shell.contains(" tam > Shell #1 · feat "), "{shell:?}");
         assert!(!shell.contains("()"), "{shell:?}");
+    }
+
+    #[test]
+    fn the_status_bar_names_the_leave_key() {
+        let leave = LeaveKey::parse("ctrl-o").unwrap();
+        let bar = status_bar_seq("feat", "claude", leave, 80, 24);
+        assert!(bar.contains("ctrl-o: detach "), "{bar:?}");
+        assert!(!bar.contains("ctrl-]"), "{bar:?}");
     }
 
     #[test]

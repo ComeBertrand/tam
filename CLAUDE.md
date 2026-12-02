@@ -315,11 +315,23 @@ adopt). `tam-cli` depends on all three.
   shell: see Shells in the dashboard), on the whole pane, and nothing said twice
   (`a` answers a request without attaching). `enter` gives the pane the
   keyboard (`Mode::Terminal { agent }`, drawn as `Normal`): every key but
-  ctrl-] (`keys::is_leave`; crossterm reads it as ctrl-5) is encoded as a
+  the leave key is encoded as a
   terminal sends it (`tui/keys.rs`: `encode`, with the agent's cursor-key
   mode; `paste`, with its bracketed-paste mode: both come with `Screen`,
   whose contents end with `input_mode_formatted`) and typed with
   `Request::Keys { id, data }`, one write per input batch (`type_keys`).
+  The leave key (`keys::LeaveKey`, `App::leave`) is `[tui] leave_key`,
+  ctrl-] by default (below, "ctrl-]" means it): a control character,
+  matched through `keys::control` (crossterm reads 0x1d as ctrl-5), so
+  that an attach (`f`, `tam attach`: `Client::attach` reads the config,
+  the dashboard passes its own) finds its byte in the raw input
+  (`client::until_leave`). `LeaveKey::parse` takes a letter, space, `\`
+  or `]` (unshifted: the kitty protocol reports ctrl-_ as ctrl-shift-minus)
+  and refuses the bytes other keys, escape sequences, terminals' answers or
+  pastes hold (esc, BEL, BS, tab, LF, CR). Outside the pane (typing, scrolling) it is esc (`handle_key_event`):
+  never what its letter does there (ctrl-y is no drop's yes). The hints
+  (footer, chips, help, the attach bar) name it; the log names keys
+  without the config (`log::key_name`: ctrl-4..7 as `\ ] ^ _`).
   The daemon writes it to the PTY and, for 2s after, reports the screen
   that connection watches every 15 ms instead of 100 (`ScreenWatch::
   typing_until`): the daemon stays the only terminal emulator, and typing
@@ -1046,6 +1058,13 @@ cargo test
   shell closing while selected and while typed in, custom commands and the
   keys they took. Opening, typing into and closing one against a live
   daemon: by hand in a sandbox (see Testing hooks by hand).
+- The leave key: `keys.rs` (parsed, named, refused, matched as the kitty
+  protocol and the legacy bytes report it), `config.rs`, `client.rs`
+  (`until_leave`), `mod.rs` (`ctrl-x` leaving the pane and scrolling,
+  `ctrl-]` then the agent's, esc elsewhere: no stop, no drop's yes, no
+  answer, a prompt closed; the attach bar), `ui.rs` (chips, footer, help).
+  `tam attach` detaching on it: by hand in the sandbox, through `script
+  -qfc` (a shell's `cat -v` shows `^]`).
 - Selecting text in the pane: `peek.rs` (a drag, up or down, its text,
   its reverse video following the output as it scrolls, cut once a
   line left the window, a resize dropping it; a click or blanks selecting nothing, a drag past the

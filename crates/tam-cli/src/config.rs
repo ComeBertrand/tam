@@ -4,6 +4,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::tui::keys::LeaveKey;
+
 /// Raw TOML shape — all fields optional.
 #[derive(Debug, Deserialize, Default)]
 pub struct ConfigFile {
@@ -30,6 +32,8 @@ pub struct TuiConfig {
     pub theme: Option<String>,
     /// Whether the `unicorn` theme's rainbows move (default: yes).
     pub animate: Option<bool>,
+    /// The key that gives the keyboard back (default: ctrl-]).
+    pub leave_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +56,9 @@ pub struct Config {
     pub commands: Vec<CustomCommand>,
     pub theme: Option<String>,
     pub animate: bool,
+    /// The key that gives the keyboard back: from the dashboard's pane to
+    /// its list, and out of an attach (the dashboard's or `tam attach`).
+    pub leave_key: LeaveKey,
     /// Command every agent's command is given to, in its worktree (e.g.
     /// `["direnv", "exec", "."]`: the worktree's dev environment). Empty:
     /// none.
@@ -65,6 +72,7 @@ impl Default for Config {
             commands: Vec::new(),
             theme: None,
             animate: true,
+            leave_key: LeaveKey::default(),
             wrapper: Vec::new(),
         }
     }
@@ -90,6 +98,11 @@ pub fn parse_config(toml_str: &str) -> Result<Config> {
         );
     }
 
+    let leave_key = match file.tui.as_ref().and_then(|t| t.leave_key.as_deref()) {
+        Some(name) => LeaveKey::parse(name).map_err(|e| anyhow::anyhow!("tui.leave_key: {e}"))?,
+        None => LeaveKey::default(),
+    };
+
     let wrapper = file
         .spawn
         .as_ref()
@@ -107,6 +120,7 @@ pub fn parse_config(toml_str: &str) -> Result<Config> {
         commands,
         theme,
         animate: file.tui.as_ref().and_then(|t| t.animate).unwrap_or(true),
+        leave_key,
         wrapper,
     })
 }
@@ -321,6 +335,17 @@ mod tests {
         assert!(!config.animate);
         assert!(parse_config("").unwrap().animate);
         assert!(parse_config("[tui]\ntheme = \"pink\"\n").is_err());
+    }
+
+    #[test]
+    fn the_leave_key_is_ctrl_bracket_unless_set() {
+        assert_eq!(parse_config("").unwrap().leave_key.name(), "ctrl-]");
+        let config = parse_config("[tui]\nleave_key = \"ctrl-o\"\n").unwrap();
+        assert_eq!(config.leave_key.name(), "ctrl-o");
+        // A key an attach would leave on in the middle of another's bytes.
+        let refused = parse_config("[tui]\nleave_key = \"ctrl-[\"\n").unwrap_err();
+        assert!(refused.to_string().contains("tui.leave_key"), "{refused}");
+        assert!(parse_config("[tui]\nleave_key = \"F12\"\n").is_err());
     }
 
     #[test]

@@ -35,6 +35,7 @@ keep_days = 30                          # its files older than this are removed 
 [tui]
 theme = "dark"                          # 24-bit palette; "unicorn": brighter, with rainbows; "ansi": the terminal's 16 colours. Default: dark when COLORTERM says truecolor
 animate = true                          # unicorn: the rainbows move (the logo, the selection's bar, the spinners, the rules, the pane's border)
+leave_key = "ctrl-]"                    # gives the keyboard back: from the pane to the list, out of an attach (default)
 
 [[tui.commands]]                        # on the selected task's focused member, or the selected chat
 name = "open in editor"
@@ -50,6 +51,10 @@ prompt = "/start-ticket {brief}"        # the agents' start prompt for tam new w
 ### Custom commands
 
 A custom command's key is a single character the dashboard does not use: a config binding one of its keys does not load. `c`, `p`, `N`, `v`, `!` and `x` are the exception, being newer than custom commands: a command bound to one of them keeps it, and the dashboard's action (new chat, keep, rename a chat, scroll the pane, a shell here, stop or close a shell) then has no key (the help says so; `d` still closes a shell). On a shell in a worktree, a custom command gets its member's `{task}`, `{id}` and `{dir}`; on a shell on a main checkout, `{task}` is its name (`Shell #1`) and `{id}` its id.
+
+### The leave key
+
+`leave_key` is the key that gives the keyboard back: from the dashboard's pane to its list, and out of an attach (`f`, `tam attach`, `tam new`…). It is `ctrl-]` unless set; set another one when `]` is hard to type (on an AZERTY keyboard) or when a program you type into needs `ctrl-]` (vim's jump to a tag). It is `ctrl-` and a letter, `space`, `\` or `]` (keys typed without shift): an attach finds it among the bytes the terminal sends, so `ctrl-[` (esc, which begins the arrows' bytes), `ctrl-g`, `ctrl-h`, `ctrl-i` (tab), `ctrl-j` and `ctrl-m` (line ends, which pastes hold) are refused. The pane never gets it; anywhere else in the dashboard it is `esc` (it closes a dialog or a prompt, and in the list does nothing).
 
 ### Brief patterns
 

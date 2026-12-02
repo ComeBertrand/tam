@@ -16,6 +16,7 @@ use super::answer::AnswerDialog;
 use super::branch::{self, BranchState, Observation};
 use super::fuzzy::fuzzy;
 use super::input::TextInput;
+use super::keys::LeaveKey;
 use super::peek::Peek;
 
 pub enum Mode {
@@ -73,12 +74,12 @@ pub enum Mode {
     /// The request a member's agent waits on, to answer (`a`).
     Answer(AnswerDialog),
     /// The pane has the keyboard: what is typed goes to this agent, until
-    /// ctrl-] (see `keys`). The dashboard is drawn as in `Normal`.
+    /// the leave key (ctrl-] by default, see `keys::LeaveKey`). The dashboard is drawn as in `Normal`.
     Terminal {
         agent: String,
     },
     /// The pane scrolls through this agent's screen and history: `j`/`k`
-    /// move it a line, until ctrl-] (back to the live screen). Keys go
+    /// move it a line, until the leave key (back to the live screen). Keys go
     /// neither to the agent nor to the list. Drawn as in `Normal`.
     Scroll {
         agent: String,
@@ -557,6 +558,8 @@ pub struct App {
     pub filter: TextInput,
     pub filter_active: bool,
     pub commands: Vec<CustomCommand>,
+    /// The key that gives the keyboard back (`[tui] leave_key`).
+    pub leave: LeaveKey,
     /// See [`App::focused_member`].
     pub focus: Option<Focus>,
     /// A first `g` was pressed: a second one goes to the first task.
@@ -596,6 +599,7 @@ impl App {
             filter: TextInput::default(),
             filter_active: false,
             commands: Vec::new(),
+            leave: LeaveKey::default(),
             focus: None,
             pending_g: false,
             detail: None,
@@ -1204,8 +1208,8 @@ impl App {
         }
     }
 
-    /// The pane gives the keyboard back to the list, asked to (ctrl-], a
-    /// click in the list): scrolled, it shows the live screen again (the
+    /// The pane gives the keyboard back to the list, asked to (the leave
+    /// key, a click in the list): scrolled, it shows the live screen again (the
     /// event loop fetches it when `peek.from` changed).
     pub fn leave_pane(&mut self) {
         if matches!(self.mode, Mode::Scroll { .. }) {

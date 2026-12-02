@@ -433,19 +433,21 @@ fn chat_cell(col: Col, chat: &Chat, app: &App, now: u64) -> Line<'static> {
     }
 }
 
-/// A shell's cells: its name alone (no status, time or context: a shell has
-/// none), on a branch below its member for one in a worktree. One on a main
-/// checkout has its repository where a task has its branch (in the REPO
-/// column attention first, the branch's then saying `shell`), as a chat.
+/// A shell's cells: its name alone, then what it is doing, dim (no
+/// status, time or context: a shell has none), on a branch below its
+/// member for one in a worktree. Another has
+/// its repository (else its directory) where a task has its branch (in the
+/// REPO column attention first, the branch's then saying `shell`), as a
+/// chat.
 fn shell_cell(col: Col, shell: &ShellInfo, tree: Option<Branch>, app: &App) -> Line<'static> {
     let t = theme::get();
     let dim = Style::new().fg(t.muted);
     let Some(tree) = tree else {
         return match col {
-            Col::Task => Line::raw(shell.name()),
-            Col::Repo => Line::raw(shell.repo.clone()),
+            Col::Task => Line::from(shell_name(shell)),
+            Col::Repo => Line::raw(crate::shell::where_(shell)),
             Col::Branch => match app.order {
-                Order::Repo => Line::styled(shell.repo.clone(), dim),
+                Order::Repo => Line::styled(crate::shell::where_(shell), dim),
                 Order::Attention => Line::styled("shell", dim),
             },
             _ => Line::default(),
@@ -462,10 +464,25 @@ fn shell_cell(col: Col, shell: &ShellInfo, tree: Option<Branch>, app: &App) -> L
         Some(true) => "  ",
     };
     let fork = if tree.last { "└" } else { "├" };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(format!("{trunk} {fork}"), Style::new().fg(t.subtle)),
-        Span::raw(format!(" {}", shell.name())),
-    ])
+        Span::raw(" "),
+    ];
+    spans.extend(shell_name(shell));
+    Line::from(spans)
+}
+
+/// A shell's label, then what it is doing (`shell::doing`), dim: `Shell #2
+/// cargo test`, `logs  tail -f app.log`, `Shell #1  ~/src`.
+fn shell_name(shell: &ShellInfo) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::raw(shell.label())];
+    if let Some(doing) = crate::shell::doing(shell) {
+        spans.push(Span::styled(
+            format!("  {doing}"),
+            Style::new().fg(theme::get().muted),
+        ));
+    }
+    spans
 }
 
 /// A chat's name (the user's, else Claude's title, else its id, dimmed),

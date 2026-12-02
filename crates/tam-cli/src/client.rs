@@ -767,6 +767,18 @@ impl Client {
         }
     }
 
+    /// Name a shell (`None`: `Shell #3` again). Returns it named.
+    pub async fn rename_shell(&mut self, id: &str, name: Option<&str>) -> Result<ShellInfo> {
+        let request = Request::RenameShell {
+            id: id.into(),
+            name: name.map(str::to_string),
+        };
+        match self.send(request).await? {
+            Response::Shell { shell } => Ok(*shell),
+            other => Err(unexpected("RenameShell", other)),
+        }
+    }
+
     /// Close a shell (hung up, and waited for). Returns it as it was.
     pub async fn close_shell(&mut self, id: &str) -> Result<ShellInfo> {
         let request = Request::CloseShell { id: id.into() };

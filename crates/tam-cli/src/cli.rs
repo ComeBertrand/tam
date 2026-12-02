@@ -476,13 +476,14 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Name a chat, or take its name away
+    /// Name a chat or a shell, or take its name away
     Rename {
-        /// The chat's id or name
+        /// The chat's id or name, or a shell's id
         chat: String,
 
-        /// Its new name, unique among chats and no task's name (none: the
-        /// chat is shown by its Claude title, else its id, again)
+        /// Its new name; a chat's is unique among chats and no task's name
+        /// (none: the chat is shown by its Claude title, else its id, again;
+        /// a shell by its number)
         name: Option<String>,
 
         /// Output as JSON (see README, Scripting)

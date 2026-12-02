@@ -131,7 +131,9 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "dir": "/home/me/worktrees/app--feat",
       "pid": 4250,
       "viewers": 0,
-      "opened_at": 1763400100
+      "opened_at": 1763400100,
+      "command": "cargo test",
+      "cwd": "/home/me/worktrees/app--feat"
     }
   ]
 }
@@ -142,7 +144,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 - `session_id` is the running agent's session, else the last run's. `last_message` is the start of the agent's last response: `tam result` has all of it. A run's `exit_code` is -1 when it was stopped.
 - `health` is what the daemon saw in git: `{"state": "ok", "branch"}`, `{"state": "gone", "cannot_repair"}` or `{"state": "broken", "problem"}`; `null` until checked.
 - A chat's `id` is how to name it to tam; `label` is how tam shows it (its `name`, else its `title`, else its id) and may not be a name tam takes back. `title` (the user's `/rename`, else Claude's title) and `last_prompt` come from Claude's files of the session it is in. `status` is its agent's (`run`, `ready`, `block`, `question`, `error`), else `idle`. `last_turn_at` is when the user last prompted its agent; `closes_at` when autoclean closes it (`null` when kept, or autoclean is off); `session_id` the running agent's session, else the one it resumes next. The keys from `agent` on are those of a task member.
-- A shell's `id` is how to name it to tam (`tam attach`, `tam stop`); `name` is how tam shows it, `Shell #` and its `number` among the shells of its place. `task` and `member` are those of the worktree it runs in, `null` on a main checkout; `pid` its process's (the wrapper's, which `exec`s the shell); `viewers` the clients attached to it or typing into it. A shell has no status.
+- A shell's `id` is how to name it to tam (`tam attach`, `tam stop`, `tam rename`); `name` is how tam shows it: the name it was given (`tam rename`), else `Shell #` and its `number` among the shells of its place. `task` and `member` are those of the worktree it runs in, `null` elsewhere; `repo` is `null` in a directory in neither a worktree nor a main checkout (a home); `dir` is where it opened, `cwd` where it is now (`null` when unknown); `command` what runs in its foreground (`null` at its prompt; on macOS the program's name only); `pid` its process's (the wrapper's, which `exec`s the shell); `viewers` the clients attached to it or typing into it. A shell has no status.
 - Before version 1, `tam ps --json` printed the `tasks` array alone, with the keys up to `last_activity` (tasks) and `health` (members).
 
 ### tam new, tam run, tam chat
@@ -212,7 +214,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam close, tam rename, tam keep
 
-`tam close --json`, `tam rename --json` and `tam keep --json`: the chat as it is now, or as it was for `close` (`open` is then `false`): `session_id` makes it again with `tam chat REPO --session ID`.
+`tam close --json`, `tam rename --json` and `tam keep --json`: the chat as it is now, or as it was for `close` (`open` is then `false`): `session_id` makes it again with `tam chat REPO --session ID`. `tam rename SHELL --json` prints the shell as `tam shell --json` does, named.
 
 ```json
 {
@@ -246,7 +248,9 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
   "repo": "app",
   "dir": "/home/me/worktrees/app--feat",
   "pid": 4250,
-  "opened_at": 1763400100
+  "opened_at": 1763400100,
+  "command": null,
+  "cwd": "/home/me/worktrees/app--feat"
 }
 ```
 

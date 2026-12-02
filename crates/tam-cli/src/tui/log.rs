@@ -304,6 +304,7 @@ pub fn mode_name(app: &App) -> &'static str {
         Mode::ConfirmCloseChat { .. } => "confirm_close_chat",
         Mode::ConfirmCloseShell { .. } => "confirm_close_shell",
         Mode::RenameChat { .. } => "chat_name",
+        Mode::RenameShell { .. } => "shell_name",
     }
 }
 
@@ -319,6 +320,7 @@ fn typed_into_prompt(mode: &str, key: &KeyEvent) -> bool {
             | "enter_path"
             | "pick_session"
             | "chat_name"
+            | "shell_name"
             | "answer"
     );
     let printable = matches!(key.code, KeyCode::Char(_))
@@ -397,7 +399,9 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
         Action::OpenShell { on } => {
             let (member, dir) = match on {
                 tam_proto::ShellPlace::Member(m) => (Some(m), None),
-                tam_proto::ShellPlace::Checkout(d) => (None, Some(d)),
+                tam_proto::ShellPlace::Checkout(d) | tam_proto::ShellPlace::Dir(d) => {
+                    (None, Some(d))
+                }
             };
             ("open_shell", json!({ "member": member, "dir": dir }))
         }
@@ -405,6 +409,9 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
         Action::KeepChat { id, keep, .. } => ("keep_chat", json!({ "target": id, "keep": keep })),
         Action::RenameChat { id, name, .. } => {
             ("rename_chat", json!({ "target": id, "name": name }))
+        }
+        Action::RenameShell { id, name, .. } => {
+            ("rename_shell", json!({ "target": id, "name": name }))
         }
         Action::StopAgent { id, .. } => ("stop", json!({ "target": id })),
         Action::DropTask {

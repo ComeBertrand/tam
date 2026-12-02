@@ -609,6 +609,8 @@ async fn a_shell_says_what_runs_in_it_and_where_it_is() {
         move |e: &Event| matches!(e, Event::ShellUpdated { shell } if shell.id == id && pred(shell))
     };
 
+    // Said on failure: which wait timed out.
+    eprintln!("waiting for the cd");
     conn.request(&keys(&id, "cd sub\n")).await;
     let Event::ShellUpdated { shell: moved } = events
         .event(updated(|s| {
@@ -621,14 +623,24 @@ async fn a_shell_says_what_runs_in_it_and_where_it_is() {
     assert_eq!(moved.command, None);
     assert_eq!(moved.cwd, Some(home.join("sub")));
 
+    eprintln!("waiting for the sleep");
     conn.request(&keys(&id, "sleep 30\n")).await;
     events
-        .event(updated(|s| s.command.as_deref() == Some("sleep 30")))
+        .event(updated(|s| {
+            s.command.as_deref().is_some_and(|c| c.starts_with("sleep"))
+        }))
         .await;
+    // macOS gives the program's name only.
+    let sleeping = if cfg!(target_os = "macos") {
+        "sleep"
+    } else {
+        "sleep 30"
+    };
     let listed = conn.shells().await;
-    assert_eq!(listed[0].command.as_deref(), Some("sleep 30"));
+    assert_eq!(listed[0].command.as_deref(), Some(sleeping));
 
     // Back at the prompt.
+    eprintln!("waiting for the prompt");
     conn.request(&keys(&id, "\x03")).await;
     events.event(updated(|s| s.command.is_none())).await;
 

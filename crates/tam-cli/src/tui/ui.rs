@@ -85,7 +85,20 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::ConfirmCloseChat { label, .. } => render_close_chat_popup(frame, label),
         Mode::ConfirmCloseShell { label, .. } => render_close_shell_popup(frame, label),
         Mode::RenameChat { name, title, .. } => {
-            render_rename_chat_popup(frame, name, title.as_deref());
+            let hint = match title {
+                Some(title) => format!("empty: Claude's title, {title}"),
+                None => "empty: Claude's title, once it has one".into(),
+            };
+            render_rename_popup(frame, " Rename Chat ", name, &hint);
+        }
+        Mode::RenameShell {
+            name,
+            number,
+            label,
+            ..
+        } => {
+            let hint = format!("{label}; empty: Shell #{number}");
+            render_rename_popup(frame, " Rename Shell ", name, &hint);
         }
         Mode::NewTaskEnterName { name, project_dirs } => {
             let joins = app.tasks.iter().any(|t| t.name == name.value());
@@ -312,6 +325,12 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("esc", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
+            Mode::RenameShell { number, .. } => vec![
+                Span::styled(" enter", Style::new().bold()),
+                Span::raw(format!(":rename (empty: Shell #{number})  ")),
+                Span::styled("esc", Style::new().bold()),
+                Span::raw(":cancel"),
+            ],
             Mode::ConfirmForceDrop { .. } => vec![
                 Span::styled(" y", Style::new().bold()),
                 Span::raw(":drop anyway  "),
@@ -446,9 +465,9 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
             let keep = if chat.info.keep { "unkeep" } else { "keep" };
             hints.push(("p", keep.into(), 2));
         }
-        if free('N') {
-            hints.push(("N", "rename".into(), 3));
-        }
+    }
+    if (chat.is_some() || shell.is_some()) && free('N') {
+        hints.push(("N", "rename".into(), 3));
     }
     {
         let peek = &app.peek;
@@ -471,15 +490,11 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         let drop = if gone { "recreate/drop" } else { "drop" };
         hints.push(("d", drop.into(), 1));
     }
-    if free('!') && app.selected_entry().is_some() {
-        hints.push(("!", "shell here".into(), 3));
-    }
     hints.push(("n", "new task".into(), 2));
     if free('c') {
         hints.push(("c", "new chat".into(), 2));
     }
-    // The first to go when the footer is short.
-    hints.push(("s", "new shell".into(), 6));
+    hints.push(("s", "shell".into(), 3));
     hints.push(("/", "filter".into(), 3));
     let order = match app.order {
         Order::Repo => "attention first",
@@ -578,7 +593,11 @@ pub(super) fn first_line(s: &str) -> &str {
 /// last day closes.
 fn render_pane(frame: &mut Frame, area: Rect, app: &App, peek: &mut Peek) {
     let focused = app.focused();
-    let label = focused.map_or_else(|| "—".to_string(), |f| f.label());
+    let mut label = focused.map_or_else(|| "—".to_string(), |f| f.label());
+    // A shell: what it is doing too.
+    if let Some(doing) = app.selected_shell().and_then(crate::shell::doing) {
+        label = format!("{label} · {doing}");
+    }
     let agent = focused.and_then(|f| f.agent());
 
     let title = match peek.scrolled_back() {
@@ -810,7 +829,12 @@ fn render_picker_popup(frame: &mut Frame, picker: &mut PickerState) -> (Rect, us
         Span::styled("> ", Style::new().fg(theme::get().accent)),
         prompt,
     );
-    picker.filter.render(frame, text, Style::new(), true);
+    // Put there by the dashboard, untouched: the first key replaces it.
+    let filter_style = match picker.prefilled {
+        true => theme::get().selection,
+        false => Style::new(),
+    };
+    picker.filter.render(frame, text, filter_style, true);
 
     // The highlighted item in view, the list moving only as far as needed.
     let filtered = picker.filtered();
@@ -1222,18 +1246,14 @@ fn item_help(app: &App) -> Vec<(String, String)> {
         yielding('x', "stop / close a shell"),
         entry("a", "answer what it asks"),
         entry("d", "drop / close a chat or shell"),
-        yielding('!', "a shell here"),
         yielding('p', "keep a chat, or not"),
-        yielding('N', "name a chat"),
+        yielding('N', "name a chat or shell"),
     ];
     match app.key_taken('c') {
-        None => keys.push(entry("n/c/s", "new task / chat / shell")),
-        Some(_) => keys.extend([
-            entry("n", "new task"),
-            entry("(c)", "new chat: taken"),
-            entry("s", "new shell"),
-        ]),
+        None => keys.push(entry("n/c", "new task / chat")),
+        Some(_) => keys.extend([entry("n", "new task"), entry("(c)", "new chat: taken")]),
     }
+    keys.push(entry("s", "shell: here, or anywhere"));
     keys
 }
 
@@ -1336,8 +1356,8 @@ fn drop_closes(app: &App, name: &str, member: Option<&MemberChoice>) -> Option<S
     })
 }
 
-/// A chat's name to type; empty, it shows Claude's `title` again.
-fn render_rename_chat_popup(frame: &mut Frame, name: &TextInput, title: Option<&str>) {
+/// A chat's or shell's name to type, `hint` below it (what empty gives).
+fn render_rename_popup(frame: &mut Frame, title: &str, name: &TextInput, hint: &str) {
     // 2 content rows + 2 border + 2 vertical padding = 6
     let area = frame
         .area()
@@ -1348,7 +1368,7 @@ fn render_rename_chat_popup(frame: &mut Frame, name: &TextInput, title: Option<&
         .border_type(BorderType::Rounded)
         .style(theme::get().popup())
         .border_style(Style::new().fg(theme::get().accent))
-        .title(" Rename Chat ")
+        .title(title.to_string())
         .title_style(Style::new().bold().fg(theme::get().accent))
         .padding(Padding::new(2, 2, 1, 1));
     let inner = block.inner(area);
@@ -1361,11 +1381,7 @@ fn render_rename_chat_popup(frame: &mut Frame, name: &TextInput, title: Option<&
             .areas(name_row);
     frame.render_widget(Span::raw(label), label_area);
     name.render(frame, text, Style::new().bold(), true);
-    let hint = match title {
-        Some(title) => format!("empty: Claude's title, {title}"),
-        None => "empty: Claude's title, once it has one".into(),
-    };
-    frame.render_widget(Line::raw(hint).fg(theme::get().muted), hint_row);
+    frame.render_widget(Line::raw(hint.to_string()).fg(theme::get().muted), hint_row);
 }
 
 /// Asks to drop a task, or (with `member`, the focused member of a task
@@ -3322,7 +3338,7 @@ mod tests {
         app.mode = Mode::Help;
         let s = screen(&mut app, 100, 30);
         show("help, N taken", &s);
-        assert!(s.contains("(N)       name a chat: taken"), "{s}");
+        assert!(s.contains("(N)       name a chat or shell: taken"), "{s}");
         assert!(s.contains("N         notes"), "{s}");
     }
 
@@ -3425,11 +3441,14 @@ mod tests {
             id: id.into(),
             member: Some(member.id().into()),
             dir: member.info.dir.clone(),
-            repo: member.info.repo.clone(),
+            name: None,
+            repo: Some(member.info.repo.clone()),
             number,
             pid: 1,
             opened_at: crate::task::now() - 600,
             viewers: 0,
+            command: None,
+            cwd: None,
         }
     }
 
@@ -3439,11 +3458,14 @@ mod tests {
             id: id.into(),
             member: None,
             dir: format!("/src/{repo}").into(),
-            repo: repo.into(),
+            name: None,
+            repo: Some(repo.into()),
             number,
             pid: 1,
             opened_at: crate::task::now() - 600,
             viewers: 0,
+            command: None,
+            cwd: None,
         }
     }
 
@@ -3612,6 +3634,151 @@ mod tests {
         assert!(!s.contains("Shell #3"), "{s}");
     }
 
+    /// A shell in no repository (home) has its directory where another has
+    /// its repository; a named one its name wherever its number was; `N`
+    /// names it, `s` starts where the selection is.
+    #[test]
+    fn a_shell_at_home_a_named_shell_and_the_shell_picker() {
+        let mut app = shell_dashboard();
+        let home = std::env::var("HOME").unwrap();
+        app.upsert_shell(ShellInfo {
+            repo: None,
+            dir: home.clone().into(),
+            ..checkout_shell("sh-000000aa", "none", 1)
+        });
+        let mut named = worktree_shell(&app, "sh-00000013", "m-1", 3);
+        named.name = Some("logs".into());
+        app.upsert_shell(named);
+        app.selected = 0;
+        let s = screen(&mut app, 80, 40);
+        show("shell at home, a named one", &s);
+        let at_home = s
+            .lines()
+            .skip_while(|l| !l.contains(" shells ─"))
+            .find(|l| l.contains(" ~ ") || l.trim_end().ends_with('~'))
+            .unwrap_or_else(|| panic!("no shell at home: {s}"));
+        assert!(at_home.contains("Shell #1"), "{s}");
+        assert!(s.contains("└ logs") && !s.contains("Shell #3"), "{s}");
+        // The filter finds it by its directory, a named one by its name.
+        app.filter = TextInput::from("logs");
+        let s = screen(&mut app, 80, 40);
+        assert!(
+            s.contains("└ logs") && s.contains("fix-allotment-rounding"),
+            "{s}"
+        );
+        app.filter.clear();
+
+        // What they are doing, dim after their name: what runs, else
+        // where they went; the filter finds them by it.
+        let mut running = worktree_shell(&app, "sh-00000011", "m-1", 1);
+        running.command = Some("cargo test --workspace".into());
+        app.upsert_shell(running);
+        let mut moved = app
+            .shells
+            .iter()
+            .find(|s| s.id == "sh-000000aa")
+            .unwrap()
+            .clone();
+        moved.cwd = Some(format!("{home}/src/dotfiles").into());
+        app.upsert_shell(moved);
+        let s = screen(&mut app, 100, 40);
+        show("shells doing something", &s);
+        assert!(s.contains("├ Shell #1  cargo test --workspace"), "{s}");
+        assert!(s.contains("Shell #1  ~/src/dotfiles"), "{s}");
+        let doing = |s: &str, text: &str| {
+            let line = s.lines().find(|l| l.contains(text)).unwrap();
+            let x = line.find(text).unwrap();
+            line[..x].chars().count() as u16
+        };
+        let x = doing(&s, "cargo test");
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let y = s.lines().position(|l| l.contains("cargo test")).unwrap() as u16;
+        let cell = &terminal.backend().buffer()[(x, y)];
+        assert_eq!(cell.fg, theme::get().muted, "dim: {cell:?}");
+        app.filter = TextInput::from("cargo");
+        let s = screen(&mut app, 100, 40);
+        assert!(
+            s.contains("fix-allotment-rounding") && !s.contains("perf"),
+            "{s}"
+        );
+        app.filter.clear();
+
+        // The pane: named after it, where it runs, what it is doing.
+        for (id, title) in [
+            ("sh-000000aa", "╭ Shell #1 · ~ · ~/src/dotfiles ─"),
+            (
+                "sh-00000011",
+                "╭ Shell #1 · fix-allotment-rounding · cargo test --workspace ─",
+            ),
+            ("sh-00000013", "╭ logs · fix-allotment-rounding ─"),
+        ] {
+            select_shell(&mut app, id);
+            app.peek = agent_screen(id, &["$ ls"]);
+            let s = screen(&mut app, 100, 40);
+            assert!(s.contains(title), "{title}: {s}");
+        }
+
+        // Naming it.
+        app.mode = Mode::RenameShell {
+            id: "sh-000000aa".into(),
+            label: "Shell #1 of ~".into(),
+            number: 1,
+            name: TextInput::from("notes"),
+        };
+        let (s, cursor) = screen_and_cursor(&mut app, 100, 30);
+        show("rename shell", &s);
+        assert!(s.contains("Rename Shell"), "{s}");
+        assert!(s.contains("Name: notes"), "{s}");
+        assert!(s.contains("Shell #1 of ~; empty: Shell #1"), "{s}");
+        assert!(s.contains("enter:rename (empty: Shell #1)"), "{s}");
+        assert!(cursor.is_some());
+
+        // The picker of `s`: where the selection is first, its name in the
+        // filter, shown as selected (the first key replaces it).
+        use super::super::app::PickerItem;
+        let item = |display: &str, id: &str| PickerItem {
+            display: display.into(),
+            id: id.into(),
+        };
+        let mut picker = PickerState::new(
+            "New shell · where",
+            vec![
+                item("fix-allotment-rounding (here)", super::super::app::HERE),
+                item("~ (home)", &home),
+                item("enter path...", "__enter_path__"),
+                item("backend", "/src/backend"),
+            ],
+        );
+        picker.prefill("fix-allotment-rounding");
+        app.mode = Mode::PickProject(picker, Purpose::Shell);
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let lines: Vec<String> = (0..30)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let s = lines.join("\n");
+        show("shell picker", &s);
+        assert!(s.contains("New shell · where"), "{s}");
+        let (y, row) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.contains("> fix-allotment-rounding"))
+            .unwrap_or_else(|| panic!("no filter: {s}"));
+        let x = row.find("> fix").unwrap() + 2;
+        let x = row[..x].chars().count() as u16;
+        let filter = buf[(x, y as u16)].style();
+        assert!(
+            filter.add_modifier.contains(Modifier::REVERSED),
+            "{filter:?}"
+        );
+        assert!(s.contains("fix-allotment-rounding (here)"), "{s}");
+        assert!(!s.contains("~ (home)"), "the filter hides it: {s}");
+    }
+
     #[test]
     fn a_shell_s_pane_is_its_screen_named_after_where_it_runs() {
         let mut app = shell_dashboard();
@@ -3710,13 +3877,15 @@ mod tests {
             "enter:type",
             "f:full screen",
             "d:close",
+            "N:rename",
             "v:scroll",
-            "!:shell here",
-            "s:new shell",
+            "s:shell",
         ] {
             assert!(footer.contains(hint), "{hint}: {footer}");
         }
-        for hint in ["x:stop", "r:run", "d:drop", "a:answer", "p:keep", "h/l"] {
+        for hint in [
+            "x:stop", "r:run", "d:drop", "a:answer", "p:keep", "h/l", "!:",
+        ] {
             assert!(!footer.contains(hint), "{hint}: {footer}");
         }
         // On a task, stop is `x`.
@@ -3734,35 +3903,42 @@ mod tests {
             "Task, chat or shell",
             "x         stop / close a shell",
             "d         drop / close a chat or shell",
-            "!         a shell here",
-            "n/c/s     new task / chat / shell",
+            "N         name a chat or shell",
+            "n/c       new task / chat",
+            "s         shell: here, or anywhere",
         ] {
             assert!(s.contains(text), "{text}: {s}");
         }
 
-        // `!` and `x` taken by custom commands: theirs, in the help too.
+        // `x` and `N` taken by custom commands: theirs, in the help too;
+        // `!` is no dashboard key, a command's like any other.
         let command = |key: &str, name: &str| crate::config::CustomCommand {
             name: name.into(),
             key: key.into(),
             command: "true".into(),
         };
-        app.commands = vec![command("!", "htop"), command("x", "explore")];
+        app.commands = vec![
+            command("!", "htop"),
+            command("x", "explore"),
+            command("N", "notes"),
+        ];
         app.mode = Mode::Normal;
         let s = screen(&mut app, 180, 30);
         let footer = s.lines().last().unwrap();
         assert!(
-            !footer.contains("x:stop") && !footer.contains("!:shell here"),
+            !footer.contains("x:stop") && !footer.contains("N:rename"),
             "{footer}"
         );
         assert!(
-            footer.contains("!:htop") && footer.contains("x:explore"),
+            footer.contains("!:htop") && footer.contains("x:explore") && footer.contains("N:notes"),
             "{footer}"
         );
         app.mode = Mode::Help;
         let s = screen(&mut app, 100, 40);
-        show("help, ! and x taken", &s);
+        show("help, x and N taken", &s);
         assert!(s.contains("(x)       stop / close a shell: taken"), "{s}");
-        assert!(s.contains("(!)       a shell here: taken"), "{s}");
+        assert!(s.contains("(N)       name a chat or shell: taken"), "{s}");
+        assert!(!s.contains("(!)"), "{s}");
     }
 
     // -- Help, filter, prompts -------------------------------------------

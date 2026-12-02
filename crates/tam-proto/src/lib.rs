@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Protocol version. Increment on any breaking wire format change.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// What an agent is doing right now.
 /// Agents that exit (successfully or with error) are cleaned up immediately —
@@ -391,7 +391,8 @@ pub struct SessionInfo {
 }
 
 /// A shell: the user's `$SHELL` on a PTY the daemon runs, in a task
-/// member's worktree or a repository's main checkout. Not an agent: no
+/// member's worktree, a repository's main checkout, or any directory. Not
+/// an agent: no
 /// state, hooks, runs or messages, and nothing of it in the ledger (a
 /// daemon restart closes it). Its screen, keys, attach and size go through
 /// the requests an agent's do, with its id.
@@ -404,13 +405,22 @@ pub struct ShellInfo {
     /// main checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
-    /// Where it runs: the member's worktree, or the main checkout.
+    /// The name the user gave it (`RenameShell`); `None`: it is `Shell #3`.
+    /// Kept by the daemon only, as the shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Where it opened: the directory asked for (the member's worktree,
+    /// the main checkout, or a directory in either), or any directory.
     pub dir: PathBuf,
-    /// Repository name (the directory name of its main checkout).
-    pub repo: String,
+    /// Repository name (the directory name of its main checkout); `None`
+    /// for a directory in neither a member's worktree nor a main checkout
+    /// (`$HOME`, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// Its number among the shells of its place (a member, a main
-    /// checkout): the highest one open there when it opened, plus one; 1
-    /// when none was. It never changes: `Shell #3` stays `Shell #3`.
+    /// checkout, a directory): the highest one open there when it opened,
+    /// plus one; 1 when none was. It never changes: `Shell #3` stays
+    /// `Shell #3`.
     pub number: u32,
     /// Pid of its process (of the wrapper, which should `exec` the shell).
     pub pid: u32,
@@ -419,12 +429,24 @@ pub struct ShellInfo {
     /// Clients attached to it, or typing into it (`WatchScreen.viewing`).
     #[serde(default)]
     pub viewers: usize,
+    /// What runs in its foreground when that is not the shell itself: the
+    /// command line (`cargo test`; on macOS the program's name only).
+    /// `None` at the prompt. The daemon looks every second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Where it is now: the shell's current directory, as it `cd`s (`dir`
+    /// is where it opened). `None` when it cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 impl ShellInfo {
-    /// How to name it to the user: `Shell #3`.
-    pub fn name(&self) -> String {
-        format!("Shell #{}", self.number)
+    /// How to name it to the user: its name, else `Shell #3`.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => format!("Shell #{}", self.number),
+        }
     }
 }
 
@@ -438,6 +460,10 @@ pub enum ShellPlace {
     /// A repository's main checkout (an absolute path, not a linked
     /// worktree nor a directory inside the checkout).
     Checkout(PathBuf),
+    /// A directory (absolute): the shell opens there, and belongs to the
+    /// member whose worktree holds it (as `Member`, refused alike), else to
+    /// the main checkout holding it, else to the directory itself.
+    Dir(PathBuf),
 }
 
 /// A new task member's worktree: one the client created (`CreateTask`), or
@@ -955,8 +981,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    /// Open a shell on a task member's worktree or a repository's main
-    /// checkout: `$SHELL` of `env` (of the daemon's environment when
+    /// Open a shell on a task member's worktree, a repository's main
+    /// checkout or a directory: `$SHELL` of `env` (of the daemon's environment when
     /// empty), else `/bin/sh`, through `wrapper`. Refused for a member
     /// whose worktree is gone or broken, or whose task is being dropped.
     /// Replies `Shell`; pushes `ShellOpened`.
@@ -979,6 +1005,13 @@ pub enum Request {
     /// it. Replies `Shell`, the shell as it was; pushes `ShellClosed`.
     CloseShell {
         id: String,
+    },
+    /// Name a shell (`None`, or blank: `Shell #3` again). The name is a
+    /// label, never a target. Replies `Shell`; pushes `ShellUpdated`.
+    RenameShell {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
 }
 
@@ -1334,6 +1367,10 @@ pub enum Event {
         id: String,
     },
     ShellOpened {
+        shell: ShellInfo,
+    },
+    /// A shell changed: renamed, or what runs in it or where it is.
+    ShellUpdated {
         shell: ShellInfo,
     },
     /// A shell is gone: it exited, was closed, or went with its member's
@@ -2851,19 +2888,22 @@ mod tests {
         ShellInfo {
             id: "sh-0000abcd".into(),
             member: Some("m-1".into()),
+            name: None,
             dir: PathBuf::from("/w/api--fix"),
-            repo: "api".into(),
+            repo: Some("api".into()),
             number: 3,
             pid: 42,
             opened_at: 100,
             viewers: 0,
+            command: None,
+            cwd: None,
         }
     }
 
     #[test]
     fn shell_wire_format() {
         let shell = sample_shell();
-        assert_eq!(shell.name(), "Shell #3");
+        assert_eq!(shell.label(), "Shell #3");
         let json = serde_json::to_string(&shell).unwrap();
         assert_eq!(
             json,
@@ -2878,6 +2918,32 @@ mod tests {
         let json = serde_json::to_string(&checkout).unwrap();
         assert!(!json.contains("member"), "{json}");
         assert_eq!(serde_json::from_str::<ShellInfo>(&json).unwrap(), checkout);
+        // Named, in a directory no repository has.
+        let home = ShellInfo {
+            member: None,
+            name: Some("logs".into()),
+            repo: None,
+            ..sample_shell()
+        };
+        assert_eq!(home.label(), "logs");
+        let json = serde_json::to_string(&home).unwrap();
+        assert_eq!(
+            json,
+            r#"{"id":"sh-0000abcd","name":"logs","dir":"/w/api--fix","number":3,"pid":42,"opened_at":100,"viewers":0}"#
+        );
+        assert_eq!(serde_json::from_str::<ShellInfo>(&json).unwrap(), home);
+        // What it is doing.
+        let busy = ShellInfo {
+            command: Some("cargo test".into()),
+            cwd: Some(PathBuf::from("/w/api--fix/src")),
+            ..sample_shell()
+        };
+        let json = serde_json::to_string(&busy).unwrap();
+        assert!(
+            json.ends_with(r#""viewers":0,"command":"cargo test","cwd":"/w/api--fix/src"}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<ShellInfo>(&json).unwrap(), busy);
 
         for (request, json) in [
             (
@@ -2896,7 +2962,29 @@ mod tests {
                 },
                 r#"{"type":"open_shell","on":{"checkout":"/src/api"},"env":{"SHELL":"zsh"},"wrapper":["direnv","exec","."]}"#,
             ),
+            (
+                Request::OpenShell {
+                    on: ShellPlace::Dir(PathBuf::from("/home/u")),
+                    env: AgentEnv::default(),
+                    wrapper: Vec::new(),
+                },
+                r#"{"type":"open_shell","on":{"dir":"/home/u"}}"#,
+            ),
             (Request::ListShells, r#"{"type":"list_shells"}"#),
+            (
+                Request::RenameShell {
+                    id: "sh-0000abcd".into(),
+                    name: Some("logs".into()),
+                },
+                r#"{"type":"rename_shell","id":"sh-0000abcd","name":"logs"}"#,
+            ),
+            (
+                Request::RenameShell {
+                    id: "sh-0000abcd".into(),
+                    name: None,
+                },
+                r#"{"type":"rename_shell","id":"sh-0000abcd"}"#,
+            ),
             (
                 Request::CloseShell {
                     id: "sh-0000abcd".into(),
@@ -2916,6 +3004,9 @@ mod tests {
     fn shell_events_and_responses_are_told_apart() {
         for event in [
             Event::ShellOpened {
+                shell: sample_shell(),
+            },
+            Event::ShellUpdated {
                 shell: sample_shell(),
             },
             Event::ShellClosed {

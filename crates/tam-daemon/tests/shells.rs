@@ -338,12 +338,12 @@ async fn shells_open_on_members_and_checkouts_and_are_numbered() {
         (
             one.member.as_deref(),
             &one.dir,
-            one.repo.as_str(),
+            one.repo.as_deref(),
             one.number
         ),
-        (Some(m.id.as_str()), &m.dir, "api", 1)
+        (Some(m.id.as_str()), &m.dir, Some("api"), 1)
     );
-    assert_eq!(one.name(), "Shell #1");
+    assert_eq!(one.label(), "Shell #1");
     let two = conn.shell(&open(member(&m.id), &sh)).await;
     assert_eq!(
         (two.member.as_deref(), two.number),
@@ -354,10 +354,10 @@ async fn shells_open_on_members_and_checkouts_and_are_numbered() {
         (
             main.member.as_deref(),
             &main.dir,
-            main.repo.as_str(),
+            main.repo.as_deref(),
             main.number
         ),
-        (None, &api, "api", 1)
+        (None, &api, Some("api"), 1)
     );
     for shell in [&one, &two, &main] {
         let Event::ShellOpened { shell: told } = events
@@ -455,6 +455,184 @@ async fn shells_open_on_members_and_checkouts_and_are_numbered() {
     events
         .event(|e| matches!(e, Event::ShellClosed { id } if *id == again.id))
         .await;
+}
+
+fn dir(dir: &Path) -> ShellPlace {
+    ShellPlace::Dir(dir.to_path_buf())
+}
+
+/// A directory: the shell opens there, and belongs to the member whose
+/// worktree holds it, else to the main checkout holding it, else to the
+/// directory itself (a home, a linked worktree no task has). A name is a
+/// label: given, taken back, pushed to clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shells_open_in_any_directory_and_take_a_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let sock = root.join("d.sock");
+    start_daemon(&sock, &root.join("ledger.jsonl")).await;
+    let mut events = Conn::subscribed(&sock).await;
+    let mut conn = Conn::connect(&sock).await;
+    let api = repo(&root, "api");
+    let task = conn.task(&create(&root, "feat", &[&api])).await;
+    let m = task.members[0].clone();
+    let sh = env(&root, None, "sh", &[]);
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    let src = m.dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(api.join("docs")).unwrap();
+    let loose = root.join("w").join("api--loose");
+    git(
+        &api,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "loose",
+            loose.to_str().unwrap(),
+        ],
+    );
+    let loose = loose.canonicalize().unwrap();
+
+    // In no repository: its own place, numbered there, no repository.
+    let h1 = conn.shell(&open(dir(&home), &sh)).await;
+    assert_eq!(
+        (h1.member.as_deref(), &h1.dir, h1.repo.as_deref(), h1.number),
+        (None, &home, None, 1)
+    );
+    let h2 = conn.shell(&open(dir(&home), &sh)).await;
+    assert_eq!(h2.number, 2);
+    let notes = conn.shell(&open(dir(&home.join("notes")), &sh)).await;
+    assert_eq!((notes.repo.as_deref(), notes.number), (None, 1));
+    let pwd = run_in(&mut conn, &h1.id, "pwd -P", &root.join("pwd-home")).await;
+    assert_eq!(Path::new(&pwd), home);
+
+    // In a member's worktree, or a directory in it: the member's, numbered
+    // with the shells opened on it, in the directory asked for.
+    let on_member = conn.shell(&open(member("feat"), &sh)).await;
+    let in_tree = conn.shell(&open(dir(&m.dir), &sh)).await;
+    let in_src = conn.shell(&open(dir(&src), &sh)).await;
+    assert_eq!(
+        [&on_member, &in_tree, &in_src].map(|s| (s.member.as_deref(), s.number)),
+        [1, 2, 3].map(|n| (Some(m.id.as_str()), n))
+    );
+    assert_eq!(
+        (&in_src.dir, in_src.repo.as_deref()),
+        (&src.canonicalize().unwrap(), Some("api"))
+    );
+    let pwd = run_in(&mut conn, &in_src.id, "pwd -P", &root.join("pwd-src")).await;
+    assert_eq!(Path::new(&pwd), src.canonicalize().unwrap());
+
+    // In a main checkout, or a directory in it: the checkout's.
+    let main = conn.shell(&open(checkout(&api), &sh)).await;
+    let main_dir = conn.shell(&open(dir(&api), &sh)).await;
+    let docs = conn.shell(&open(dir(&api.join("docs")), &sh)).await;
+    assert_eq!(
+        [&main, &main_dir, &docs].map(|s| (s.member.as_deref(), s.repo.as_deref(), s.number)),
+        [1, 2, 3].map(|n| (None, Some("api"), n))
+    );
+    assert_eq!(docs.dir, api.join("docs"));
+
+    // A linked worktree no task has is a directory like any other.
+    let wt = conn.shell(&open(dir(&loose), &sh)).await;
+    assert_eq!(
+        (wt.member.as_deref(), &wt.dir, wt.repo.as_deref(), wt.number),
+        (None, &loose, None, 1)
+    );
+
+    // Refused: a relative path, a directory that is not there.
+    let why = conn.refused(&open(dir(Path::new("home")), &sh)).await;
+    assert!(why.contains("not an absolute path"), "{why}");
+    let why = conn.refused(&open(dir(&root.join("nowhere")), &sh)).await;
+    assert!(why.contains("no such directory"), "{why}");
+
+    // A name: trimmed, told to clients, listed; blank takes it back.
+    let rename = |id: &str, name: Option<&str>| Request::RenameShell {
+        id: id.into(),
+        name: name.map(str::to_string),
+    };
+    let named = conn.shell(&rename(&h1.id, Some("  logs "))).await;
+    assert_eq!(
+        (named.name.as_deref(), named.label()),
+        (Some("logs"), "logs".into())
+    );
+    let Event::ShellUpdated { shell: told } = events
+        .event(|e| matches!(e, Event::ShellUpdated { shell } if shell.id == h1.id))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(told, named);
+    let listed = conn.shells().await;
+    let listed = listed.iter().find(|s| s.id == h1.id).unwrap();
+    assert_eq!(listed.name.as_deref(), Some("logs"));
+    let unnamed = conn.shell(&rename(&h1.id, Some("   "))).await;
+    assert_eq!(
+        (unnamed.name.as_deref(), unnamed.label()),
+        (None, "Shell #1".into())
+    );
+    let why = conn.refused(&rename(&h1.id, Some("a\x1bb"))).await;
+    assert!(why.contains("control characters"), "{why}");
+    conn.shell(&close(&h2.id)).await;
+    let why = conn.refused(&rename(&h2.id, Some("x"))).await;
+    assert!(why.contains("not found"), "{why}");
+
+    conn.request(&Request::Shutdown).await;
+}
+
+/// What runs in a shell's foreground (not the shell at its prompt) and
+/// where it `cd`d: watched by the daemon, pushed as `ShellUpdated`, in
+/// `ListShells`. Bash: an interactive shell with job control, as a user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_says_what_runs_in_it_and_where_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let sock = root.join("d.sock");
+    start_daemon(&sock, &root.join("ledger.jsonl")).await;
+    let mut events = Conn::subscribed(&sock).await;
+    let mut conn = Conn::connect(&sock).await;
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join("sub")).unwrap();
+    let shell = conn
+        .shell(&open(dir(&home), &env(&root, None, "bash", &[])))
+        .await;
+    // At its prompt, where it opened.
+    assert_eq!(
+        (shell.command.as_deref(), shell.cwd.as_ref()),
+        (None, Some(&home))
+    );
+    let id = shell.id.clone();
+    let updated = |pred: fn(&ShellInfo) -> bool| {
+        let id = id.clone();
+        move |e: &Event| matches!(e, Event::ShellUpdated { shell } if shell.id == id && pred(shell))
+    };
+
+    conn.request(&keys(&id, "cd sub\n")).await;
+    let Event::ShellUpdated { shell: moved } = events
+        .event(updated(|s| {
+            s.cwd.as_ref().is_some_and(|d| d.ends_with("sub"))
+        }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(moved.command, None);
+    assert_eq!(moved.cwd, Some(home.join("sub")));
+
+    conn.request(&keys(&id, "sleep 30\n")).await;
+    events
+        .event(updated(|s| s.command.as_deref() == Some("sleep 30")))
+        .await;
+    let listed = conn.shells().await;
+    assert_eq!(listed[0].command.as_deref(), Some("sleep 30"));
+
+    // Back at the prompt.
+    conn.request(&keys(&id, "\x03")).await;
+    events.event(updated(|s| s.command.is_none())).await;
+
+    conn.request(&Request::Shutdown).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

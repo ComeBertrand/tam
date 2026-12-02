@@ -4,7 +4,8 @@
 //! shares the wording (where a shell runs, what a drop closes).
 //!
 //! A shell has no name a command takes but its id (`sh-…`): every hint tam
-//! prints names it by its id.
+//! prints names it by its id. The name a user gives it (`tam rename`, `N`
+//! in the dashboard) is a label only.
 
 use std::path::{Path, PathBuf};
 
@@ -16,14 +17,34 @@ use crate::schema;
 use crate::script::{self, ErrorKind};
 
 /// Where a shell runs, as the user knows it: its member's label (the task's
-/// name, or `<task>/<member>`), else its repository.
+/// name, or `<task>/<member>`), else its repository, else its directory.
 pub fn place(shell: &ShellInfo, member_label: Option<String>) -> String {
-    member_label.unwrap_or_else(|| shell.repo.clone())
+    member_label.unwrap_or_else(|| where_(shell))
 }
 
-/// `Shell #3 of fix-api`.
+/// Where a shell not in a worktree runs: its repository, else its
+/// directory (`~`).
+pub fn where_(shell: &ShellInfo) -> String {
+    match &shell.repo {
+        Some(repo) => repo.clone(),
+        None => crate::shorten_home(&shell.dir.display().to_string()),
+    }
+}
+
+/// What a shell is doing, shown next to its label: what runs in it
+/// (`cargo test`), else where it went (its current directory, when not
+/// where it opened); `None` at its prompt where it opened.
+pub fn doing(shell: &ShellInfo) -> Option<String> {
+    if let Some(command) = &shell.command {
+        return Some(command.clone());
+    }
+    let cwd = shell.cwd.as_ref().filter(|cwd| **cwd != shell.dir)?;
+    Some(crate::shorten_home(&cwd.display().to_string()))
+}
+
+/// `Shell #3 of fix-api` (`logs of fix-api`, named).
 pub fn named(shell: &ShellInfo, place: &str) -> String {
-    format!("{} of {place}", shell.name())
+    format!("{} of {place}", shell.label())
 }
 
 /// `1 shell`, `3 shells`.
@@ -62,21 +83,52 @@ pub fn misnamed(shell: &ShellInfo, not: &str) -> anyhow::Error {
         format!(
             "'{id}' is a shell ({}), not {not}: tam attach {id} types into it, tam stop {id} \
              closes it",
-            shell.name()
+            shell.label()
         ),
     )
 }
 
 /// `Shell #3 of fix-api`, its member's label asked of the daemon.
 pub async fn describe(client: &mut Client, shell: &ShellInfo) -> String {
-    let label = match &shell.member {
-        Some(member) => match client.resolve_member(Some(member), None).await {
-            Ok((task, member, _)) => Some(task.member_label(&member)),
-            Err(_) => None,
-        },
-        None => None,
-    };
+    let label = member_of(client, shell).await.map(|(_, label)| label);
     named(shell, &place(shell, label))
+}
+
+/// The task and label of the member whose worktree `shell` runs in.
+async fn member_of(client: &mut Client, shell: &ShellInfo) -> Option<(String, String)> {
+    let member = shell.member.as_ref()?;
+    let (task, member, _) = client.resolve_member(Some(member), None).await.ok()?;
+    let label = task.member_label(&member);
+    Some((task.name, label))
+}
+
+/// `tam rename SHELL [NAME]`: name a shell, or with no name take its name
+/// away (it is `Shell #3` again). A label only: no command takes it.
+pub async fn rename(
+    client: &mut Client,
+    target: &str,
+    name: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let shell = match client.resolve_target(target).await? {
+        Target::Shell(shell) => shell,
+        // A shell's id is never a member's or a chat's.
+        _ => unreachable!("'{target}' has the shape of a shell's id"),
+    };
+    let renamed = client.rename_shell(&shell.id, name).await?;
+    if json {
+        let task = member_of(client, &renamed).await.map(|(task, _)| task);
+        return print_json(&schema::ShellDoc::new(&renamed, task));
+    }
+    match &renamed.name {
+        Some(name) => println!("Shell {} is named '{name}'.", renamed.id),
+        None => println!(
+            "Shell {} has no name: it is {}.",
+            renamed.id,
+            renamed.label()
+        ),
+    }
+    Ok(())
 }
 
 /// What `tam shell` was asked for.
@@ -216,11 +268,14 @@ mod tests {
             id: format!("sh-0000000{number}"),
             member: member.map(str::to_string),
             dir: "/w/api--feat".into(),
-            repo: "api".into(),
+            name: None,
+            repo: Some("api".into()),
             number,
             pid: 7,
             opened_at: 10,
             viewers: 0,
+            command: None,
+            cwd: None,
         }
     }
 

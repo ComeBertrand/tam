@@ -100,7 +100,7 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | `a` | Answer what the agent asks: a permission, a plan, a question |
 | `n` | New task, in one or several repositories |
 | `c` | New chat, fresh or from the repository's Claude history |
-| `!` | Open a shell in the selected worktree |
+| `s` | Open a shell: in the selected worktree (`s` `enter`), at home, anywhere |
 | `r` / `R` | Start the agent: resume its session / start a new one |
 | `x` | Stop the agent |
 | `d` | Drop the task |
@@ -119,7 +119,7 @@ The mouse works too: click to select, scroll the pane, drag over it to copy. The
 | **Task** | A named unit of work: a branch, its worktree and its Claude Code session. `tam new NAME` makes one, `tam drop NAME` cleans it up. |
 | **Member** | One worktree of a task, with at most one agent. A task has one member per repository: `tam new feat -r api -r web` makes `feat/api` and `feat/web`. |
 | **Chat** | A Claude session on a repository's main checkout, with no branch or worktree of its own: for questions, debugging, a deployment. `tam chat`, or `c` in the dashboard. Closed after 3 days without use, unless kept. |
-| **Shell** | Your `$SHELL`, kept running by the daemon in a worktree or a main checkout. `tam shell`, or `!` in the dashboard. |
+| **Shell** | Your `$SHELL`, kept running by the daemon in a worktree, a main checkout or any directory. `tam shell`, or `s` in the dashboard. |
 | **Daemon** | Owns the agents and shells. Starts with your first command and exits 30 seconds after the last agent, shell and client are gone. |
 
 ### Status

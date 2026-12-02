@@ -94,31 +94,42 @@ fn shell_rows(shells: &[ShellInfo], member: &Member, indent: &str) -> Vec<[Strin
         .map(|(i, shell)| {
             let tree = if i == last { "└─" } else { "├─" };
             let mut row: [String; 6] = Default::default();
-            row[1] = format!("{indent}{tree} {} ({})", shell.name(), shell.id);
+            let doing = crate::shell::doing(shell).map_or_else(String::new, |d| format!(" · {d}"));
+            row[1] = format!("{indent}{tree} {} ({}){doing}", shell.label(), shell.id);
             row
         })
         .collect()
 }
 
 /// The columns of the table of the shells on main checkouts: named by
-/// their ids, where they run as chats show it.
-const SHELL_HEADER: [&str; 3] = ["SHELL", "ID", "DIR"];
+/// their ids, where they opened as chats show it, then what they are doing
+/// (`shell::doing`), when one is doing something.
+const SHELL_HEADER: [&str; 4] = ["SHELL", "ID", "DIR", "NOW"];
 
-/// The table of the shells on main checkouts (those in a task's worktree
-/// are below its member), in the order given; nothing without them.
+/// The table of the shells on main checkouts and other directories (those
+/// in a task's worktree are below its member), in the order given; nothing
+/// without them.
 pub fn shell_lines(shells: &[ShellInfo]) -> Vec<String> {
     let mut rows = vec![SHELL_HEADER.map(String::from)];
     for shell in shells.iter().filter(|s| s.member.is_none()) {
         rows.push([
-            shell.name(),
+            shell.label(),
             shell.id.clone(),
             shorten_home(&shell.dir.display().to_string()),
+            crate::shell::doing(shell).unwrap_or_default(),
         ]);
     }
     if rows.len() == 1 {
         return Vec::new();
     }
-    table(&rows, [false; 3])
+    if rows[1..].iter().all(|row| row[3].is_empty()) {
+        let rows: Vec<[String; 3]> = rows
+            .into_iter()
+            .map(|[shell, id, dir, _]| [shell, id, dir])
+            .collect();
+        return table(&rows, [false; 3]);
+    }
+    table(&rows, [false; 4])
 }
 
 /// The columns of the chats' table: a chat is shown by its label (its
@@ -345,11 +356,14 @@ mod tests {
             id: id.into(),
             member: member.map(str::to_string),
             dir: dir.into(),
-            repo: "api".into(),
+            name: None,
+            repo: Some("api".into()),
             number,
             pid: 1,
             opened_at: 0,
             viewers: 0,
+            command: None,
+            cwd: None,
         }
     }
 
@@ -410,6 +424,31 @@ mod tests {
         };
         assert_eq!(header, "SHELL     ID           DIR", "{shown}");
         assert_eq!(main, "Shell #1  sh-0000main  /src/api", "{shown}");
+
+        // What they are doing: what runs, else where they went.
+        let mut shells = shells;
+        for shell in &mut shells {
+            match shell.id.as_str() {
+                "sh-0000main" => shell.cwd = Some("/src/api/docs".into()),
+                "sh-0000fix3" => shell.command = Some("cargo test".into()),
+                _ => shell.cwd = Some(shell.dir.clone()),
+            }
+        }
+        let table = shell_lines(&shells);
+        assert_eq!(
+            table[0], "SHELL     ID           DIR       NOW",
+            "{table:?}"
+        );
+        assert_eq!(
+            table[1], "Shell #1  sh-0000main  /src/api  /src/api/docs",
+            "{table:?}"
+        );
+        let shown = super::lines(&tasks, &shells).join("\n");
+        assert!(
+            shown.contains("└─ Shell #3 (sh-0000fix3) · cargo test"),
+            "{shown}"
+        );
+        assert!(shown.contains("├─ Shell #1 (sh-0000fix1)\n"), "{shown}");
     }
 
     fn chat(id: &str, name: Option<&str>, agents: &[AgentInfo]) -> Chat {

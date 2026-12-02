@@ -381,7 +381,7 @@ adopt). `tam-cli` depends on all three.
   counts as viewing too. No page keys: `pgup`/`pgdn` do nothing, and
   ctrl-u/d/f/b neither (never `d`'s drop or `f`'s attach); the wheel over
   the pane and `home`/`end` scroll in the list's mode too. Member actions
-  (enter, `x`, `r`, `R`, `a`, `!`, custom commands) apply to the focused
+  (enter, `x`, `r`, `R`, `a`, `s`, custom commands) apply to the focused
   member, chat or shell (`App::focused`, an `app::Focused`; `focused_member` for
   task-only code): the one the pane shows: the most urgent one when
   the selection landed on the task, pinned while the task stays selected (a
@@ -539,7 +539,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `!` and `x` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v` and `x` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it, hooks too), the key runs the
   custom command (`App::key_taken`, checked first in `handle_normal_key`),
@@ -548,20 +548,26 @@ adopt). `tam-cli` depends on all three.
   (`RESERVED_KEYS`).
 - **Shells in the dashboard (#82)** — `App::shells` (`ShellInfo`s, in
   opening order), from `ListShells` at start (none from a daemon older than
-  shells), then `ShellOpened` (`App::upsert_shell`: the reply to `OpenShell`
-  and its event are one shell) and `ShellClosed` (`App::remove_shell`). A
-  shell's row (`table::shell_cell`) is `Shell #N` alone: no status, time or
+  shells), then `ShellOpened` and `ShellUpdated` (`App::upsert_shell`: the
+  reply to `OpenShell` and its event are one shell) and `ShellClosed`
+  (`App::remove_shell`). A shell's row (`table::shell_cell`) is its label
+  alone (`ShellInfo::label`: its name, else `Shell #N`): no status, time or
   context (a shell has none, so never "need you", the spinner or the
   attention sort), and no mark (its name, its branch or its section tell it
-  apart). A shell in a worktree is a `Row::Shell { tree: Some(app::Branch) }`
+  apart); after it, dim, what it is doing (`table::shell_name`,
+  `shell::doing`: its `command`, else its `cwd` when not its `dir`). A
+  shell in a worktree is a `Row::Shell { tree: Some(app::Branch) }`
   below its member (`App::member_shells`, by number): below the task's own
   row for a task of one (` ├`/` └`), below the member's row in a task with
   several (` │ └` under a member that is not the last, `   └` under the
   last). It shows with its task, wherever the task sorts or the filter
-  takes it. Those on main checkouts have the section after the chats, in
-  opening order, their repository (dim) where a task has its branch;
-  attention first, they come last, the repository in REPO and `shell` in
-  BRANCH. The filter matches their repository. Each is an `Entry::Shell`
+  takes it (the filter takes a task by its shells' names and what they
+  are doing too). The others
+  (main checkouts, any directory) have the section after the chats, in
+  opening order, their repository, else their directory (`shell::where_`:
+  `~`), dim where a task has its branch; attention first, they come last,
+  that in REPO and `shell` in BRANCH. The filter matches that, their
+  name and what they are doing. Each is an `Entry::Shell`
   (`Pick::Shell(id)`): `visible_entries` puts a worktree's after its task's
   entry and the others after the chats (last, attention first), so
   `table::render` maps a member's row to its task's entry past the shells
@@ -571,12 +577,26 @@ adopt). `tam-cli` depends on all three.
   shell's id), what `enter` types into (`Mode::Terminal { agent }` then
   holds the shell's id), what `f`/`shift-enter` attach to (no provider in
   the status bar) and `v` scrolls. The pane's title is `Shell #3 · fix-api`
-  (its member's label, else its repository). `focused_member` is `None` on a
-  shell: `r`, `R`, `←`/`→` and the drop do nothing there, and `a`, `p`, `N`
-  neither. `!` (`shell_here`) opens a shell in the focused member's
-  worktree, a chat's main checkout, or where the selected shell runs; `s`
-  opens the repository picker (`Purpose::Shell`, as `c`'s), then one on the
-  checkout picked. Both are `Action::OpenShell`: `open_shell` sends
+  (its label, then its member's label, else its repository, else its
+  directory: `shell::place`; then what it is doing). `focused_member` is `None` on a shell: `r`,
+  `R`, `←`/`→` and the drop do nothing there, and `a`, `p` neither. `N`
+  names it (`Mode::RenameShell`, `RenameShell`; empty: its number again; a
+  refusal opens a notice). `s` is the one key that opens a shell (`!`
+  was the other, gone: the owner wanted one): the picker
+  (`Mode::PickProject(_, Purpose::Shell)`, `start_pick_project`) whose first
+  item (`app::HERE`, kept first whenever it matches, and kept by
+  `set_projects` as `__` items are) is `shell_here`: the focused member's
+  worktree (`Member(id)`), a chat's main checkout (`Checkout`), where the
+  selected shell runs (its member, else `Dir` of its directory); its
+  label (`fix-api`, `api`, `~`) is in the filter, `PickerState::prefill`ed:
+  drawn in the selection's style, the first character typed or pasted
+  replaces it, backspace or `delete` clears it, a cursor key keeps it to
+  edit (`PickerState::edit`, `prefilled`), so `s` `enter` opens one there
+  and `s` then typing is one key from anywhere else. Then `~ (home)`, `.`
+  (the dashboard's cwd, unless it is home), `enter path...` (any
+  directory, `~/` expanded: `expand_home`), the projects. Every other pick
+  is `ShellPlace::Dir(path)` (`shell_picked`): the daemon decides where it
+  belongs. All are `Action::OpenShell`: `open_shell` sends
   `OpenShell` (`Client::open_shell`: `repos::agent_env` and `[spawn]
   wrapper`, as `run_agent`), then `App::take_shell` lists it, selects it
   (the filter emptied if it would hide it) and gives it the keyboard, the
@@ -588,11 +608,11 @@ adopt). `tam-cli` depends on all three.
   into or scrolled, the pane gives the keyboard back first
   (`stop_typing("the shell closed")`, the keys still coming dropped).
   Custom commands on a shell in a worktree get its member's `{task}`, `{id}`
-  and `{dir}`; on a main checkout's, its name, its id and the checkout
+  and `{dir}`; on another, its label, its id and its directory
   (`Focused::command_values`). The drop dialogs say how many shells a drop
-  closes (`ui::drop_closes`). Footer: `!:shell here`, and `s:new shell`, the
-  first hint to go. `!` and `x` are in `config::YIELDING_KEYS`, `s` stays
-  reserved.
+  closes (`ui::drop_closes`). Footer: `s:shell`, `N:rename` on a chat or a
+  shell. `x` and `N` are in `config::YIELDING_KEYS`, `s` stays reserved;
+  `!` is no dashboard key (a custom command's like any).
 - **Dashboard colours** — `tui/theme.rs`: colours by role (`theme::get()`),
   never a `Color::` in the drawing code. `DARK` (24-bit) when `COLORTERM`
   says truecolor or `[tui] theme = "dark"`, else `ANSI` (the terminal's 16
@@ -802,8 +822,8 @@ adopt). `tam-cli` depends on all three.
   the create closes the chat again (never ran, and it would hold
   `--session`). `tam close CHAT [-y]` (confirms on a terminal: refused,
   exit 1, without one and without `-y`; "n" keeps it; prints the `tam chat
-  REPO --session S` that makes it again), `tam rename CHAT [NAME]`, `tam
-  keep CHAT [--off]` take chats only (`GetChat` first: 3 not found, then 1
+  REPO --session S` that makes it again), `tam rename CHAT [NAME]` (a
+  shell's id too: `shell::rename`), `tam keep CHAT [--off]` take chats only (`GetChat` first: 3 not found, then 1
   refused); a task's name gets a hint. The commands that take a member
   take a chat through `ResolveTarget` (`Client::resolve_target`,
   `main::resolve_target`): `Ledger::resolve_recipient`, the rule of `tam
@@ -856,9 +876,9 @@ adopt). `tam-cli` depends on all three.
   limit the daemon gives the ledger (`Ledger::set_chat_limit`, in memory; a
   change pushes `ChatUpdated` for every chat): #67's last day and time left.
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
-  owns, in a task member's worktree or a repository's main checkout
-  (`tam-daemon/src/shell.rs`, handlers at the end of `daemon.rs`): a `Pty`
-  plus where it runs and its number. Not an agent: `DaemonState::shells`,
+  owns, in a task member's worktree, a repository's main checkout or any
+  directory (`tam-daemon/src/shell.rs`, handlers at the end of
+  `daemon.rs`): a `Pty` plus where it runs, its number and its name. Not an agent: `DaemonState::shells`,
   apart from `agents`, under ids of their own (`sh-xxxxxxxx`), so hooks,
   state, notify, ledger runs, the inbox, wait/result, autoclean and `List`
   never see one; nothing in the ledger (a daemon restart closes them, none
@@ -866,18 +886,40 @@ adopt). `tam-cli` depends on all three.
   `Attach`, `Screen`, `WatchScreen`, `Keys`, `Resize` and `Scrollback`
   (`not_found` says shell or agent by the id's shape); `Kill` refuses a
   shell's id, `Spawn` an id a shell has. Requests: `OpenShell { on:
-  ShellPlace::Member(target) | Checkout(dir), env, wrapper }` (a member as
-  `Ledger::resolve` takes it, refused while its task is in `dropping` or its
-  health is gone or broken, checked, numbered and inserted in one hold of
-  the lock; a checkout through `main_checkout`, as `CreateChat`, git before
-  the lock), `ListShells` (in opening order, `Shell::seq`), `CloseShell {
-  id }` (replies the shell as it was, once it is gone); events
-  `ShellOpened`, `ShellClosed`; `ResolveTarget` replies `Shell` for an open
-  shell's id, after every other kind. `ShellInfo`: id, member (`None` on a
-  checkout), dir, repo, number, pid, opened_at, viewers; `name()` is
-  `Shell #3`. The number counts per place (`shell::Place`: a member by id,
-  so a merge or split keeps its shells and their numbers; a checkout
-  resolved): the highest open there plus one, 1 when none
+  ShellPlace::Member(target) | Checkout(dir) | Dir(dir), env, wrapper }` (a
+  member as `Ledger::resolve` takes it, refused while its task is in
+  `dropping` or its health is gone or broken, checked, numbered and
+  inserted in one hold of the lock; a checkout through `main_checkout`, as
+  `CreateChat`, git before the lock; a directory (absolute, there,
+  resolved: `shell_dir`, git before the lock) goes to the member whose
+  worktree holds it (`Ledger::member_at`, then refused as a member is),
+  else to the main checkout holding it (git's toplevel is its main
+  checkout: not a linked worktree), else to itself (`Place::Dir`, `repo`
+  `None`): `DaemonState::dir_place`; it opens in that directory, not the
+  place's root), `ListShells` (in opening order, `Shell::seq`), `CloseShell
+  { id }` (replies the shell as it was, once it is gone), `RenameShell {
+  id, name }` (`shell::name`: trimmed, blank for none, no control
+  characters; a label only, never resolved, so neither unique nor checked
+  against tasks; kept in memory as the shell); events `ShellOpened`,
+  `ShellUpdated` (renamed, or what it is doing changed), `ShellClosed`;
+  what it is doing: `Shell::observe`, from `state_monitor` every second
+  (`DaemonState::watch_shells`, under the lock: a few system calls each):
+  the foreground process group of its PTY (`tcgetpgrp` on the master) when
+  it is not the shell's own (its pid: it leads its session), its command
+  line (`shell::command_line`: the program's file name, then its
+  arguments, control characters as spaces, 200 characters at most; Linux
+  `/proc/<pgrp>/cmdline`, else `comm`; macOS `proc_name`, the name only),
+  and the shell's current directory (`/proc/<pid>/cwd`; macOS
+  `proc_pidinfo` `PROC_PIDVNODEPATHINFO`; elsewhere neither). Never
+  logged (`activity::reply` says `shell` only). `ResolveTarget` replies `Shell`
+  for an open shell's id, after every other kind. `ShellInfo`: id, member
+  (`None` elsewhere than a worktree), name, dir, repo (`None` in a
+  directory of no worktree nor checkout), number, pid, opened_at, viewers,
+  command, cwd; `label()` is its name, else `Shell #3`. Protocol 5 (the `Dir` place,
+  `RenameShell`, `ShellUpdated`). The number counts per place
+  (`shell::Place`: a member by id, so a merge or split keeps its shells and
+  their numbers; a checkout or directory resolved): the highest open there
+  plus one, 1 when none
   (`shell::next_number`; exited shells reaped first). Program: `$SHELL` of
   the client's env (the daemon's when it sent none), else `/bin/sh`, no
   arguments (no login shell: it would redo the caller's environment),
@@ -912,17 +954,20 @@ adopt). `tam-cli` depends on all three.
   open elsewhere than asked). It attaches when `script::attaching`; else
   its id alone on stdout, how to attach on stderr; `--json`
   `schema::ShellDoc` (`shell`: its id). `Target::Shell` (`ResolveTarget`'s
-  `Shell`): `tam attach` and `tam stop` (`CloseShell`, no confirmation: an
-  id is typed on purpose, as `tam stop` of an agent) take it; `run`,
+  `Shell`): `tam attach`, `tam stop` (`CloseShell`, no confirmation: an
+  id is typed on purpose, as `tam stop` of an agent) and `tam rename`
+  (`RenameShell`; text, or `--json` the `ShellDoc`) take it; `run`,
   `msg` (after `SendMessage` fails), `wait`, `result`, `history`, `drop`,
   `merge`, `close`, `shell` say it is one (`shell::misnamed`, exit 3, as
   "is a chat"); a shell-shaped id no longer open is "no open shell". A
   shell is named by its id in every hint; `shell::named`/`place` (`Shell
-  #3 of fix-api`, the member's label else the repository) and the drop
+  #3 of fix-api`, its label, then the member's label, else the repository,
+  else the directory) and the drop
   wording (`count`, `closes_with_it`) are the dashboard's too. `tam ps`:
   main-checkout shells in a table after the chats (`ps::shell_lines`:
-  SHELL, ID, DIR), a worktree's below its member by number (`ps::lines`,
-  `└─ Shell #2 (sh-…)`, nothing else on the row); `ps --json` a `shells`
+  SHELL, ID, DIR, and NOW, `shell::doing`, when one does something), a
+  worktree's below its member by number (`ps::lines`, `└─ Shell #2 (sh-…)`,
+  then ` · cargo test` when it does something); `ps --json` a `shells`
   key (`schema::PsShell`, in opening order, `task`/`member` null on a
   checkout). `tam drop` counts the shells of the members it drops
   (`ListShells` first) and says so: before `Drop anyway?`, and `Dropped
@@ -1051,9 +1096,12 @@ cargo test
   one, one below each member of a task with two, three on main checkouts):
   the rows and their branches, the section, attention first, the filter,
   the pane's title and screen, the close dialog and what a drop closes, the
-  footer and help (`!` and `x` taken), every mode at any size on a shell;
+  footer and help (`x` and `N` taken), every mode at any size on a shell, a
+  shell at home, a named one, the rename dialog, the picker's prefill;
   `mod.rs` tests on `shell_app()`: the entries' order, `j`/`k`, the mouse,
-  events, `!` on each kind of row and `App::take_shell`, `s` and its picker,
+  events, `s` `enter` on each kind of row and `App::take_shell`, `s` and its
+  picker (home, a worktree, typing replacing the prefill, backspace
+  clearing it, a cursor key keeping it, a paste, a path typed), `N`,
   `x` stopping or closing, `d`, the keys that do nothing, `enter`/`f`/`v`, a
   shell closing while selected and while typed in, custom commands and the
   keys they took. Opening, typing into and closing one against a live
@@ -1091,7 +1139,14 @@ cargo test
   the wrapper only on its `PATH`) in no reply, event, error or file, and no
   shell id in the ledger; a merge keeping a shell and its numbering; the
   daemon kept up by a shell, then shutting down; refusals (gone, broken,
-  being dropped, not a main checkout, no member, a chat). The CLI's
+  being dropped, not a main checkout, no member, a chat); a directory
+  (home: its own place and numbers; a worktree or a directory in it: the
+  member's, opened in that directory; a main checkout or a directory in it:
+  the checkout's; a linked worktree no task has: its own; relative or
+  missing refused) and names (trimmed, pushed as `ShellUpdated`, blank
+  taking it back, control characters and a closed shell refused); what one
+  is doing (bash: `cd`, a foreground `sleep`, ctrl-c, each a
+  `ShellUpdated`, in `ListShells` too). The CLI's
   `shells.rs` (one test, the real `tam` with `SHELL=/bin/sh`, a worktree
   `tam new` made): `tam shell -d --json` from a worktree, on a task, with
   `-r` (a project name), from a directory in a main checkout (the id on
@@ -1099,7 +1154,8 @@ cargo test
   an unknown task or repository; `ps` (the table, the rows below the
   task) and `ps --json`; `run`, `msg`, `wait`, `result`, `history`,
   `drop`, `merge`, `close`, `shell` refusing a shell's id (exit 3, JSON
-  `not_found`); `attach` taking it; `stop` by id, then not found; the
+  `not_found`); `attach` taking it; `rename` naming it (text, `--json`,
+  `ps`) and taking the name back; `stop` by id, then not found; the
   wrapper run in the worktree; `tam drop` saying it closed two.
 - Activity log: `activity.rs` unit tests (a line's header, files per
   day, dates, prune, settings, requests saying lengths never text,

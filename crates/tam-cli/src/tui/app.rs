@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use tam_proto::{AgentInfo, ChatInfo, MessageInfo, RunInfo, SessionInfo, ShellInfo, TaskInfo};
+use tam_proto::{
+    AgentInfo, ChatInfo, MessageInfo, RunInfo, SessionInfo, ShellInfo, ShellPlace, TaskInfo,
+};
 
 use crate::chat::Chat;
 use crate::config::CustomCommand;
@@ -21,8 +23,8 @@ use super::peek::Peek;
 
 pub enum Mode {
     Normal,
-    /// The repositories of a new task (several with tab), or the one of a
-    /// new chat.
+    /// The repositories of a new task (several with tab), the one of a
+    /// new chat, or where a new shell opens.
     PickProject(PickerState, Purpose),
     /// The task's name, for worktrees in these repositories (main
     /// checkouts). The name of an existing task adds them to it.
@@ -101,6 +103,14 @@ pub enum Mode {
         title: Option<String>,
         name: TextInput,
     },
+    /// A shell's name (`label`: `Shell #3 of fix-api`); empty: its number
+    /// (`number`) again.
+    RenameShell {
+        id: String,
+        label: String,
+        number: u32,
+        name: TextInput,
+    },
 }
 
 impl Mode {
@@ -120,7 +130,9 @@ pub enum Purpose {
     Task,
     /// A new chat: one repository.
     Chat,
-    /// A new shell on a repository's main checkout: one repository.
+    /// A new shell: where the selection is (the first item, see
+    /// [`PickerState::here`]), home, a repository or worktree, any
+    /// directory.
     Shell,
 }
 
@@ -247,7 +259,7 @@ impl Entry<'_> {
         let (status, name) = match self {
             Entry::Chat(chat) => (chat.status(), chat.info.label()),
             Entry::Task(task) => (task.status(), task.name.clone()),
-            Entry::Shell(shell) => (TaskStatus::Idle, shell.name()),
+            Entry::Shell(shell) => (TaskStatus::Idle, shell.label()),
         };
         (status.sort_priority(), name.to_lowercase())
     }
@@ -272,7 +284,7 @@ pub enum Focused<'a> {
     Member(&'a Task, &'a Member),
     Chat(&'a Chat),
     /// A shell, and the member whose worktree it runs in (`None` on a main
-    /// checkout).
+    /// checkout or another directory).
     Shell(&'a ShellInfo, Option<(&'a Task, &'a Member)>),
 }
 
@@ -293,7 +305,7 @@ impl<'a> Focused<'a> {
             Focused::Member(task, member) => task.member_label(member),
             Focused::Chat(chat) => chat.info.label(),
             Focused::Shell(shell, member) => {
-                format!("{} · {}", shell.name(), shell_place(shell, *member))
+                format!("{} · {}", shell.label(), shell_place(shell, *member))
             }
         }
     }
@@ -326,8 +338,8 @@ impl<'a> Focused<'a> {
     /// What its custom commands' `{task}`, `{id}`, `{dir}` and
     /// `{provider}` stand for: its task's name, its id, its worktree and
     /// its agent's provider; a chat's label, id and main checkout. A shell
-    /// in a worktree gives its member's; one on a main checkout its name,
-    /// its id and the checkout.
+    /// in a worktree gives its member's; another its name, its id and its
+    /// directory.
     pub fn command_values(&self) -> (String, &'a str, &'a std::path::Path, String) {
         let provider = |agent: Option<&AgentInfo>| agent.map(|a| a.provider.clone());
         match *self {
@@ -347,14 +359,15 @@ impl<'a> Focused<'a> {
                 Focused::Member(task, member).command_values()
             }
             Focused::Shell(shell, None) => {
-                (shell.name(), &shell.id, shell.dir.as_path(), String::new())
+                (shell.label(), &shell.id, shell.dir.as_path(), String::new())
             }
         }
     }
 }
 
 /// Where a shell runs, as the user knows it: its member's label (the task's
-/// name, or `<task>/<member>`), else its repository (`shell::place`).
+/// name, or `<task>/<member>`), else its repository, else its directory
+/// (`shell::place`).
 pub fn shell_place(shell: &ShellInfo, member: Option<(&Task, &Member)>) -> String {
     crate::shell::place(
         shell,
@@ -409,10 +422,19 @@ pub struct PickerItem {
     pub id: String,
 }
 
+/// The id of the shell picker's item for where the selection was (see
+/// [`PickerState::here`]).
+pub const HERE: &str = "__here__";
+
 pub struct PickerState {
     pub title: String,
     pub items: Vec<PickerItem>,
     pub filter: TextInput,
+    /// The filter holds text the dashboard put there, untouched yet (see
+    /// [`PickerState::prefill`]): typing replaces it, backspace clears it.
+    pub prefilled: bool,
+    /// Where the item [`HERE`] opens a shell: where the selection was.
+    pub here: Option<ShellPlace>,
     /// Index in the filtered items.
     pub selected: usize,
     /// Ids of the items picked with tab, in the order picked.
@@ -429,6 +451,8 @@ impl PickerState {
             title: title.into(),
             items,
             filter: TextInput::default(),
+            prefilled: false,
+            here: None,
             selected: 0,
             marked: Vec::new(),
             loading: false,
@@ -446,9 +470,32 @@ impl PickerState {
             .unwrap_or(0);
     }
 
+    /// Put `text` in the filter, as if typed but untouched: the first
+    /// character typed (or pasted) replaces it, backspace or `delete`
+    /// clears it; a key that moves the cursor keeps it, to edit.
+    pub fn prefill(&mut self, text: &str) {
+        self.filter = TextInput::from(text);
+        self.prefilled = !text.is_empty();
+        self.selected = 0;
+    }
+
     /// Apply an editing key to the filter: `false` when it is not one.
     pub fn edit(&mut self, key: KeyEvent) -> bool {
         let before = self.filter.value().to_string();
+        if std::mem::take(&mut self.prefilled) {
+            let plain = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Backspace | KeyCode::Delete => {
+                    self.filter.clear();
+                    self.selected = 0;
+                    return true;
+                }
+                KeyCode::Char(_) if plain => self.filter.clear(),
+                _ => {}
+            }
+        }
         if !self.filter.handle(key) {
             return false;
         }
@@ -477,7 +524,8 @@ impl PickerState {
     }
 
     /// The items the filter matches, the best matches first (in their
-    /// order when they match as well), with the characters matched.
+    /// order when they match as well), with the characters matched; the
+    /// item [`HERE`] first whenever it matches.
     pub fn filtered(&self) -> Vec<(&PickerItem, Vec<usize>)> {
         if self.filter.is_empty() {
             return self.items.iter().map(|item| (item, Vec::new())).collect();
@@ -490,7 +538,7 @@ impl PickerState {
             })
             .collect();
         // Stable: equal scores keep the items' order.
-        matched.sort_by_key(|(_, score, _)| std::cmp::Reverse(*score));
+        matched.sort_by_key(|(item, score, _)| (item.id != HERE, std::cmp::Reverse(*score)));
         matched
             .into_iter()
             .map(|(item, _, positions)| (item, positions))
@@ -771,19 +819,27 @@ impl App {
         shells
     }
 
-    /// The shells on main checkouts the filter matches (by repository), in
+    /// The shells on main checkouts and other directories the filter
+    /// matches (by repository or directory, name, or what it is doing), in
     /// opening order. (A shell in a worktree shows with its task.)
     fn visible_checkout_shells(&self) -> Vec<&ShellInfo> {
         let query = self.filter.value();
+        let matches = |text: &str| fuzzy(query, text).is_some();
         self.shells
             .iter()
             .filter(|s| s.member.is_none())
-            .filter(|s| query.is_empty() || fuzzy(query, &s.repo).is_some())
+            .filter(|s| {
+                query.is_empty()
+                    || matches(&crate::shell::where_(s))
+                    || s.name.as_deref().is_some_and(matches)
+                    || crate::shell::doing(s).is_some_and(|d| matches(&d))
+            })
             .collect()
     }
 
     /// The tasks the filter matches (by name, or a member's name,
-    /// repository or branch), in the list's order.
+    /// repository or branch, or the name of a shell in its worktree or
+    /// what it is doing), in the list's order.
     pub fn visible_tasks(&self) -> Vec<&Task> {
         let query = self.filter.value();
         if query.is_empty() {
@@ -795,7 +851,13 @@ impl App {
             .filter(|t| {
                 matches(&t.name)
                     || t.members.iter().any(|m| {
-                        matches(&m.info.name) || matches(&m.info.repo) || matches(&m.info.branch)
+                        matches(&m.info.name)
+                            || matches(&m.info.repo)
+                            || matches(&m.info.branch)
+                            || self.member_shells(m.id()).iter().any(|s| {
+                                s.name.as_deref().is_some_and(matches)
+                                    || crate::shell::doing(s).is_some_and(|d| matches(&d))
+                            })
                     })
             })
             .collect()

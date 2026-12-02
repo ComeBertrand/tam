@@ -36,7 +36,7 @@ use tam_proto::SessionChoice;
 use self::answer::{AnswerDialog, Outcome};
 use self::app::{
     App, Focused, MemberChoice, Mode, Pick, PickerItem, PickerState, Purpose, SessionPicker,
-    TaskDetail, NEW_SESSION,
+    TaskDetail, HERE, NEW_SESSION,
 };
 use self::input::TextInput;
 use self::keys::LeaveKey;
@@ -94,6 +94,12 @@ enum Action {
         label: String,
         name: Option<String>,
     },
+    /// Name a shell (`None`: its number again).
+    RenameShell {
+        id: String,
+        label: String,
+        name: Option<String>,
+    },
     StopAgent {
         id: String,
         label: String,
@@ -106,7 +112,8 @@ enum Action {
         force: bool,
         delete_branch: bool,
     },
-    /// Open the repository picker, for a new task or chat.
+    /// Open the repository picker, for a new task or chat, or where a new
+    /// shell opens.
     PickProject(Purpose),
     /// The sessions a new chat in this repository (its main checkout) can
     /// start from.
@@ -529,6 +536,9 @@ async fn run_loop(
                     Action::RenameChat { id, label, name } => {
                         rename_chat(client, app, &id, &label, name).await;
                     }
+                    Action::RenameShell { id, label, name } => {
+                        rename_shell(client, app, &id, &label, name).await;
+                    }
                     Action::StopAgent { id, label } => {
                         stop_agent(client, app, &id, &label).await?;
                         screen_moved = true;
@@ -712,11 +722,12 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         Mode::ConfirmCloseChat { .. } => handle_close_chat_key(key, app),
         Mode::ConfirmCloseShell { .. } => handle_close_shell_key(key, app),
         Mode::RenameChat { .. } => handle_rename_chat_key(key, app),
+        Mode::RenameShell { .. } => handle_rename_shell_key(key, app),
     }
 }
 
 /// A paste outside the pane: text for the prompt being typed in (the
-/// filter, the project picker, a task or chat name, a path), its line ends and
+/// filter, the project picker, a task, chat or shell name, a path), its line ends and
 /// other control characters left out. Anywhere else it is dropped: read as
 /// keys, it would run the dashboard's commands.
 fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
@@ -728,6 +739,7 @@ fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
                 | Mode::NewTaskEnterName { .. }
                 | Mode::SpawnEnterPath(..)
                 | Mode::RenameChat { .. }
+                | Mode::RenameShell { .. }
         );
     if !prompt {
         return;
@@ -847,20 +859,9 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         }
         (KeyCode::Char('n'), _) => Action::PickProject(Purpose::Task),
         (KeyCode::Char('c'), _) => Action::PickProject(Purpose::Chat),
-        // A shell on a repository's main checkout.
+        // A shell: where the selection is (the picker's first item, its
+        // name in the filter: `s` `enter`), or anywhere else.
         (KeyCode::Char('s'), _) => Action::PickProject(Purpose::Shell),
-        // A shell here: in the focused member's worktree, a chat's main
-        // checkout, or where the selected shell runs.
-        (KeyCode::Char('!'), _) => match shell_here(app) {
-            Some(on) => Action::OpenShell { on },
-            None => {
-                app.set_status(
-                    "No task or chat selected: s opens a shell on a repository".into(),
-                    Duration::from_secs(3),
-                );
-                Action::None
-            }
-        },
         (KeyCode::Char('x' | 'd'), _) if close_shell.is_some() => {
             app.mode = close_shell.expect("a shell");
             Action::None
@@ -951,6 +952,13 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
                     title: info.title,
                     id: info.id,
                 };
+            } else if let Some(shell) = app.selected_shell() {
+                app.mode = Mode::RenameShell {
+                    id: shell.id.clone(),
+                    label: crate::shell::named(shell, &app.shell_place(shell)),
+                    number: shell.number,
+                    name: TextInput::from(shell.name.as_deref().unwrap_or("")),
+                };
             }
             Action::None
         }
@@ -1018,16 +1026,27 @@ fn custom_command(app: &App, cmd: &CustomCommand) -> Action {
     }
 }
 
-/// Where `!` opens a shell: in the focused member's worktree; on a chat, its
-/// main checkout; on a shell, where it runs (another one there).
-fn shell_here(app: &App) -> Option<ShellPlace> {
+/// Where the selection is, for a new shell (the shell picker's first item),
+/// and how to name it (what the picker's filter starts with): the focused
+/// member's worktree (the member's label); on a chat, its main checkout
+/// (the repository); on a shell, where it runs (another one there).
+fn shell_here(app: &App) -> Option<(ShellPlace, String)> {
     Some(match app.focused()? {
-        Focused::Member(_, member) => ShellPlace::Member(member.id().to_string()),
-        Focused::Chat(chat) => ShellPlace::Checkout(chat.info.dir.clone()),
-        Focused::Shell(shell, _) => match &shell.member {
-            Some(member) => ShellPlace::Member(member.clone()),
-            None => ShellPlace::Checkout(shell.dir.clone()),
-        },
+        Focused::Member(task, member) => (
+            ShellPlace::Member(member.id().to_string()),
+            task.member_label(member),
+        ),
+        Focused::Chat(chat) => (
+            ShellPlace::Checkout(chat.info.dir.clone()),
+            chat.info.repo.clone(),
+        ),
+        Focused::Shell(shell, member) => {
+            let on = match &shell.member {
+                Some(member) => ShellPlace::Member(member.clone()),
+                None => ShellPlace::Dir(shell.dir.clone()),
+            };
+            (on, app::shell_place(shell, member))
+        }
     })
 }
 
@@ -1061,6 +1080,34 @@ fn handle_close_chat_key(key: KeyEvent, app: &mut App) -> Action {
         KeyCode::Char('y') | KeyCode::Enter => Action::CloseChat { id, label },
         _ => Action::None,
     }
+}
+
+/// The shell's name: enter names it (empty: its number again), esc
+/// cancels.
+fn handle_rename_shell_key(key: KeyEvent, app: &mut App) -> Action {
+    let Mode::RenameShell { name, .. } = &mut app.mode else {
+        return Action::None;
+    };
+    match key.code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Enter => {
+            let typed = name.value().trim().to_string();
+            let Mode::RenameShell { id, label, .. } =
+                std::mem::replace(&mut app.mode, Mode::Normal)
+            else {
+                unreachable!("renaming a shell");
+            };
+            return Action::RenameShell {
+                id,
+                label,
+                name: (!typed.is_empty()).then_some(typed),
+            };
+        }
+        _ => {
+            name.handle(key);
+        }
+    }
+    Action::None
 }
 
 /// The chat's name: enter names it (empty: Claude's title again), esc
@@ -1163,10 +1210,22 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
         KeyCode::Enter => {
             let path = input.value().to_string();
             app.mode = Mode::Normal;
-            let dir = PathBuf::from(&path);
+            let dir = expand_home(&path);
             if !dir.is_dir() {
                 app.set_status(format!("Not a directory: {path}"), Duration::from_secs(3));
                 return Action::None;
+            }
+            // A shell opens in any directory.
+            if purpose == Purpose::Shell {
+                return match std::fs::canonicalize(&dir) {
+                    Ok(dir) => Action::OpenShell {
+                        on: ShellPlace::Dir(dir),
+                    },
+                    Err(_) => {
+                        app.set_status(format!("Not a directory: {path}"), Duration::from_secs(3));
+                        Action::None
+                    }
+                };
             }
             match (repository(&dir), purpose) {
                 (Ok(root), Purpose::Task) => {
@@ -1176,11 +1235,7 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
                     }
                 }
                 (Ok(root), Purpose::Chat) => return Action::ChatHistory { dir: root },
-                (Ok(root), Purpose::Shell) => {
-                    return Action::OpenShell {
-                        on: ShellPlace::Checkout(root),
-                    }
-                }
+                (Ok(_), Purpose::Shell) => unreachable!("a shell opens in any directory"),
                 (Err(e), _) => app.set_status(e, Duration::from_secs(5)),
             }
         }
@@ -1565,32 +1620,59 @@ fn handle_session_key(key: KeyEvent, app: &mut App) -> Action {
 // ---------------------------------------------------------------------------
 
 /// Open the repository picker at once (the projects found last time, while
-/// they are looked for again), for a new task or chat.
+/// they are looked for again), for a new task or chat. For a shell, the
+/// first item is where the selection is, its name in the filter (see
+/// [`PickerState::prefill`]: `s` `enter` opens a shell there), then home.
 fn start_pick_project(app: &mut App, purpose: Purpose) {
-    let cwd_display = std::env::current_dir()
-        .ok()
+    let cwd = std::env::current_dir().ok();
+    let cwd_display = cwd
+        .as_ref()
         .map(|p| ui::shorten_home(&p.display().to_string()))
         .unwrap_or_else(|| ".".into());
+    let home = dirs::home_dir();
+    let here = match purpose {
+        Purpose::Shell => shell_here(app),
+        Purpose::Task | Purpose::Chat => None,
+    };
 
-    let mut items = vec![
-        PickerItem {
+    let mut items = Vec::new();
+    if let Some((_, label)) = &here {
+        items.push(PickerItem {
+            display: format!("{label} (here)"),
+            id: HERE.into(),
+        });
+    }
+    // An action's id (`__`): the projects found keep it.
+    if purpose == Purpose::Shell && home.is_some() {
+        items.push(PickerItem {
+            display: "~ (home)".into(),
+            id: "__home__".into(),
+        });
+    }
+    // For a shell, home is not listed twice.
+    if purpose != Purpose::Shell || cwd.is_none() || cwd != home {
+        items.push(PickerItem {
             display: format!(". ({cwd_display})"),
             id: "__cwd__".into(),
-        },
-        PickerItem {
-            display: "enter path...".into(),
-            id: "__enter_path__".into(),
-        },
-    ];
+        });
+    }
+    items.push(PickerItem {
+        display: "enter path...".into(),
+        id: "__enter_path__".into(),
+    });
     // Those found last time, while they are looked for again.
     items.extend(app.projects.iter().flatten().cloned());
     let title = match purpose {
         Purpose::Task => "Pick project",
         Purpose::Chat => "New chat · pick a repository",
-        Purpose::Shell => "New shell · pick a repository",
+        Purpose::Shell => "New shell · where",
     };
     let mut picker = PickerState::new(title, items);
     picker.loading = true;
+    if let Some((on, label)) = here {
+        picker.here = Some(on);
+        picker.prefill(&label);
+    }
     app.mode = Mode::PickProject(picker, purpose);
 }
 
@@ -1623,7 +1705,10 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
         return Action::None;
     };
     let purpose = *purpose;
-    // A chat or a shell: the highlighted repository.
+    if purpose == Purpose::Shell {
+        return shell_picked(app);
+    }
+    // A chat: the highlighted repository.
     let ids = if picker.marked.is_empty() || purpose != Purpose::Task {
         match picker.selected_item() {
             Some(item) => vec![item.id.clone()],
@@ -1661,11 +1746,7 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
                 .pop()
                 .map_or(Action::None, |dir| Action::ChatHistory { dir })
         }
-        Purpose::Shell => {
-            return roots.pop().map_or(Action::None, |dir| Action::OpenShell {
-                on: ShellPlace::Checkout(dir),
-            })
-        }
+        Purpose::Shell => unreachable!("see shell_picked"),
         Purpose::Task => {}
     }
     app.mode = Mode::NewTaskEnterName {
@@ -1673,6 +1754,49 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
         name: TextInput::default(),
     };
     Action::None
+}
+
+/// Enter in the shell picker: a shell where the selection was, else in the
+/// directory picked (the daemon puts it below the member whose worktree it
+/// is, else with its repository's main checkout, else on its own), or the
+/// path to type.
+fn shell_picked(app: &mut App) -> Action {
+    let Mode::PickProject(picker, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+        return Action::None;
+    };
+    let Some(id) = picker.selected_item().map(|item| item.id.clone()) else {
+        app.mode = Mode::PickProject(picker, Purpose::Shell);
+        return Action::None;
+    };
+    let on = match id.as_str() {
+        HERE => match picker.here {
+            Some(on) => on,
+            None => return Action::None,
+        },
+        "__enter_path__" => {
+            app.mode = Mode::SpawnEnterPath(TextInput::default(), Purpose::Shell);
+            return Action::None;
+        }
+        "__cwd__" => ShellPlace::Dir(std::env::current_dir().unwrap_or_default()),
+        "__home__" => ShellPlace::Dir(dirs::home_dir().unwrap_or_default()),
+        path => ShellPlace::Dir(PathBuf::from(path)),
+    };
+    Action::OpenShell { on }
+}
+
+/// A path as typed: a leading `~` is home.
+fn expand_home(path: &str) -> PathBuf {
+    let rest = match path {
+        "~" => "",
+        _ => match path.strip_prefix("~/") {
+            Some(rest) => rest,
+            None => return PathBuf::from(path),
+        },
+    };
+    match dirs::home_dir() {
+        Some(home) => home.join(rest),
+        None => PathBuf::from(path),
+    }
 }
 
 /// The main checkout of the repository a picked directory is in (a worktree
@@ -2002,14 +2126,15 @@ async fn close_chat(client: &mut Client, app: &mut App, id: &str, label: &str) {
     }
 }
 
-/// Open a shell `on` a member's worktree or a main checkout, and type into
-/// it (see `App::take_shell`); a notice says why it did not open.
+/// Open a shell `on` a member's worktree, a main checkout or a directory,
+/// and type into it (see `App::take_shell`); a notice says why it did not
+/// open.
 async fn open_shell(client: &mut Client, app: &mut App, on: ShellPlace) {
     match client.open_shell(on).await {
         Ok(shell) => {
             let what = format!(
                 "Opened {} in {}: typing into it",
-                shell.name(),
+                shell.label(),
                 app.shell_place(&shell)
             );
             app.take_shell(shell);
@@ -2079,6 +2204,31 @@ async fn rename_chat(
                 None => format!("'{label}' is unnamed: it shows '{}'", chat.label()),
             };
             app.upsert_chat(chat);
+            app.set_status(what, Duration::from_secs(4));
+        }
+        Err(e) => {
+            app.mode = Mode::Notice {
+                title: "Rename Refused".into(),
+                lines: format!("{e:#}").lines().map(str::to_string).collect(),
+            };
+        }
+    }
+}
+
+async fn rename_shell(
+    client: &mut Client,
+    app: &mut App,
+    id: &str,
+    label: &str,
+    name: Option<String>,
+) {
+    match client.rename_shell(id, name.as_deref()).await {
+        Ok(shell) => {
+            let what = match &name {
+                Some(name) => format!("Renamed {label} to '{name}'"),
+                None => format!("{label} is unnamed: it is {} again", shell.label()),
+            };
+            app.upsert_shell(shell);
             app.set_status(what, Duration::from_secs(4));
         }
         Err(e) => {
@@ -2366,7 +2516,7 @@ fn apply_event(app: &mut App, event: tam_proto::Event) {
         tam_proto::Event::ChatClosed { id } => {
             app.remove_chat(&id);
         }
-        tam_proto::Event::ShellOpened { shell } => {
+        tam_proto::Event::ShellOpened { shell } | tam_proto::Event::ShellUpdated { shell } => {
             app.upsert_shell(shell);
         }
         tam_proto::Event::ShellClosed { id } => {
@@ -4148,11 +4298,14 @@ mod tests {
             id: id.into(),
             member: member.map(str::to_string),
             dir: dir.into(),
-            repo: repo.into(),
+            name: None,
+            repo: Some(repo.into()),
             number,
             pid: 1,
             opened_at: task::now(),
             viewers: 0,
+            command: None,
+            cwd: None,
         }
     }
 
@@ -4274,33 +4427,72 @@ mod tests {
         assert_eq!(selected(&app), Some(Pick::Task("feat".into())));
     }
 
+    /// `s` then `enter`: the picker's first item, where the selection is,
+    /// its name in the filter; `Some((filter, where it opens))`.
+    fn s_enter(app: &mut App, config: &Config) -> Option<(String, ShellPlace)> {
+        assert!(matches!(
+            handle_key_event(press('s'), app, config),
+            Action::PickProject(Purpose::Shell)
+        ));
+        start_pick_project(app, Purpose::Shell);
+        let Mode::PickProject(picker, Purpose::Shell) = &app.mode else {
+            panic!("not picking");
+        };
+        let filter = picker.filter.value().to_string();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        match handle_key_event(enter, app, config) {
+            Action::OpenShell { on } => Some((filter, on)),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn bang_opens_a_shell_where_the_selection_is() {
+    fn s_enter_opens_a_shell_where_the_selection_is() {
         let config = Config::default();
         let mut app = shell_app();
-        let bang = |app: &mut App| match handle_key_event(press('!'), app, &config) {
-            Action::OpenShell { on } => Some(on),
-            _ => None,
-        };
-        let api = ShellPlace::Checkout("/src/api".into());
+        let member = |id: &str| ShellPlace::Member(id.into());
         // A chat: its main checkout.
-        assert_eq!(bang(&mut app), Some(api.clone()));
+        let api = ShellPlace::Checkout("/src/api".into());
+        assert_eq!(s_enter(&mut app, &config), Some(("api".into(), api)));
         // A task: the focused member's worktree.
         select(&mut app, Pick::Task("feat".into()));
-        assert_eq!(bang(&mut app), Some(ShellPlace::Member("m-1".into())));
+        assert_eq!(
+            s_enter(&mut app, &config),
+            Some(("feat/app".into(), member("m-1")))
+        );
         app.cycle_member(1);
-        assert_eq!(bang(&mut app), Some(ShellPlace::Member("m-2".into())));
+        assert_eq!(
+            s_enter(&mut app, &config),
+            Some(("feat/web".into(), member("m-2")))
+        );
         // A shell: another one there.
         select(&mut app, shell_pick("sh-a2"));
-        assert_eq!(bang(&mut app), Some(ShellPlace::Member("m-1".into())));
+        assert_eq!(
+            s_enter(&mut app, &config),
+            Some(("feat/app".into(), member("m-1")))
+        );
         select(&mut app, shell_pick("sh-w1"));
-        assert_eq!(bang(&mut app), Some(ShellPlace::Member("m-2".into())));
+        assert_eq!(
+            s_enter(&mut app, &config),
+            Some(("feat/web".into(), member("m-2")))
+        );
         select(&mut app, shell_pick("sh-c1"));
-        assert_eq!(bang(&mut app), Some(api));
-        // Nothing selected: nothing, and how to open one elsewhere.
+        let dir = ShellPlace::Dir("/src/api".into());
+        assert_eq!(s_enter(&mut app, &config), Some(("api".into(), dir)));
+        // Nothing selected: no first item, nothing in the filter.
         let mut empty = App::new();
-        assert_eq!(bang(&mut empty), None);
-        assert!(empty.status_message().unwrap().contains("s opens a shell"));
+        handle_key_event(press('s'), &mut empty, &config);
+        start_pick_project(&mut empty, Purpose::Shell);
+        let Mode::PickProject(picker, _) = &empty.mode else {
+            panic!("not picking");
+        };
+        assert!(picker.filter.is_empty() && !picker.prefilled);
+        assert!(picker.items.iter().all(|i| i.id != HERE));
+        // `!` is no longer the dashboard's.
+        assert!(matches!(
+            handle_key_event(press('!'), &mut app, &config),
+            Action::None
+        ));
 
         // The daemon's reply: listed, selected, typed into at once.
         select(&mut app, Pick::Task("other".into()));
@@ -4368,46 +4560,198 @@ mod tests {
         let Mode::PickProject(picker, Purpose::Shell) = &mut app.mode else {
             panic!("not picking");
         };
-        assert_eq!(picker.title, "New shell · pick a repository");
+        assert_eq!(picker.title, "New shell · where");
+        // Where the selection is first, its name in the filter, then home.
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(picker.items[0].display, "feat/app (here)");
+        assert_eq!(
+            (
+                picker.items[1].display.as_str(),
+                picker.items[1].id.as_str()
+            ),
+            ("~ (home)", "__home__")
+        );
+        assert_eq!(
+            (picker.filter.value(), picker.prefilled),
+            ("feat/app", true)
+        );
         let item = |display: &str, id: &std::path::Path| PickerItem {
             display: display.into(),
             id: id.to_str().unwrap().into(),
         };
-        picker.set_items(vec![
-            PickerItem {
-                display: "enter path...".into(),
-                id: "__enter_path__".into(),
-            },
+        // The projects found replace those of last time: the first item
+        // stays highlighted, home stays.
+        app.set_projects(vec![
             item("api", &api),
             item("x @web", &web_wt),
+            item("feat @app", Path::new("/w/app--feat")),
         ]);
-        // One repository: tab picks nothing; a worktree stands for its
-        // repository's main checkout.
-        handle_key_event(key(KeyCode::Down), &mut app, &config);
+        let Mode::PickProject(picker, _) = &app.mode else {
+            panic!("still picking");
+        };
+        assert_eq!(
+            picker
+                .items
+                .iter()
+                .map(|i| i.display.as_str())
+                .collect::<Vec<_>>()[..2],
+            ["feat/app (here)", "~ (home)"]
+        );
+        assert_eq!(picker.selected_item().map(|i| i.id.as_str()), Some(HERE));
+        assert_eq!(
+            picker
+                .filtered_items()
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            [HERE]
+        );
+
+        // Typing replaces the name put there: one key away from any other.
+        handle_key_event(press('x'), &mut app, &config);
+        let Mode::PickProject(picker, _) = &app.mode else {
+            panic!("still picking");
+        };
+        assert_eq!((picker.filter.value(), picker.prefilled), ("x", false));
+        // Then it is a filter like any: backspace takes a character.
+        handle_key_event(press('w'), &mut app, &config);
+        handle_key_event(key(KeyCode::Backspace), &mut app, &config);
+        let Mode::PickProject(picker, _) = &app.mode else {
+            panic!("still picking");
+        };
+        assert_eq!(picker.filter.value(), "x");
+        // One directory: tab picks nothing; a worktree is opened in, the
+        // daemon puts the shell where it belongs.
         handle_key_event(key(KeyCode::Tab), &mut app, &config);
         let Mode::PickProject(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert!(picker.marked.is_empty());
-        handle_key_event(key(KeyCode::Down), &mut app, &config);
-        let web_root = std::fs::canonicalize(&web).unwrap();
+        assert_eq!(
+            picker.selected_item().map(|i| i.display.as_str()),
+            Some("x @web")
+        );
         assert!(matches!(
             handle_key_event(key(KeyCode::Enter), &mut app, &config),
-            Action::OpenShell { on: ShellPlace::Checkout(dir) } if dir == web_root
+            Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == web_wt
         ));
         assert!(matches!(app.mode, Mode::Normal));
 
-        // Or a path typed.
+        // The first backspace takes the whole name away; home is a
+        // directory like any.
         start_pick_project(&mut app, Purpose::Shell);
+        handle_key_event(key(KeyCode::Backspace), &mut app, &config);
+        let Mode::PickProject(picker, _) = &app.mode else {
+            panic!("still picking");
+        };
+        assert_eq!((picker.filter.value(), picker.prefilled), ("", false));
+        assert_eq!(picker.selected_item().map(|i| i.id.as_str()), Some(HERE));
         handle_key_event(key(KeyCode::Down), &mut app, &config);
+        assert!(matches!(
+            handle_key_event(key(KeyCode::Enter), &mut app, &config),
+            Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == home
+        ));
+
+        // A key that moves the cursor keeps the name, to edit it.
+        start_pick_project(&mut app, Purpose::Shell);
+        handle_key_event(key(KeyCode::Left), &mut app, &config);
+        handle_key_event(press('X'), &mut app, &config);
+        let Mode::PickProject(picker, _) = &app.mode else {
+            panic!("still picking");
+        };
+        assert_eq!(picker.filter.value(), "feat/apXp");
+        // A paste replaces it too.
+        start_pick_project(&mut app, Purpose::Shell);
+        paste_into_prompt("api", &mut app, &config);
+        let Mode::PickProject(picker, _) = &app.mode else {
+            panic!("still picking");
+        };
+        assert_eq!(picker.filter.value(), "api");
+        app.mode = Mode::Normal;
+
+        // Or a path typed, `~` for home: any directory.
+        start_pick_project(&mut app, Purpose::Shell);
+        handle_key_event(key(KeyCode::Backspace), &mut app, &config);
+        for c in "enter path".chars() {
+            handle_key_event(press(c), &mut app, &config);
+        }
         handle_key_event(key(KeyCode::Enter), &mut app, &config);
         assert!(matches!(app.mode, Mode::SpawnEnterPath(_, Purpose::Shell)));
         paste_into_prompt(api.to_str().unwrap(), &mut app, &config);
         let api_root = std::fs::canonicalize(&api).unwrap();
         assert!(matches!(
             handle_key_event(key(KeyCode::Enter), &mut app, &config),
-            Action::OpenShell { on: ShellPlace::Checkout(dir) } if dir == api_root
+            Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == api_root
         ));
+        app.mode = Mode::SpawnEnterPath(TextInput::from("~"), Purpose::Shell);
+        assert!(matches!(
+            handle_key_event(key(KeyCode::Enter), &mut app, &config),
+            Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == home.canonicalize().unwrap()
+        ));
+        app.mode = Mode::SpawnEnterPath(TextInput::from("/nowhere/at/all"), Purpose::Shell);
+        assert!(matches!(
+            handle_key_event(key(KeyCode::Enter), &mut app, &config),
+            Action::None
+        ));
+        assert!(app.status_message().unwrap().contains("Not a directory"));
+    }
+
+    #[test]
+    fn n_names_a_shell() {
+        let config = Config::default();
+        let mut app = shell_app();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        select(&mut app, shell_pick("sh-w1"));
+        handle_key_event(press('N'), &mut app, &config);
+        let Mode::RenameShell {
+            label,
+            number,
+            name,
+            ..
+        } = &app.mode
+        else {
+            panic!("not naming");
+        };
+        assert_eq!(
+            (label.as_str(), *number, name.value()),
+            ("Shell #1 of feat/web", 1, "")
+        );
+        for c in " logs ".chars() {
+            handle_key_event(press(c), &mut app, &config);
+        }
+        assert!(matches!(
+            handle_key_event(enter, &mut app, &config),
+            Action::RenameShell { id, name: Some(name), .. } if id == "sh-w1" && name == "logs"
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        // The daemon's event: its name everywhere.
+        let mut named = shell("sh-w1", Some("m-2"), 1);
+        named.name = Some("logs".into());
+        apply_event(&mut app, tam_proto::Event::ShellUpdated { shell: named });
+        assert_eq!(app.focused().unwrap().label(), "logs · feat/web");
+        // Named, its name is there to edit; emptied, its number again.
+        handle_key_event(press('N'), &mut app, &config);
+        assert!(matches!(&app.mode, Mode::RenameShell { name, .. } if name.value() == "logs"));
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        handle_key_event(ctrl_u, &mut app, &config);
+        assert!(matches!(
+            handle_key_event(enter, &mut app, &config),
+            Action::RenameShell { name: None, .. }
+        ));
+        // Esc cancels.
+        handle_key_event(press('N'), &mut app, &config);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(
+            handle_key_event(esc, &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        // The filter finds a shell by its name, and the task it is in.
+        app.filter = TextInput::from("logs");
+        assert!(app
+            .visible_entries()
+            .iter()
+            .any(|e| e.pick() == Pick::Task("feat".into())));
     }
 
     #[test]
@@ -4467,9 +4811,9 @@ mod tests {
         ));
         app.mode = Mode::Normal;
 
-        // What a shell does not have: no run, answer, keep or name.
+        // What a shell does not have: no run, answer or keep.
         select(&mut app, shell_pick("sh-a1"));
-        for c in ['r', 'R', 'a', 'p', 'N'] {
+        for c in ['r', 'R', 'a', 'p'] {
             assert!(
                 matches!(handle_key_event(press(c), &mut app, &config), Action::None),
                 "{c}"

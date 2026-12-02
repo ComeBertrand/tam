@@ -405,6 +405,8 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
 
         // Check for exits
         state.reap_exited();
+        // What runs in the shells, and where they are.
+        state.watch_shells();
 
         // Check for state changes
         let changes: Vec<(String, AgentState, AgentState, Duration)> = state
@@ -563,6 +565,19 @@ impl DaemonState {
             }
         }
         self.reap_shells();
+    }
+
+    /// Look at what each shell runs and where it is: clients are told of a
+    /// change.
+    fn watch_shells(&mut self) {
+        let changed: Vec<tam_proto::ShellInfo> = self
+            .shells
+            .iter_mut()
+            .filter_map(|(id, shell)| shell.observe().then(|| shell.info(id)))
+            .collect();
+        for shell in changed {
+            self.broadcast(Event::ShellUpdated { shell });
+        }
     }
 
     /// Remove the shells whose process exited, telling clients.
@@ -1340,6 +1355,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             }
         }
         Request::CloseShell { id } => handle_close_shell(state, &id).await,
+        Request::RenameShell { id, name } => handle_rename_shell(state, &id, name.as_deref()).await,
     }
 }
 
@@ -4265,7 +4281,7 @@ impl DaemonState {
 
     /// Where a shell on task member `target` opens: its worktree, unless
     /// the worktree is gone or broken, or its task is being dropped.
-    fn member_place(&self, target: &str) -> Result<(Place, PathBuf, String), String> {
+    fn member_place(&self, target: &str) -> Result<(Place, PathBuf, Option<String>), String> {
         let (task, member) = self.ledger.resolve(target).map_err(|e| format!("{e:#}"))?;
         let label = task.member_label(&member);
         if self.dropping.contains(&task.name) {
@@ -4283,12 +4299,61 @@ impl DaemonState {
             }
             Some(MemberHealth::Ok { .. }) | None => {}
         }
-        Ok((Place::Member(member.id), member.dir, member.repo))
+        Ok((Place::Member(member.id), member.dir, Some(member.repo)))
+    }
+
+    /// Where a shell asked for in `dir` (resolved; `checkout`: the main
+    /// checkout holding it, if one does) belongs: to the member whose
+    /// worktree holds it (refused as `member_place` refuses), else to the
+    /// main checkout, else to the directory. It opens in `dir` itself.
+    fn dir_place(
+        &self,
+        dir: PathBuf,
+        checkout: Option<PathBuf>,
+    ) -> Result<(Place, PathBuf, Option<String>), String> {
+        if let Some((_, member)) = self.ledger.member_at(&dir) {
+            let (place, _, repo) = self.member_place(&member.id)?;
+            return Ok((place, dir, repo));
+        }
+        Ok(match checkout {
+            Some(root) => {
+                let repo = repo_name(&root);
+                (Place::Checkout(root), dir, Some(repo))
+            }
+            None => (Place::Dir(dir.clone()), dir, None),
+        })
     }
 }
 
-/// Open a shell on a member's worktree or a main checkout, numbered in its
-/// place: the highest number open there plus one.
+/// The name of the repository whose main checkout is `root`: its
+/// directory's.
+fn repo_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+/// A directory a shell is asked to open in, resolved, and the main
+/// checkout holding it when one does (not when it is in a linked
+/// worktree). Runs git.
+fn shell_dir(dir: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    if !dir.is_absolute() {
+        anyhow::bail!("{}: not an absolute path", dir.display());
+    }
+    if !dir.is_dir() {
+        anyhow::bail!("{}: no such directory", dir.display());
+    }
+    let dir = worktree::resolve_path(dir);
+    let checkout = tam_worktree::git::toplevel(&dir)
+        .and_then(|top| Ok((top, tam_worktree::git::repo_root(&dir)?)))
+        .ok()
+        .filter(|(top, root)| worktree::same_path(top, root))
+        .map(|(_, root)| worktree::resolve_path(&root));
+    Ok((dir, checkout))
+}
+
+/// Open a shell on a member's worktree, a main checkout or a directory,
+/// numbered in its place: the highest number open there plus one.
 async fn handle_open_shell(
     state: &Arc<Mutex<DaemonState>>,
     on: tam_proto::ShellPlace,
@@ -4308,14 +4373,22 @@ async fn handle_open_shell(
         // Git runs before the lock.
         tam_proto::ShellPlace::Checkout(dir) => match run_git(move || main_checkout(&dir)).await {
             Ok(dir) => {
-                let repo = dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| dir.display().to_string());
-                (Place::Checkout(dir.clone()), dir, repo)
+                let repo = repo_name(&dir);
+                (Place::Checkout(dir.clone()), dir, Some(repo))
             }
             Err(e) => return error(format!("{e:#}")),
         },
+        tam_proto::ShellPlace::Dir(dir) => {
+            let (dir, checkout) = match run_git(move || shell_dir(&dir)).await {
+                Ok(found) => found,
+                Err(e) => return error(format!("{e:#}")),
+            };
+            let state = state.lock().await;
+            return match state.dir_place(dir, checkout) {
+                Ok(place) => open_shell(state, place, &launch),
+                Err(why) => error(why),
+            };
+        }
     };
     open_shell(state.lock().await, place, &launch)
 }
@@ -4324,7 +4397,7 @@ async fn handle_open_shell(
 /// drop in between, nor its number taken.
 fn open_shell(
     mut state: tokio::sync::MutexGuard<'_, DaemonState>,
-    (place, dir, repo): (Place, PathBuf, String),
+    (place, dir, repo): (Place, PathBuf, Option<String>),
     launch: &crate::agent::Launch,
 ) -> Response {
     // A shell that exited no longer holds its number.
@@ -4367,6 +4440,38 @@ fn open_shell(
         Err(e) => Response::Error {
             message: format!("cannot open a shell: {e:#}"),
         },
+    }
+}
+
+/// Name a shell (blank: `Shell #3` again). Replies the shell; clients are
+/// told.
+async fn handle_rename_shell(
+    state: &Arc<Mutex<DaemonState>>,
+    id: &str,
+    name: Option<&str>,
+) -> Response {
+    let name = match shell::name(name) {
+        Ok(name) => name,
+        Err(why) => {
+            return Response::Error {
+                message: format!("cannot rename shell '{id}': {why}"),
+            }
+        }
+    };
+    let mut state = state.lock().await;
+    state.reap_shells();
+    let Some(shell) = state.shells.get_mut(id) else {
+        return Response::Error {
+            message: not_found(id),
+        };
+    };
+    shell.rename(name);
+    let info = shell.info(id);
+    state.broadcast(Event::ShellUpdated {
+        shell: info.clone(),
+    });
+    Response::Shell {
+        shell: Box::new(info),
     }
 }
 

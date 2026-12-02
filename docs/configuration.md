@@ -50,7 +50,7 @@ prompt = "/start-ticket {brief}"        # the agents' start prompt for tam new w
 
 ### Custom commands
 
-A custom command's key is a single character the dashboard does not use: a config binding one of its keys does not load. `c`, `p`, `N`, `v`, `!` and `x` are the exception, being newer than custom commands: a command bound to one of them keeps it, and the dashboard's action (new chat, keep, rename a chat, scroll the pane, a shell here, stop or close a shell) then has no key (the help says so; `d` still closes a shell). On a shell in a worktree, a custom command gets its member's `{task}`, `{id}` and `{dir}`; on a shell on a main checkout, `{task}` is its name (`Shell #1`) and `{id}` its id.
+A custom command's key is a single character the dashboard does not use: a config binding one of its keys does not load. `c`, `p`, `N`, `v` and `x` are the exception, being newer than custom commands: a command bound to one of them keeps it, and the dashboard's action (new chat, keep, rename a chat or a shell, scroll the pane, stop or close a shell) then has no key (the help says so; `d` still closes a shell). On a shell in a worktree, a custom command gets its member's `{task}`, `{id}` and `{dir}`; on another shell, `{task}` is its label (its name, else `Shell #1`), `{id}` its id and `{dir}` its directory.
 
 ### The leave key
 

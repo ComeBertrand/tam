@@ -278,6 +278,34 @@ async fn shells_from_the_command_line() {
         assert_eq!(code, Some(3), "{args:?}: {doc}");
         assert_eq!(doc["error"]["kind"], "not_found", "{args:?}: {doc}");
     }
+    // `tam rename` names one by its id: a label, in `ps` and its JSON;
+    // with no name it is its number again.
+    let out = env.run(&root, &["rename", &second, "logs"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("Shell {second} is named 'logs'.\n"));
+    let out = env.run(&root, &["ps"]).await;
+    assert!(
+        stdout(&out).contains(&format!("└─ logs ({second})")),
+        "{}",
+        stdout(&out)
+    );
+    let (code, doc) = env
+        .json(&root, &["rename", &second, "build", "--json"])
+        .await;
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(
+        (doc["shell"].as_str(), doc["name"].as_str()),
+        (Some(second.as_str()), Some("build"))
+    );
+    assert_eq!(doc["task"], "feat");
+    assert_eq!(env.shells().await[1]["name"], "build");
+    let out = env.run(&root, &["rename", &second]).await;
+    assert_eq!(
+        stdout(&out),
+        format!("Shell {second} has no name: it is Shell #2.\n")
+    );
+    assert_eq!(env.shells().await[1]["name"], "Shell #2");
+
     // Attach takes it, and needs a terminal for it like an agent's.
     let out = env.run(&root, &["attach", &first]).await;
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));

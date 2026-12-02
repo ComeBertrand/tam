@@ -362,6 +362,10 @@ pub async fn close(target: &str, yes: bool, json: bool) -> Result<()> {
 /// `tam rename`: name a chat, or with no name take its name away.
 pub async fn rename(target: &str, name: Option<&str>, json: bool) -> Result<()> {
     let mut client = Client::connect().await?;
+    // A shell's name is a label: `tam rename sh-… NAME` too.
+    if tam_daemon::shell::is_shell_id(target) {
+        return crate::shell::rename(&mut client, target, name, json).await;
+    }
     let chat = find(&mut client, target).await?;
     let renamed = client.rename_chat(&chat.id, name).await?;
     if json {

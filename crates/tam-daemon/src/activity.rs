@@ -649,7 +649,7 @@ pub fn describe(request: &Request) -> Described {
         } => {
             let (member, dir) = match on {
                 ShellPlace::Member(target) => (Some(target), None),
-                ShellPlace::Checkout(dir) => (None, Some(dir)),
+                ShellPlace::Checkout(dir) | ShellPlace::Dir(dir) => (None, Some(dir)),
             };
             (
                 "open_shell",
@@ -659,6 +659,9 @@ pub fn describe(request: &Request) -> Described {
         }
         Request::ListShells => ("list_shells", true, json!({})),
         Request::CloseShell { id } => ("close_shell", false, json!({ "id": id })),
+        Request::RenameShell { id, name } => {
+            ("rename_shell", false, json!({ "id": id, "name": name }))
+        }
     };
     let fields = match fields {
         Value::Object(map) => map,

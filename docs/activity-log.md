@@ -29,7 +29,7 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `shell.exit` | the daemon | a shell that ended by itself |
 | `daemon.warn`, `daemon.error` | the daemon | its warnings and errors, as it words them |
 
-What it never holds: environments, prompts, messages, keys typed into an agent or a shell, what is typed into the dashboard's filter and pickers, answers' reasons and text, hook payloads, briefs. Their length or a count at most. Names (of tasks and chats, also those typed in the dashboard), ids, paths and branches are in it, and errors as tam words them (one may quote git, or name the wrapper that failed).
+What it never holds: environments, prompts, messages, keys typed into an agent or a shell, what is typed into the dashboard's filter and pickers, answers' reasons and text, hook payloads, briefs. Their length or a count at most. Names (of tasks, chats and shells, also those typed in the dashboard), ids, paths and branches are in it, and errors as tam words them (one may quote git, or name the wrapper that failed).
 
 It is meant to be read by a program, or an agent, as much as by you: for example
 

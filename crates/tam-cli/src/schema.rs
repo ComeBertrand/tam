@@ -606,23 +606,24 @@ impl ChatDoc {
 }
 
 /// A shell in `tam ps --json` (#83): the user's `$SHELL` on a task
-/// member's worktree or a repository's main checkout. No status: a shell
-/// runs until it exits or is closed.
+/// member's worktree, a repository's main checkout or another directory.
+/// No status: a shell runs until it exits or is closed.
 #[derive(Serialize)]
 pub struct PsShell {
     /// `sh-` and 8 hex digits: how to name the shell to tam.
     pub id: String,
-    /// `Shell #3`.
+    /// The name it was given (`tam rename`), else `Shell #3`.
     pub name: String,
     /// Its number among the shells of its place (a member, a main
-    /// checkout).
+    /// checkout, a directory).
     pub number: u32,
     /// The task of the member whose worktree it runs in; `null` on a main
     /// checkout.
     pub task: Option<String>,
     /// That member's id; `null` on a main checkout.
     pub member: Option<String>,
-    pub repo: String,
+    /// `null` in a directory in no repository.
+    pub repo: Option<String>,
     /// Where it runs: the member's worktree, or the main checkout.
     pub dir: PathBuf,
     /// Of its process (of the wrapper, which `exec`s the shell).
@@ -631,13 +632,17 @@ pub struct PsShell {
     pub viewers: usize,
     /// Unix timestamp (seconds) of when it was opened.
     pub opened_at: u64,
+    /// What runs in its foreground (`cargo test`); `null` at its prompt.
+    pub command: Option<String>,
+    /// Its current directory, as it `cd`s; `null` when unknown.
+    pub cwd: Option<PathBuf>,
 }
 
 impl PsShell {
     fn new(shell: &ShellInfo, task: Option<String>) -> Self {
         Self {
             id: shell.id.clone(),
-            name: shell.name(),
+            name: shell.label(),
             number: shell.number,
             task,
             member: shell.member.clone(),
@@ -646,6 +651,8 @@ impl PsShell {
             pid: shell.pid,
             viewers: shell.viewers,
             opened_at: shell.opened_at,
+            command: shell.command.clone(),
+            cwd: shell.cwd.clone(),
         }
     }
 }
@@ -662,10 +669,13 @@ pub struct ShellDoc {
     pub task: Option<String>,
     /// `null` on a main checkout.
     pub member: Option<String>,
-    pub repo: String,
+    /// `null` in a directory in no repository.
+    pub repo: Option<String>,
     pub dir: PathBuf,
     pub pid: u32,
     pub opened_at: u64,
+    pub command: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl ShellDoc {
@@ -674,7 +684,7 @@ impl ShellDoc {
         Self {
             schema_version: SCHEMA_VERSION,
             shell: shell.id.clone(),
-            name: shell.name(),
+            name: shell.label(),
             number: shell.number,
             task,
             member: shell.member.clone(),
@@ -682,6 +692,8 @@ impl ShellDoc {
             dir: shell.dir.clone(),
             pid: shell.pid,
             opened_at: shell.opened_at,
+            command: shell.command.clone(),
+            cwd: shell.cwd.clone(),
         }
     }
 }

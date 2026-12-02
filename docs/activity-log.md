@@ -10,8 +10,8 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `cli.usage` | a command | a command line tam refused: the command typed, clap's `error_kind` |
 | `daemon.autostart` | a command, the dashboard | it had to start the daemon: how long until it answered |
 | `tui.start`, `tui.stop` | the dashboard | its size and theme; at the end how long it ran, inputs, actions, frames |
-| `tui.input` | the dashboard | a key (`key`: `j`, `enter`, `ctrl-]`), click or paste that did something: the `mode` it came in, the mode it left for (`to`, with `mode_ms` spent in the one left), the `action` it ran with its target and `ms`, the entry focused then (`id`, `on`), the `status` line or `notice` shown |
-| `tui.mode` | the dashboard | a mode left without an input (the agent typed into exited) |
+| `tui.input` | the dashboard | a key (`key`: `j`, `enter`, `ctrl-]`), click or paste that did something: the `mode` it came in (`normal`, `terminal` while typing into the pane, `scroll`, `editor` while nvim reads it, a dialog's or a prompt's), the mode it left for (`to`, with `mode_ms` spent in the one left), the `action` it ran with its target and `ms`, the entry focused then (`id`, `on`), the `status` line or `notice` shown |
+| `tui.mode` | the dashboard | a mode left without an input (the agent typed into exited, nvim quit with `:q`), with what was counted in it (`typed_bytes`, `writes`, `pastes`, `chars`, `dropped_keys`) |
 | `tui.slow` | the dashboard | a redraw that took 200 ms or more, by step |
 | `daemon.start`, `daemon.stop` | the daemon | version, start time, tasks, chats; why it stopped (`idle`, `requested`) |
 | `request` | the daemon | a request that does something: `req`, its targets, `ms`, `reply` (`error` with its message) |
@@ -29,7 +29,7 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `shell.exit` | the daemon | a shell that ended by itself |
 | `daemon.warn`, `daemon.error` | the daemon | its warnings and errors, as it words them |
 
-What it never holds: environments, prompts, messages, keys typed into an agent or a shell, what is typed into the dashboard's filter and pickers, answers' reasons and text, hook payloads, briefs. Their length or a count at most. Names (of tasks, chats and shells, also those typed in the dashboard), ids, paths and branches are in it, and errors as tam words them (one may quote git, or name the wrapper that failed).
+What it never holds: environments, prompts, messages, keys typed into an agent, a shell or nvim, what is typed into the dashboard's filter and pickers, answers' reasons and text, hook payloads, briefs. Their length or a count at most. Names (of tasks, chats and shells, also those typed in the dashboard), ids, paths and branches are in it, and errors as tam words them (one may quote git, or name the wrapper that failed).
 
 It is meant to be read by a program, or an agent, as much as by you: for example
 

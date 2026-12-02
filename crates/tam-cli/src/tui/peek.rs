@@ -86,6 +86,11 @@ pub enum Scroll {
     Up(u16),
     /// Lines down.
     Down(u16),
+    /// A page up (ctrl-b in scroll mode): the pane's height less two
+    /// lines, so that two stay in view, as in vim.
+    PageUp,
+    /// A page down (ctrl-f), live again at the live screen.
+    PageDown,
     Oldest,
     Live,
 }
@@ -133,6 +138,17 @@ impl Peek {
         Some(screen.live.saturating_sub(self.first_line(screen)))
     }
 
+    /// When scrolled back: the line on the pane's first row, as a line of
+    /// the agent's text (numbered from 1), which starts at the oldest line
+    /// kept (the daemon's `Scrollback`). A line wrapped above it is one
+    /// line there and several rows here: it is that many lines further
+    /// down.
+    pub fn copy_line(&self) -> Option<u64> {
+        let screen = self.screen.as_ref()?;
+        let line = self.from?;
+        Some(line.saturating_sub(screen.oldest) + 1)
+    }
+
     /// Line on the pane's first row (once the screen asked for came).
     fn first_line(&self, screen: &AgentScreen) -> u64 {
         match self.from {
@@ -162,9 +178,13 @@ impl Peek {
                 .map(|_| shown + lines)
                 .filter(|line| line + height < bottom)
         };
+        // At least a line: a pane not drawn yet has no height.
+        let page = height.saturating_sub(2).max(1);
         self.from = match scroll {
             Scroll::Up(lines) => up(u64::from(lines)),
             Scroll::Down(lines) => down(u64::from(lines)),
+            Scroll::PageUp => up(page),
+            Scroll::PageDown => down(page),
             Scroll::Oldest if screen.oldest < shown => Some(screen.oldest),
             Scroll::Oldest => self.from,
             Scroll::Live => None,
@@ -623,6 +643,39 @@ mod tests {
             p.scroll(Scroll::Down(3));
         }
         assert_eq!(p.from, None, "live again at the bottom");
+    }
+
+    #[test]
+    fn pages_are_the_pane_less_two_lines() {
+        // Lines 20-23 on a 4-row screen, 0-19 in history; a 5-row pane:
+        // pages of 3 lines.
+        let mut p = peek(&info(20, 4, &lines(21..=23), 20, 0, 20), 5);
+        p.scroll(Scroll::PageUp);
+        // From the pane's first line (20: the screen's, all of it shown).
+        assert_eq!(p.from, Some(17));
+        p.scroll(Scroll::PageUp);
+        assert_eq!(p.from, Some(14));
+        p.scroll(Scroll::PageDown);
+        assert_eq!(p.from, Some(17));
+        for _ in 0..10 {
+            p.scroll(Scroll::PageUp);
+        }
+        assert_eq!(p.from, Some(0), "stops at the oldest line");
+        for _ in 0..6 {
+            p.scroll(Scroll::PageDown);
+        }
+        assert_eq!(p.from, Some(18));
+        // The next page would pass the live screen's bottom: live.
+        p.scroll(Scroll::PageDown);
+        assert_eq!(p.from, None);
+        p.scroll(Scroll::PageDown);
+        assert_eq!(p.from, None, "stays live");
+
+        // A pane of two rows: a line at a time.
+        let mut p = peek(&info(20, 4, &lines(21..=23), 20, 0, 20), 2);
+        p.scroll(Scroll::PageUp);
+        p.scroll(Scroll::PageUp);
+        assert_eq!(p.from, Some(20));
     }
 
     #[test]

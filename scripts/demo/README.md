@@ -35,8 +35,9 @@ asks for: working, ready, blocked on a permission, asking a question, or
 failed. It also writes a session file where Claude would, for the context
 use (CTX) and the chats' titles. The scene comes from `DEMO_SCENE` in the
 environment of the `tam` command that started it. Anything typed into
-one gets a canned answer. Answering its permission or question with `a`
-in the dashboard plays the rest of the turn.
+one gets a canned answer. Answering its permission or question there
+(`enter` in the dashboard, then `1` and `enter`; anything else says no)
+plays the rest of the turn.
 
 A few things look old because `setup.sh` dates their ledger lines back:
 the stale and idle tasks, the gone one, and the chat in its last day.

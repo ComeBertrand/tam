@@ -1,6 +1,7 @@
 mod answer;
 mod app;
 mod branch;
+mod editor;
 mod fuzzy;
 mod input;
 pub(crate) mod keys;
@@ -28,7 +29,7 @@ use tam_proto::{ServerMessage, ShellInfo, ShellPlace};
 
 use crate::chat::{self as chats, Chat, Closes};
 use crate::client::{self, Client, DropOutcome};
-use crate::config::{self, CommandValues, Config, CustomCommand};
+use crate::config::{self, CommandValues, Config, CustomCommand, ScrollMode};
 use crate::repos;
 use crate::task::Task;
 use tam_proto::SessionChoice;
@@ -158,6 +159,13 @@ enum Action {
     ScrollPeek(Scroll),
     /// Bytes to type into the agent the pane shows (see `keys`).
     Keys(Vec<u8>),
+    /// Open a copy of the agent's (or shell's) text in nvim, in the pane
+    /// (`[tui] scroll_mode = "nvim"`, see `editor`).
+    OpenEditor {
+        agent: String,
+    },
+    /// Bytes to type into the editor open in the pane.
+    EditorKeys(Vec<u8>),
     /// Switch to the next theme.
     NextTheme,
     /// Answer the request `ask` of agent `agent` (see `answer`).
@@ -205,6 +213,7 @@ pub async fn run() -> Result<()> {
     let mut app = App::new();
     app.commands = config.commands.clone();
     app.leave = config.leave_key;
+    app.scroll_mode = config.scroll_mode;
     // In the list's order: the selection starts on its top entry.
     app.set_chats(chats);
     app.set_shells(shells);
@@ -379,11 +388,17 @@ async fn run_loop(
     let (projects_tx, mut projects_rx) = tokio::sync::mpsc::unbounded_channel();
     // The agent's screen changed, or the pane scrolled: fetch it again.
     let mut screen_moved = true;
+    // What the editor open in the pane tells (its screen, the clipboard).
+    let (editor_tx, mut editor_rx) = tokio::sync::mpsc::unbounded_channel();
+    // nvim exiting (`:q`) is seen this soon: its PTY says nothing of it.
+    let mut editor_poll = tokio::time::interval(Duration::from_millis(100));
+    editor_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         app.sync_focus();
         // The pane keeps the keyboard only for the agent it took it for.
         app.check_typing();
+        app.check_editor();
         rec.sync(app);
         let mut phases = tam_daemon::activity::Phases::start();
         // Typing into it or scrolling it is looking at it: the daemon is
@@ -414,6 +429,10 @@ async fn run_loop(
         terminal.draw(|frame| ui::render(frame, app))?;
         phases.mark("draw");
         rec.frame(&phases);
+        // The editor takes the pane's size (its screen follows).
+        if let Some(editor) = &mut app.editor {
+            editor.fit();
+        }
 
         let events = tokio::select! {
             Some(ev) = input.events.recv() => {
@@ -444,6 +463,18 @@ async fn run_loop(
                 app.set_projects(projects);
                 Vec::new()
             }
+            Some(event) = editor_rx.recv() => {
+                match event {
+                    editor::Event::Changed => {
+                        if let Some(editor) = &mut app.editor {
+                            editor.refresh();
+                        }
+                    }
+                    editor::Event::Clipboard(set) => clipboard(&set),
+                }
+                Vec::new()
+            }
+            _ = editor_poll.tick(), if app.editor.is_some() => Vec::new(),
             _ = tick.tick() => Vec::new(),
             _ = spin.tick(), if app.any_running() || theme::animated() => {
                 app.spin = app.spin.map(|n| n.wrapping_add(1));
@@ -453,6 +484,8 @@ async fn run_loop(
 
         // Typed into the pane in this batch: one write, in order.
         let mut typed: Option<(String, Vec<u8>)> = None;
+        // Typed into the editor in this batch: the same.
+        let mut edited: Vec<u8> = Vec::new();
         // Whatever scrolled the pane (leaving scroll mode, too): fetched again.
         let from = app.peek.from;
         for ev in events {
@@ -477,6 +510,18 @@ async fn run_loop(
                         .is_some_and(|s| s.bracketed_paste());
                     let input = log::Input::Paste(text.chars().count());
                     (Action::Keys(keys::paste(text, bracketed)), Some(input))
+                }
+                Event::Paste(text) if matches!(app.mode, Mode::Editor { .. }) => {
+                    let bracketed = app
+                        .editor
+                        .as_ref()
+                        .and_then(|e| e.view.screen.as_ref())
+                        .is_some_and(|s| s.bracketed_paste());
+                    let input = log::Input::Paste(text.chars().count());
+                    (
+                        Action::EditorKeys(keys::paste(text, bracketed)),
+                        Some(input),
+                    )
                 }
                 Event::Paste(text) => {
                     paste_into_prompt(text, app, config);
@@ -619,6 +664,16 @@ async fn run_loop(
                             screen_moved = true;
                         }
                     }
+                    Action::OpenEditor { agent } => {
+                        open_editor(client, app, &agent, &editor_tx).await;
+                        // The keys queued behind `v` were typed before nvim
+                        // showed: not for it.
+                        break 'act Flow::Break;
+                    }
+                    Action::EditorKeys(bytes) => {
+                        rec.typed(bytes.len());
+                        edited.extend(bytes);
+                    }
                     Action::NextTheme => {
                         let name = theme::next();
                         app.set_status(format!("theme: {name}"), Duration::from_secs(2));
@@ -651,6 +706,10 @@ async fn run_loop(
         if let Some((agent, bytes)) = typed {
             rec.wrote();
             type_keys(client, app, agent, &bytes).await;
+        }
+        if let (false, Some(editor)) = (edited.is_empty(), &app.editor) {
+            rec.wrote();
+            editor.keys(edited);
         }
     }
 }
@@ -687,8 +746,11 @@ async fn type_keys(client: &mut Client, app: &mut App, id: String, bytes: &[u8])
 fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
     // Copied already: the next key takes it away, as the next click does.
     app.peek.selection = None;
+    if let Some(editor) = &mut app.editor {
+        editor.view.selection = None;
+    }
     // Typed for an agent the pane no longer has the keyboard for.
-    if !matches!(app.mode, Mode::Terminal { .. }) && app.drops_key() {
+    if !matches!(app.mode, Mode::Terminal { .. } | Mode::Editor { .. }) && app.drops_key() {
         return Action::None;
     }
     // Outside the pane the leave key is esc: it closes what is open (a
@@ -696,7 +758,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
     // be sure to be there, does nothing. Never what its letter does: ctrl-x
     // is no stop, ctrl-y no drop's yes, in a prompt no editing key.
     let key = match app.mode {
-        Mode::Terminal { .. } | Mode::Scroll { .. } => key,
+        Mode::Terminal { .. } | Mode::Scroll { .. } | Mode::Editor { .. } => key,
         _ if app.leave.matches(key) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         _ => key,
     };
@@ -719,6 +781,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         Mode::Answer(_) => handle_answer_key(key, app),
         Mode::Terminal { .. } => handle_terminal_key(key, app),
         Mode::Scroll { .. } => handle_scroll_key(key, app),
+        Mode::Editor { .. } => handle_editor_key(key, app),
         Mode::ConfirmCloseChat { .. } => handle_close_chat_key(key, app),
         Mode::ConfirmCloseShell { .. } => handle_close_shell_key(key, app),
         Mode::RenameChat { .. } => handle_rename_chat_key(key, app),
@@ -766,16 +829,18 @@ fn handle_terminal_key(key: KeyEvent, app: &mut App) -> Action {
     keys::encode(key, app_cursor).map_or(Action::None, Action::Keys)
 }
 
-/// The pane scrolls: `j`/`k` (`↓`/`↑`) a line, `g`/`G` (`home`/`end`) to
-/// the oldest line kept or the live screen; `enter` types into the agent,
-/// at the live screen; the leave key gives the keyboard back to the list,
-/// on the live screen. Any other key does nothing: neither the agent's nor
-/// the list's (`shift-enter` is no attach).
+/// The pane scrolls: `j`/`k` (`↓`/`↑`) a line, ctrl-b/ctrl-f a page (as in
+/// vim), `g`/`G` (`home`/`end`) to the oldest line kept or the live screen;
+/// `enter` types into the agent, at the live screen; the leave key gives
+/// the keyboard back to the list, on the live screen (first: set to ctrl-b
+/// or ctrl-f, it leaves). Any other key does nothing: neither the agent's
+/// nor the list's (`shift-enter` is no attach).
 fn handle_scroll_key(key: KeyEvent, app: &mut App) -> Action {
     if app.leave.matches(key) {
         app.leave_pane();
         return Action::None;
     }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     // Typing, at the live screen at once (the event loop fetches it when
     // `peek.from` changed), not at the first key.
     if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -787,12 +852,30 @@ fn handle_scroll_key(key: KeyEvent, app: &mut App) -> Action {
         return Action::None;
     }
     match key.code {
+        KeyCode::Char('b') if ctrl => Action::ScrollPeek(Scroll::PageUp),
+        KeyCode::Char('f') if ctrl => Action::ScrollPeek(Scroll::PageDown),
         KeyCode::Char('j') | KeyCode::Down => Action::ScrollPeek(Scroll::Down(1)),
         KeyCode::Char('k') | KeyCode::Up => Action::ScrollPeek(Scroll::Up(1)),
         KeyCode::Char('g') | KeyCode::Home => Action::ScrollPeek(Scroll::Oldest),
         KeyCode::Char('G') | KeyCode::End => Action::ScrollPeek(Scroll::Live),
         _ => Action::None,
     }
+}
+
+/// nvim has the keyboard (`Mode::Editor`): the leave key gives it back to
+/// the list (nvim is hung up), every other key is nvim's, as a terminal
+/// sends it (ctrl-b/ctrl-f page there, esc is its own).
+fn handle_editor_key(key: KeyEvent, app: &mut App) -> Action {
+    if app.leave.matches(key) {
+        app.leave_pane();
+        return Action::None;
+    }
+    let app_cursor = app
+        .editor
+        .as_ref()
+        .and_then(|e| e.view.screen.as_ref())
+        .is_some_and(|s| s.application_cursor());
+    keys::encode(key, app_cursor).map_or(Action::None, Action::EditorKeys)
 }
 
 fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
@@ -812,8 +895,9 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
     let close_shell = app.selected_shell().map(|s| close_shell_dialog(app, s));
     match (key.code, key.modifiers) {
         (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
-        // They scrolled the pane by pages once: never the letters' own keys
-        // (ctrl-d is not drop, ctrl-f not full screen).
+        // They scrolled the pane by pages once (ctrl-b/ctrl-f do in scroll
+        // mode): never the letters' own keys (ctrl-d is not drop, ctrl-f not
+        // full screen).
         (KeyCode::Char('u' | 'b' | 'd' | 'f'), KeyModifiers::CONTROL) => Action::None,
         (KeyCode::Char('j') | KeyCode::Down, _) => Action::SelectNext,
         (KeyCode::Char('k') | KeyCode::Up, _) => Action::SelectPrev,
@@ -850,13 +934,16 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             app.filter_active = true;
             Action::None
         }
-        // The pane scrolls, a line at a time (see `handle_scroll_key`).
-        (KeyCode::Char('v'), _) => {
-            if let Some(agent) = app.peek_agent() {
+        // The pane scrolls (see `handle_scroll_key`), or nvim reads its
+        // text (`[tui] scroll_mode`, see `editor`).
+        (KeyCode::Char('v'), _) => match (app.peek_agent(), app.scroll_mode) {
+            (Some(agent), ScrollMode::Standard) => {
                 app.mode = Mode::Scroll { agent };
+                Action::None
             }
-            Action::None
-        }
+            (Some(agent), ScrollMode::Nvim) => Action::OpenEditor { agent },
+            (None, _) => Action::None,
+        },
         (KeyCode::Char('n'), _) => Action::PickProject(Purpose::Task),
         (KeyCode::Char('c'), _) => Action::PickProject(Purpose::Chat),
         // A shell: where the selection is (the picker's first item, its
@@ -893,10 +980,9 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             },
             _ => Action::None,
         },
-        (KeyCode::Char('a'), _) => {
-            open_answer(app);
-            Action::None
-        }
+        // `a` opened the answer dialog (`open_answer`) until enter typed
+        // into the pane: what an agent asks is answered in its own dialog
+        // there. It stays reserved (`config::RESERVED_KEYS`).
         (KeyCode::Char('?'), _) => {
             app.mode = Mode::Help;
             Action::None
@@ -1248,16 +1334,21 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
 
 /// A click or the wheel: in the task list, select (a member's row focuses
 /// that member) or move the selection; over the
-/// pane, scroll the agent's screen; in the project picker, highlight or
-/// move. A click closes the help.
+/// pane, scroll the agent's screen (nvim's window, when it reads it); in
+/// the project picker, highlight or move. A click closes the help.
 fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
     let at = ratatui::layout::Position::new(mouse.column, mouse.row);
     let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
     if matches!(
         app.mode,
-        Mode::Normal | Mode::Terminal { .. } | Mode::Scroll { .. }
+        Mode::Normal | Mode::Terminal { .. } | Mode::Scroll { .. } | Mode::Editor { .. }
     ) {
-        if let Some(action) = select_text(mouse, app) {
+        // On what the pane shows: nvim's screen when it is open.
+        let peek = match (&app.mode, &mut app.editor) {
+            (Mode::Editor { .. }, Some(editor)) => &mut editor.view,
+            _ => &mut app.peek,
+        };
+        if let Some(action) = select_text(mouse, peek) {
             return action;
         }
     }
@@ -1265,7 +1356,7 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
         Mode::Normal => {}
         // A click in the list gives it the keyboard back; the wheel scrolls
         // the pane as in the list.
-        Mode::Terminal { .. } | Mode::Scroll { .. } => {
+        Mode::Terminal { .. } | Mode::Scroll { .. } | Mode::Editor { .. } => {
             let in_list = app.hits.list.contains(at);
             if click && in_list {
                 app.leave_pane();
@@ -1299,11 +1390,20 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
     }
     let in_list = app.hits.list.contains(at);
     let in_pane = app.hits.pane.is_some_and(|pane| pane.contains(at));
+    let wheel = |up: bool| match (&app.mode, &app.editor) {
+        // nvim scrolls its window.
+        (Mode::Editor { .. }, editor) => editor
+            .as_ref()
+            .and_then(|e| e.wheel(up, mouse.column, mouse.row))
+            .map_or(Action::None, Action::EditorKeys),
+        _ if up => Action::ScrollPeek(Scroll::Up(3)),
+        _ => Action::ScrollPeek(Scroll::Down(3)),
+    };
     match mouse.kind {
         MouseEventKind::ScrollDown if in_list => Action::SelectNext,
         MouseEventKind::ScrollUp if in_list => Action::SelectPrev,
-        MouseEventKind::ScrollDown if in_pane => Action::ScrollPeek(Scroll::Down(3)),
-        MouseEventKind::ScrollUp if in_pane => Action::ScrollPeek(Scroll::Up(3)),
+        MouseEventKind::ScrollDown if in_pane => wheel(false),
+        MouseEventKind::ScrollUp if in_pane => wheel(true),
         MouseEventKind::Down(MouseButton::Left) if in_list => {
             let row = usize::from(at.y - app.hits.list.y);
             if let Some(Some((index, member))) = app.hits.rows.get(row).cloned() {
@@ -1319,9 +1419,8 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
 /// over the agent's screen, letting go copies. A click anywhere takes the
 /// last selection away; in the pane, nothing else. `None`: the event is
 /// not the selection's.
-fn select_text(mouse: MouseEvent, app: &mut App) -> Option<Action> {
+fn select_text(mouse: MouseEvent, peek: &mut Peek) -> Option<Action> {
     let (x, y) = (mouse.column, mouse.row);
-    let peek = &mut app.peek;
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             peek.selection = None;
@@ -1355,6 +1454,100 @@ fn copy(app: &mut App, text: &str, cut: bool) {
         status.push_str(" (the rest had scrolled out of reach)");
     }
     app.set_status(status, Duration::from_secs(3));
+}
+
+/// Pass a clipboard set the editor made (OSC 52, see `editor::Watch`) on to
+/// the dashboard's terminal, which does it: tam's emulator would drop it.
+fn clipboard(set: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(set.as_bytes());
+    let _ = out.flush();
+}
+
+/// `v` with `[tui] scroll_mode = "nvim"`: a copy of `agent`'s text (the
+/// daemon's `Scrollback`: its history, then its screen) open in nvim, in
+/// the pane; or a notice saying why not, the list keeping the keyboard.
+async fn open_editor(
+    client: &mut Client,
+    app: &mut App,
+    agent: &str,
+    events: &tokio::sync::mpsc::UnboundedSender<editor::Event>,
+) {
+    let request = tam_proto::Request::Scrollback {
+        id: agent.to_string(),
+    };
+    let text = match client.send(request).await {
+        Ok(tam_proto::Response::Scrollback { data }) => data,
+        Ok(tam_proto::Response::Error { message }) => {
+            return editor_not_opened(app, vec![format!("Its text: {message}.")]);
+        }
+        Ok(_) => return editor_not_opened(app, vec!["Its text: no reply.".into()]),
+        Err(e) => return editor_not_opened(app, vec![format!("Its text: {e:#}.")]),
+    };
+    start_editor(app, &editor::Program::nvim(), agent, &text, events.clone());
+}
+
+/// Open `program` on `agent`'s `text` (see `open_editor`), the size of the
+/// pane, at the line on its first row when it is scrolled back, else at the
+/// end; in the directory of what the pane shows (`editor_dir`).
+fn start_editor(
+    app: &mut App,
+    program: &editor::Program,
+    agent: &str,
+    text: &str,
+    events: tokio::sync::mpsc::UnboundedSender<editor::Event>,
+) {
+    let start = (app.peek.agent.as_deref() == Some(agent))
+        .then(|| app.peek.copy_line())
+        .flatten()
+        .map_or(editor::Start::End, editor::Start::Line);
+    let size = match app.peek.room {
+        (0, _) | (_, 0) => (80, 24),
+        room => room,
+    };
+    let dir = editor_dir(app)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| program.copies.clone());
+    match editor::Editor::open(program, agent, text, start, size, &dir, events) {
+        Ok(editor) => {
+            app.editor = Some(editor);
+            app.mode = Mode::Editor {
+                agent: agent.to_string(),
+            };
+        }
+        Err(e) => editor_not_opened(
+            app,
+            vec![
+                format!("{} did not start: {e:#}.", program.name()),
+                format!(
+                    "v opens the agent's text in {} ([tui] scroll_mode); \
+                     scroll_mode = \"standard\" scrolls the pane instead.",
+                    program.name()
+                ),
+            ],
+        ),
+    }
+}
+
+/// Where the editor runs: the directory of what the pane shows (a member's
+/// worktree, a chat's main checkout, where a shell is), so that `gf` opens
+/// the files the agent names.
+fn editor_dir(app: &App) -> Option<PathBuf> {
+    let dir = match app.focused()? {
+        Focused::Shell(shell, _) => shell.cwd.clone().unwrap_or_else(|| shell.dir.clone()),
+        focused => focused.command_values().2.to_path_buf(),
+    };
+    dir.is_dir().then_some(dir)
+}
+
+/// The editor did not open (`lines` say why): a notice; the list keeps the
+/// keyboard.
+fn editor_not_opened(app: &mut App, lines: Vec<String>) {
+    app.mode = Mode::Notice {
+        title: "Not Opened".into(),
+        lines,
+    };
 }
 
 fn osc52(text: &str) -> String {
@@ -1511,9 +1704,14 @@ fn selected_member(app: &App) -> Option<(&Task, &crate::task::Member)> {
     app.focused_member()
 }
 
-/// `a`: the answer dialog, on the request the member's agent waits on as
-/// shown now (the dialog keeps it: the one it answers), or why there is
-/// none to answer from here.
+/// The answer dialog, on the request the member's agent waits on as shown
+/// now (the dialog keeps it: the one it answers), or why there is none to
+/// answer from here.
+///
+/// No key opens it any more (`a` did, until #98: enter types into the
+/// agent's own dialog). Kept, with the daemon's answer path, for another
+/// way in (#69: a chat answering for a task); the tests open it.
+#[allow(dead_code)]
 fn open_answer(app: &mut App) {
     // A shell asks nothing.
     let Some(focused) = app.focused().filter(|f| !matches!(f, Focused::Shell(..))) else {
@@ -2842,7 +3040,7 @@ mod tests {
     }
 
     #[test]
-    fn home_and_end_scroll_the_preview_page_keys_no_more() {
+    fn home_and_end_scroll_the_preview_page_keys_do_not() {
         let config = Config::default();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = App::new();
@@ -2855,11 +3053,22 @@ mod tests {
                 Action::ScrollPeek(s) if s == scroll
             ));
         }
-        for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        // In the list, never the letters' keys either: ctrl-f is no full
+        // screen, ctrl-d no drop (ctrl-b/ctrl-f page in scroll mode).
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for key in [
+            key(KeyCode::PageUp),
+            key(KeyCode::PageDown),
+            ctrl('b'),
+            ctrl('f'),
+            ctrl('u'),
+            ctrl('d'),
+        ] {
             assert!(matches!(
-                handle_normal_key(key(code), &mut app, &config),
+                handle_key_event(key, &mut app, &config),
                 Action::None
             ));
+            assert!(matches!(app.mode, Mode::Normal));
         }
     }
 
@@ -2899,6 +3108,18 @@ mod tests {
             scrolls(&mut app, KeyCode::Char('G'), shift),
             Some(Scroll::Live)
         );
+        // A page, as in vim (without the kitty protocol too: the bytes 2
+        // and 6 come as ctrl-b and ctrl-f).
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            scrolls(&mut app, KeyCode::Char('b'), ctrl),
+            Some(Scroll::PageUp)
+        );
+        assert_eq!(
+            scrolls(&mut app, KeyCode::Char('f'), ctrl),
+            Some(Scroll::PageDown)
+        );
+        assert!(matches!(&app.mode, Mode::Scroll { agent } if agent == "m-2"));
         // Every other key does nothing: neither the agent's (nothing typed)
         // nor the list's (`d` would drop, `q` quit, shift-enter attach).
         for (code, modifiers) in [
@@ -2907,7 +3128,11 @@ mod tests {
             (KeyCode::Char('s'), none),
             (KeyCode::Char('l'), none),
             (KeyCode::Char('v'), none),
+            (KeyCode::Char('b'), none),
+            (KeyCode::Char('f'), none),
             (KeyCode::Char('c'), KeyModifiers::CONTROL),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL),
+            (KeyCode::PageUp, none),
             (KeyCode::Enter, shift),
             (KeyCode::Esc, none),
         ] {
@@ -3072,6 +3297,238 @@ mod tests {
 
     /// Tasks `feat` (members app and web) and `other`, with the agents
     /// `agents` (`(member id, state)`).
+    /// nvim's screen as an editor opened in the pane would show it,
+    /// mouse reports asked for (as nvim does).
+    fn nvim_screen() -> tam_proto::ScreenInfo {
+        let size = |n| std::num::NonZeroU16::new(n).unwrap();
+        let mut vt = vt100::Parser::new(size(24), size(80), 0);
+        vt.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006hline 1\r\nline 2\r\n~");
+        tam_proto::ScreenInfo {
+            cols: 80,
+            rows: 24,
+            contents: vt.screen().contents_formatted() + &vt.screen().input_mode_formatted(),
+            top: 0,
+            oldest: 0,
+            live: 0,
+        }
+    }
+
+    /// An editor open in the pane on `agent`, running nothing.
+    fn reading(app: &mut App, agent: &str) {
+        app.editor = Some(editor::Editor::drawn(agent, &nvim_screen()));
+        app.mode = Mode::Editor {
+            agent: agent.into(),
+        };
+    }
+
+    #[test]
+    fn v_in_nvim_mode_opens_the_text_and_gives_nvim_every_key_but_the_leave_key() {
+        use tam_proto::AgentState::{Blocked, Working};
+        let config = Config::default();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
+        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
+        app.sync_focus();
+        app.scroll_mode = ScrollMode::Nvim;
+
+        // `v`: the agent's text is asked of the daemon, then opened
+        // (`open_editor`): the list keeps the keyboard until it is.
+        assert!(matches!(
+            handle_key_event(press('v'), &mut app, &config),
+            Action::OpenEditor { agent } if agent == "m-2"
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // Open: every key but the leave key is nvim's, as a terminal sends
+        // it, the page keys and esc too.
+        reading(&mut app, "m-2");
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        for (key, bytes) in [
+            (ctrl('b'), vec![0x02]),
+            (ctrl('f'), vec![0x06]),
+            (ctrl('c'), vec![0x03]),
+            (press('q'), b"q".to_vec()),
+            (press('d'), b"d".to_vec()),
+            (press('v'), b"v".to_vec()),
+            (press('/'), b"/".to_vec()),
+            (key(KeyCode::Esc), vec![0x1b]),
+            (key(KeyCode::Enter), b"\r".to_vec()),
+            (shift_enter, b"\x1b\r".to_vec()),
+            (key(KeyCode::Up), b"\x1b[A".to_vec()),
+        ] {
+            match handle_key_event(key, &mut app, &config) {
+                Action::EditorKeys(typed) => assert_eq!(typed, bytes, "{key:?}"),
+                _ => panic!("{key:?} not nvim's"),
+            }
+            assert!(matches!(&app.mode, Mode::Editor { agent } if agent == "m-2"));
+        }
+        // It counts as viewing, as scrolling does.
+        assert_eq!(app.mode.pane_agent(), Some("m-2"));
+
+        // The wheel over the pane scrolls nvim's window (it asked for the
+        // mouse: a report at the cell under the pointer); over the list
+        // nothing (the selection would move). A drag selects on nvim's
+        // screen, never on the agent's under it.
+        draw(&mut app, 100, 30);
+        let pane = app.hits.pane.unwrap();
+        let wheel = mouse(MouseEventKind::ScrollUp, pane.x + 2, pane.y + 3);
+        assert!(matches!(
+            handle_mouse(wheel, &mut app),
+            Action::EditorKeys(bytes) if bytes == b"\x1b[<64;2;3M"
+        ));
+        let list = app.hits.list;
+        assert!(matches!(
+            handle_mouse(mouse(MouseEventKind::ScrollDown, 3, list.y + 1), &mut app),
+            Action::None
+        ));
+        let left = MouseButton::Left;
+        let (x, y) = (pane.x + 1, pane.y + 1);
+        handle_mouse(mouse(MouseEventKind::Down(left), x, y), &mut app);
+        handle_mouse(mouse(MouseEventKind::Drag(left), x + 5, y), &mut app);
+        assert!(matches!(
+            handle_mouse(mouse(MouseEventKind::Up(left), x + 5, y), &mut app),
+            Action::Copy { text, .. } if text == "line 1"
+        ));
+        assert!(app.peek.selection.is_none());
+        assert!(matches!(app.mode, Mode::Editor { .. }));
+
+        // The leave key: back to the list, nvim hung up, the pane live.
+        app.peek.from = Some(4);
+        assert!(matches!(
+            handle_key_event(ctrl(']'), &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        app.check_editor();
+        assert!(app.editor.is_none());
+        assert_eq!(app.peek.from, None);
+        // ... where it is the list's again.
+        assert!(matches!(
+            handle_key_event(press('j'), &mut app, &config),
+            Action::SelectNext
+        ));
+        app.select_prev();
+
+        // A click in the list leaves too.
+        reading(&mut app, "m-2");
+        let click = MouseEventKind::Down(MouseButton::Left);
+        handle_mouse(mouse(click, 3, list.y + 1), &mut app);
+        assert!(matches!(app.mode, Mode::Normal));
+        app.check_editor();
+        assert!(app.editor.is_none());
+
+        // Its agent exits: back to the list, nvim with it.
+        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
+        app.sync_focus();
+        reading(&mut app, "m-2");
+        app.remove_agent("m-2");
+        app.sync_focus();
+        app.check_typing();
+        app.check_editor();
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.editor.is_none());
+    }
+
+    #[test]
+    fn nvim_opens_where_the_pane_was_and_its_exit_ends_the_mode() {
+        use tam_proto::AgentState::{Blocked, Working};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
+        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
+        app.sync_focus();
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        // Stand-ins for nvim: one printing its arguments, one exiting.
+        let program = |script: &str| editor::Program {
+            argv: vec!["sh".into(), "-c".into(), script.into(), "nvim".into()],
+            copies: dir.path().to_path_buf(),
+        };
+        let wait = |app: &mut App, done: &dyn Fn(&mut App) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(std::time::Instant::now() < deadline, "timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // The pane scrolled back to line 14 of a history kept from line 10:
+        // the copy's fifth line on top.
+        app.peek.agent = Some("m-2".into());
+        app.peek.set_screen(&tam_proto::ScreenInfo {
+            top: 14,
+            oldest: 10,
+            live: 30,
+            ..nvim_screen()
+        });
+        app.peek.from = Some(14);
+        app.peek.room = (90, 25);
+        let args = program("printf '<%s>\\n' \"$@\"; exec cat");
+        start_editor(&mut app, &args, "m-2", "the text", tx.clone());
+        assert!(matches!(&app.mode, Mode::Editor { agent } if agent == "m-2"));
+        wait(&mut app, &|app| {
+            let editor = app.editor.as_mut().unwrap();
+            editor.refresh();
+            let screen = editor.view.screen.as_ref().unwrap().screen();
+            screen.contents().contains("'topline': min([5,")
+        });
+        let screen = app.editor.as_ref().unwrap().view.screen.as_ref().unwrap();
+        assert_eq!(
+            screen.screen().size(),
+            (25.try_into().unwrap(), 90.try_into().unwrap())
+        );
+        // Live: at its end.
+        app.leave_pane();
+        app.check_editor();
+        assert!(app.editor.is_none());
+        start_editor(&mut app, &args, "m-2", "the text", tx.clone());
+        wait(&mut app, &|app| {
+            let editor = app.editor.as_mut().unwrap();
+            editor.refresh();
+            let screen = editor.view.screen.as_ref().unwrap().screen();
+            screen.contents().contains("<normal! zb>")
+        });
+        app.leave_pane();
+        app.check_editor();
+
+        // `:q`: back to the list, the pane live again, the copy gone.
+        start_editor(&mut app, &program("sleep 0.2"), "m-2", "x", tx.clone());
+        assert!(app.editor.is_some());
+        app.peek.from = Some(14);
+        wait(&mut app, &|app| {
+            app.check_editor();
+            matches!(app.mode, Mode::Normal)
+        });
+        assert!(app.editor.is_none());
+        assert_eq!(app.peek.from, None);
+        assert_eq!(app.status_message(), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // `:cq`: said.
+        start_editor(&mut app, &program("exit 3"), "m-2", "x", tx.clone());
+        wait(&mut app, &|app| {
+            app.check_editor();
+            matches!(app.mode, Mode::Normal)
+        });
+        assert_eq!(app.status_message(), Some("nvim exited with status 3"));
+
+        // No such program: a notice, the list keeps the keyboard.
+        let missing = editor::Program {
+            argv: vec!["/nonexistent/nvim".into()],
+            copies: dir.path().to_path_buf(),
+        };
+        start_editor(&mut app, &missing, "m-2", "x", tx);
+        let Mode::Notice { title, lines } = &app.mode else {
+            panic!("no notice");
+        };
+        assert_eq!(title, "Not Opened");
+        assert!(
+            lines[0].starts_with("/nonexistent/nvim did not start"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("scroll_mode"), "{lines:?}");
+        assert!(app.editor.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     fn two_member_app(agents: &[(&str, tam_proto::AgentState)]) -> App {
         let member = |id: &str, name: &str| tam_proto::MemberInfo {
             id: id.into(),
@@ -3774,7 +4231,7 @@ mod tests {
                 info,
             },
         );
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         assert!(matches!(&app.mode, Mode::Answer(d) if d.agent == "c-1"));
         assert!(!app.answer_stale());
         draw(&mut app, 100, 30);
@@ -3918,6 +4375,19 @@ mod tests {
         handle_key_event(ctrl('x'), &mut app, &config);
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.peek.from, None);
+        // Set to a page key, it leaves; the other one still pages.
+        app.leave = LeaveKey::parse("ctrl-f").unwrap();
+        handle_key_event(press('v'), &mut app, &config);
+        assert!(matches!(
+            handle_key_event(ctrl('b'), &mut app, &config),
+            Action::ScrollPeek(Scroll::PageUp)
+        ));
+        assert!(matches!(
+            handle_key_event(ctrl('f'), &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        app.leave = LeaveKey::parse("ctrl-x").unwrap();
 
         // In a dialog it is esc, never what its letter does there.
         app.leave = LeaveKey::parse("ctrl-y").unwrap();
@@ -3929,7 +4399,7 @@ mod tests {
         ));
         assert!(matches!(app.mode, Mode::Normal));
         set_ask(&mut app, "m-2", Some(bash_ask("ask-1")));
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         draw(&mut app, 100, 30);
         assert!(matches!(app.mode, Mode::Answer(_)));
         assert!(matches!(
@@ -3945,7 +4415,23 @@ mod tests {
     }
 
     #[test]
-    fn a_answers_the_request_it_opened_on_and_nothing_else() {
+    fn a_opens_nothing_any_more() {
+        use tam_proto::AgentState::{Blocked, Working};
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
+        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
+        app.sync_focus();
+        set_ask(&mut app, "m-2", Some(bash_ask("ask-1")));
+        // The agent's own dialog is answered by typing into it (enter).
+        let action = handle_key_event(press('a'), &mut app, &Config::default());
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status_message(), None);
+    }
+
+    /// The answer dialog (no key opens it: `open_answer` is kept for
+    /// another way in).
+    #[test]
+    fn the_answer_dialog_answers_the_request_it_opened_on_and_nothing_else() {
         use tam_proto::AgentState::{Blocked, Working};
         let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
         app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
@@ -3953,14 +4439,14 @@ mod tests {
         let config = Config::default();
 
         // Blocked on what the dashboard cannot answer (its hook is gone).
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         assert!(matches!(app.mode, Mode::Normal));
         let status = app.status_message().unwrap().to_string();
         assert!(status.contains("enter attaches"), "{status}");
 
         // The other member asks: the dialog is about that one.
         set_ask(&mut app, "m-2", Some(bash_ask("ask-1")));
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         let Mode::Answer(dialog) = &app.mode else {
             panic!("no answer dialog");
         };
@@ -3968,7 +4454,7 @@ mod tests {
             (dialog.agent.as_str(), dialog.ask.id.as_str()),
             ("m-2", "ask-1")
         );
-        // Typed with `a`, before the request was drawn: nothing.
+        // Typed before the request was drawn: nothing.
         assert!(matches!(
             handle_key_event(press('y'), &mut app, &config),
             Action::None
@@ -4001,7 +4487,7 @@ mod tests {
         // nothing sent.
         app.update_state("m-1", Working);
         app.sync_focus();
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         draw(&mut app, 100, 30);
         set_ask(&mut app, "m-2", Some(bash_ask("ask-2")));
         assert!(app.answer_stale());
@@ -4011,7 +4497,7 @@ mod tests {
         ));
         assert!(matches!(app.mode, Mode::Normal));
         // Answered in the terminal: the same.
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         draw(&mut app, 100, 30);
         set_ask(&mut app, "m-2", None);
         assert!(app.answer_stale());
@@ -4022,7 +4508,7 @@ mod tests {
 
         // Not waiting: nothing to answer.
         app.update_state("m-2", Working);
-        handle_key_event(press('a'), &mut app, &config);
+        open_answer(&mut app);
         assert!(matches!(app.mode, Mode::Normal));
     }
 

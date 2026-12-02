@@ -269,15 +269,19 @@ adopt). `tam-cli` depends on all three.
   (`Asks::ended_by`, `handle_answer_hook`), or the agent exits (its hooks
   outlive it). MCP elicitation has nothing to
   answer from a client: attach, or `tam msg`. No CLI command answers (an
-  approval path agents could call is #29's). The dashboard: `a`
-  (`tui/answer.rs`, `Mode::Answer`) opens on the focused member's
+  approval path agents could call is #29's). The dashboard's dialog
+  (`tui/answer.rs`, `Mode::Answer`) has no key since #98: `a` opened it
+  until `enter` typed into the pane, where the agent's own dialog is
+  answered. Kept for another way in (#69): `open_answer` is
+  `#[allow(dead_code)]` (its tests call it). It opens on the focused member's
   `detail.ask` as it is then and keeps it: the dialog answers that id only;
   `App::answer_stale` (the member's ask is another or none) makes any key
   close it, nothing sent; a `cut` request offers no `y`; keys before its first draw (`shown`, set in
-  render: `a` and `y` in one input batch) do nothing; `enter` never
+  render: an opening key and `y` in one input batch) do nothing; `enter` never
   allows. Permission/plan: `y`, `n` then an optional reason (`TextInput`).
   Questions: one at a time, a row to type one's own answer, a review step
-  with several. A refused answer opens a notice. `a` is a reserved key.
+  with several. A refused answer opens a notice. `a` stays a reserved key
+  (nothing takes it meanwhile).
   The dashboard sends no message itself: attach and type, or `tam msg`.
 - **Peers and discovery** — an agent knows its task from its environment:
   `$TAM_AGENT_ID` (its member id, the only stable handle) and `$TAM_SOCKET`;
@@ -313,7 +317,7 @@ adopt). `tam-cli` depends on all three.
 - **The pane** — always shown (`App::peek`, `ui::render_pane`): the screen
   of the focused member's agent (or the selected chat's, or the selected
   shell: see Shells in the dashboard), on the whole pane, and nothing said twice
-  (`a` answers a request without attaching). `enter` gives the pane the
+  (a request is answered in the agent's own dialog: `enter`). `enter` gives the pane the
   keyboard (`Mode::Terminal { agent }`, drawn as `Normal`): every key but
   the leave key is encoded as a
   terminal sends it (`tui/keys.rs`: `encode`, with the agent's cursor-key
@@ -366,27 +370,70 @@ adopt). `tam-cli` depends on all three.
   with `GIT_OPTIONAL_LOCKS=0`, off the UI thread, one worktree at a time
   (`App::branch_due`: the focused member every 10s, the others every 60s for
   the task list, any after its state changes). `h`/`l` like `←`/`→`.
-  `v` scrolls the pane (`Mode::Scroll { agent }`, `handle_scroll_key`):
+  `v` scrolls the pane (`Mode::Scroll { agent }`, `handle_scroll_key`;
+  `[tui] scroll_mode = "nvim"` reads it in nvim instead: see Reading the
+  pane in nvim):
   `j`/`k` (`↓`/`↑`) a line (`Scroll::Down(1)`/`Up(1)`: `Screen { from }`
-  again), `g`/`G` (`home`/`end`) the oldest line kept or live; `enter`
+  again), ctrl-b/ctrl-f a page (`Scroll::PageUp`/`PageDown`: the pane's
+  height less two lines, at least one; down stops at the live screen, in
+  the mode), `g`/`G` (`home`/`end`) the oldest line kept or live; `enter`
   types (`Mode::Terminal`), at the live screen at once (`peek.from`
   cleared), not at the first key; every other key does nothing (neither
   the agent's nor the list's: `shift-enter` is no attach). It ends
-  as typing does (`Mode::pane_agent` names the agent of either): ctrl-]
+  as typing does (`Mode::pane_agent` names the agent of any of them): ctrl-]
   or a click in the list (`App::leave_pane`: back to the live screen), or
   unasked through `check_typing`/`stop_typing`, the keys still coming
   dropped (a held `j` would move the selection). Thick border, a chip
   saying how to leave, both in the theme's `scrolled` colour (typing's
   are `accent`), the wheel over the list does nothing, and it
-  counts as viewing too. No page keys: `pgup`/`pgdn` do nothing, and
-  ctrl-u/d/f/b neither (never `d`'s drop or `f`'s attach); the wheel over
+  counts as viewing too. The leave key comes first: set to ctrl-b or
+  ctrl-f, it leaves, and the hints (`ui::page_keys`) name the other page
+  key only. `pgup`/`pgdn` do nothing, and in the list's mode ctrl-u/d/f/b
+  neither (never `d`'s drop or `f`'s attach); the wheel over
   the pane and `home`/`end` scroll in the list's mode too. Member actions
-  (enter, `x`, `r`, `R`, `a`, `s`, custom commands) apply to the focused
+  (enter, `v`, `x`, `r`, `R`, `s`, custom commands) apply to the focused
   member, chat or shell (`App::focused`, an `app::Focused`; `focused_member` for
   task-only code): the one the pane shows: the most urgent one when
   the selection landed on the task, pinned while the task stays selected (a
   key never acts on a member the pane did not show), and `←`/`→` move it.
   The dashboard redraws every second (times in state).
+- **Reading the pane in nvim (#98)** — `[tui] scroll_mode` (`config::
+  ScrollMode`, `App::scroll_mode`; `standard` by default, another value
+  refuses the config): with `nvim`, `v` is `Action::OpenEditor { agent }`
+  (`open_editor`: the daemon's `Scrollback`, `Terminal::text`, then
+  `start_editor`), `Mode::Editor { agent }` and `App::editor`
+  (`tui/editor.rs`, `Editor`). nvim runs on a PTY the dashboard owns
+  (`tam_daemon::pty::Pty`, resized right after spawn and to the pane at
+  each draw: `Editor::fit`), in the dashboard's environment, no wrapper,
+  `TERM=xterm-256color` (vt100 draws it), in `editor_dir` (a member's
+  worktree, a chat's checkout, a shell's cwd: `gf`): no protocol change,
+  nothing in the daemon. `nvim -M -n -i NONE`, number, relativenumber,
+  sign and fold columns off, the user's config otherwise; at the end
+  (`+`, `zb`), or scrolled back at `Peek::copy_line` (`from - oldest + 1`,
+  off by the wrapped rows joined above it) through `winrestview` (topline,
+  cursor 'scrolloff' below it: `zt` would leave 'scrolloff' lines above).
+  The copy (`editor::Copy`): `copy-<pid>-<id>`, 0600, in the socket's
+  directory, removed on drop; copies of dead pids swept at the next open.
+  Keys: every key but the leave key (`handle_editor_key`, `keys::encode`
+  with nvim's cursor-key mode; pastes with its bracketed-paste mode) as
+  `Action::EditorKeys`, one write per input batch, by a writer thread.
+  `watch_output` (a tokio task; its vt100 parser, `watch_parser`, started
+  over on a panic) holds `attach_output()`, which silences the
+  `Pty`'s own answers, so it answers what nvim waits on (`CSI 5 n`: else
+  100 ms before it draws; DA1: else a second to exit), passes OSC 52 sets
+  on (`editor::Event::Clipboard`, written to stdout between frames by the
+  event loop; well-formed only, never a query), and sends `Changed`
+  (`Editor::refresh`). Exit is polled (`editor_poll`, 100 ms while open;
+  `App::check_editor`): back to the list, the pane live, a status for a
+  non-zero exit. `App::check_editor` also drops the editor whenever the
+  mode is no longer `Editor` (the leave key, a click in the list,
+  `stop_typing`…): `Running`'s drop hangs nvim up (`Pty::hang_up`), the
+  copy goes. Drawn as scrolling (thick border, `scrolled`), the title
+  `· a copy in nvim`, chip `nvim · ctrl-] or :q back to the list`; the
+  view is the editor's own `Peek` (`editor.view`: the mouse selects and
+  copies on nvim's screen, never the agent's under it); the wheel over
+  the pane is nvim's mouse report when it asked (SGR, else X10), else
+  ctrl-y/ctrl-e (`editor::wheel`). It counts as viewing (`pane_agent`).
 - **Non-interactive CLI** (`tam-cli/src/script.rs`, `schema.rs`) — `tam new`/`run`
   attach only when stdin and stdout are terminals (`script::attaching`), else start
   the agents and print what started (`--detach`; `--json`, a receipt). Failures carry
@@ -518,7 +565,7 @@ adopt). `tam-cli` depends on all three.
   `d` asks (`Mode::ConfirmCloseChat`, `y`/`enter`) then `CloseChat`; `p`
   keeps or unkeeps (`KeepChat`; the status line says when it closes then);
   `N` names it (`Mode::RenameChat`, empty: Claude's title again; a refusal
-  opens a notice); `x`, `a` and custom commands as on a task. `c` (#68)
+  opens a notice); `x`, `v` and custom commands as on a task. `c` (#68)
   makes one: the repository picker (`Purpose::Chat`: the highlighted
   repository, a worktree standing for its main checkout; `tab` does
   nothing), then `ChatHistory` (`Action::ChatHistory`, `open_chat_history`)
@@ -579,7 +626,7 @@ adopt). `tam-cli` depends on all three.
   the status bar) and `v` scrolls. The pane's title is `Shell #3 · fix-api`
   (its label, then its member's label, else its repository, else its
   directory: `shell::place`; then what it is doing). `focused_member` is `None` on a shell: `r`,
-  `R`, `←`/`→` and the drop do nothing there, and `a`, `p` neither. `N`
+  `R`, `←`/`→` and the drop do nothing there, and `p` neither. `N`
   names it (`Mode::RenameShell`, `RenameShell`; empty: its number again; a
   refusal opens a notice). `s` is the one key that opens a shell (`!`
   was the other, gone: the owner wanted one): the picker
@@ -625,8 +672,8 @@ adopt). `tam-cli` depends on all three.
   clockwise round `ui::border_path` with `theme::rainbow_around`: a
   whole number of turns of the hues round it, so no seam. `T`
   (`Action::NextTheme`, `theme::next`) switches theme while the dashboard
-  runs, never written to the config. Scrolling the pane (`v`: its thick
-  border, its chip, its title) is `scrolled` (orange, `ANSI`'s yellow:
+  runs, never written to the config. Scrolling the pane (`v`, in either
+  scroll mode: its thick border, its chip, its title) is `scrolled` (orange, `ANSI`'s yellow:
   `warn`'s), never typing's `accent`, nor `warn` where the palette has
   another. Tests draw in another theme on their own thread only
   (`theme::in_theme`: tests run side by side). Backgrounds only on the
@@ -656,7 +703,8 @@ adopt). `tam-cli` depends on all three.
   terminal's own selection (shift-drag) dies at the next redraw (kitty
   drops it when anything is drawn on a line it spans: a spinner, the
   agent's status line). The left button dragged over the screen selects
-  (in `Normal`, `Terminal` and `Scroll`, through the list too, clamped to
+  (in `Normal`, `Terminal`, `Scroll` and `Editor`, on nvim's screen
+  there, through the list too, clamped to
   the screen), cells from the one it went down on to the one it is on,
   both included, kept as `peek::Spot`s (line numbers, so the selection
   stays on its text as the output scrolls; a resize drops it); drawn in
@@ -1007,8 +1055,9 @@ adopt). `tam-cli` depends on all three.
   states' times, hook counts), `ask.open`/`end`, `message.*`,
   `member.health`, `reconcile.slow`, `chat.autoclean`, `shell.exit`.
   Clients: `cli`, `cli.usage`, `daemon.autostart`, `tui.*`. The dashboard
-  logs a key with the mode it came in and left for, never a key typed into
-  the pane (counted: `typed_bytes`, `writes`), a character into a prompt
+  logs a key with the mode it came in and left for (`editor` while nvim
+  reads the pane: `v` is action `editor`), never a key typed into
+  the pane or nvim (counted: `typed_bytes`, `writes`), a character into a prompt
   (`chars`), or a key dropped after the pane gave the keyboard back
   (`dropped_keys`: `Recorder::before` reads `dropping_keys_until`, never
   `drops_key`, which pushes the pause back).
@@ -1122,6 +1171,24 @@ cargo test
   The bytes: in the sandbox (Testing hooks by hand), the dashboard
   spawned through `script -qfc tam LOG`, SGR drag reports typed with
   `Keys`, then `]52;c;` in the log; what the terminal does: by hand.
+- Scrolling and nvim (#98): `peek.rs` (pages: the pane less two lines,
+  stopping at the oldest line and live), `config.rs` (`scroll_mode`),
+  `editor.rs` (stand-ins for nvim, `sh -c SCRIPT nvim ARGS...`, on real
+  PTYs: the arguments and start line, the copy 0600 and gone with the
+  editor, keys, a resize, an exit status, a missing program, copies of
+  dead pids swept; a tokio test: an OSC 52 set passed on, a query and a
+  malformed set not, `CSI 5 n` and DA1 answered; the wheel's bytes),
+  `mod.rs` (`a` doing nothing, the answer dialog through `open_answer`;
+  ctrl-b/ctrl-f in scroll mode and not in the list, a leave key of ctrl-f;
+  `v` in each mode, every key but the leave key nvim's, the wheel and a
+  drag on nvim's screen, the leave key, a click, the agent exiting;
+  `start_editor` with stand-ins: the start line and size, `:q`, a non-zero
+  exit, a missing program's notice), `ui.rs` (no `a`, the page keys in the
+  hints, nvim's chip, title, footer, help and colour, every mode),
+  `log.rs` (keys into nvim counted, never named). Real nvim: in the
+  sandbox (the dashboard under `script -qfc`, an `init.lua` with
+  `vim.g.clipboard = "osc52"`, `DISPLAY` unset: the yank's `]52;c;` in
+  the log); in kitty, by hand.
 - Shells: the daemon's `shells.rs` (real repositories; `sh`, or scripts
   standing for a shell, on the caller's `PATH`): open on a member and a
   checkout, list order, numbers (#1 closed with #2 open: #3; all closed:

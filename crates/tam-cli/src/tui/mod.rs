@@ -5169,11 +5169,17 @@ mod tests {
             handle_key_event(key(KeyCode::Enter), &mut app, &config),
             Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == api_root
         ));
-        app.mode = Mode::SpawnEnterPath(TextInput::from("~"), Purpose::Shell);
-        assert!(matches!(
-            handle_key_event(key(KeyCode::Enter), &mut app, &config),
-            Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == home.canonicalize().unwrap()
-        ));
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/src"), home.join("src"));
+        // Typed, only a home that exists opens: not the Nix build
+        // sandbox's `/homeless-shelter`.
+        if home.is_dir() {
+            app.mode = Mode::SpawnEnterPath(TextInput::from("~"), Purpose::Shell);
+            assert!(matches!(
+                handle_key_event(key(KeyCode::Enter), &mut app, &config),
+                Action::OpenShell { on: ShellPlace::Dir(dir) } if dir == home.canonicalize().unwrap()
+            ));
+        }
         app.mode = Mode::SpawnEnterPath(TextInput::from("/nowhere/at/all"), Purpose::Shell);
         assert!(matches!(
             handle_key_event(key(KeyCode::Enter), &mut app, &config),

@@ -398,7 +398,10 @@ async fn run_loop(
         app.sync_focus();
         // The pane keeps the keyboard only for the agent it took it for.
         app.check_typing();
+        // nvim gone (`:q`, `enter`): the pane, live again, is fetched.
+        let scrolled = app.peek.from;
         app.check_editor();
+        screen_moved |= app.peek.from != scrolled;
         rec.sync(app);
         let mut phases = tam_daemon::activity::Phases::start();
         // Typing into it or scrolling it is looking at it: the daemon is
@@ -471,6 +474,10 @@ async fn run_loop(
                         }
                     }
                     editor::Event::Clipboard(set) => clipboard(&set),
+                    editor::Event::Type => {
+                        app.type_from_editor();
+                        screen_moved = true;
+                    }
                 }
                 Vec::new()
             }
@@ -3443,6 +3450,33 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_nvim_types_into_the_agent_it_read() {
+        use tam_proto::AgentState::{Blocked, Working};
+        let config = Config::default();
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
+        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
+        app.sync_focus();
+        app.scroll_mode = ScrollMode::Nvim;
+        reading(&mut app, "m-2");
+        app.peek.from = Some(4);
+        // nvim's signal (`editor::Event::Type`): typing, at the live
+        // screen, nvim gone.
+        app.type_from_editor();
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "m-2"));
+        assert!(app.editor.is_none());
+        assert_eq!(app.peek.from, None);
+        // The keys are the agent's.
+        assert!(matches!(
+            handle_key_event(press('x'), &mut app, &config),
+            Action::Keys(bytes) if bytes == b"x"
+        ));
+        // Anywhere but nvim's mode, nothing.
+        app.leave_pane();
+        app.type_from_editor();
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
     fn nvim_opens_where_the_pane_was_and_its_exit_ends_the_mode() {
         use tam_proto::AgentState::{Blocked, Working};
         let dir = tempfile::tempdir().unwrap();
@@ -3542,6 +3576,19 @@ mod tests {
             matches!(app.mode, Mode::Normal)
         });
         assert_eq!(app.status_message(), Some("nvim exited with status 3"));
+        // Its exit status for enter (the signal missed): typing into the
+        // agent it read, at its live screen.
+        app.peek.from = Some(14);
+        start_editor(&mut app, &program("exit 75"), "m-2", &plain, tx.clone());
+        wait(&mut app, &|app| {
+            app.check_editor();
+            !matches!(app.mode, Mode::Editor { .. })
+        });
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "m-2"));
+        assert!(app.editor.is_none());
+        assert_eq!(app.peek.from, None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        app.leave_pane();
 
         // No such program: a notice, the list keeps the keyboard.
         let missing = editor::Program {

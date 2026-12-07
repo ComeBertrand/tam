@@ -375,7 +375,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(format!(" {}", app.leave.name()), Style::new().bold()),
                 Span::raw(":back to the list  "),
                 Span::styled(":q", Style::new().bold()),
-                Span::raw(" in nvim too  every other key is nvim's"),
+                Span::raw(" in nvim too  "),
+                Span::styled("enter", Style::new().bold()),
+                Span::raw(":type  every other key is nvim's"),
             ],
             Mode::Answer(ref dialog) => {
                 let mut hints = vec![Span::raw(" ")];
@@ -1283,7 +1285,7 @@ fn scroll_help(app: &App) -> (String, String) {
             ("v".into(), format!("scroll (j/k, {pages}, wheel)"))
         }
         (None, ScrollMode::Nvim | ScrollMode::NvimPlain) => {
-            ("v".into(), "read it in nvim (:q back)".into())
+            ("v".into(), "read it in nvim (:q back, enter types)".into())
         }
         (Some(_), _) => ("(v)".into(), "scroll: taken (wheel)".into()),
     }
@@ -3008,7 +3010,7 @@ mod tests {
         assert!(footer.contains("v:nvim"), "{footer}");
         app.mode = Mode::Help;
         let s = screen(&mut app, 100, 30);
-        assert!(s.contains("read it in nvim (:q back)"), "{s}");
+        assert!(s.contains("read it in nvim (:q back, enter types)"), "{s}");
         assert!(!s.contains("j/k, ctrl-b/f"), "{s}");
 
         app.editor = Some(Editor::drawn(&agent, &nvim_screen(&["  nvim's line", "~"])));
@@ -3026,7 +3028,9 @@ mod tests {
         assert!(s.contains("nvim · ctrl-] or :q back to the list"), "{s}");
         let footer = s.lines().last().unwrap();
         assert!(
-            footer.contains("ctrl-]:back to the list  :q in nvim too  every other key is nvim's"),
+            footer.contains(
+                "ctrl-]:back to the list  :q in nvim too  enter:type  every other key is nvim's"
+            ),
             "{footer}"
         );
         // Another leave key: named.

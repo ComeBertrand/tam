@@ -44,8 +44,12 @@ pub enum ScrollMode {
     /// The pane scrolls through the agent's screen and history.
     #[default]
     Standard,
-    /// A copy of the agent's text opens in nvim, in the pane.
+    /// A copy of the agent's text opens in nvim, in the pane, with its
+    /// colours (in a terminal buffer, a row per line).
     Nvim,
+    /// The same copy as plain text (a file, wrapped rows joined into one
+    /// line): `nvim-plain`.
+    NvimPlain,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,8 +125,9 @@ pub fn parse_config(toml_str: &str) -> Result<Config> {
     let scroll_mode = match file.tui.as_ref().and_then(|t| t.scroll_mode.as_deref()) {
         None | Some("standard") => ScrollMode::Standard,
         Some("nvim") => ScrollMode::Nvim,
+        Some("nvim-plain") => ScrollMode::NvimPlain,
         Some(other) => {
-            anyhow::bail!("tui.scroll_mode is 'standard' or 'nvim', not '{other}'")
+            anyhow::bail!("tui.scroll_mode is 'standard', 'nvim' or 'nvim-plain', not '{other}'")
         }
     };
 
@@ -379,7 +384,9 @@ mod tests {
         assert_eq!(config.scroll_mode, ScrollMode::Standard);
         let config = parse_config("[tui]\nscroll_mode = \"nvim\"\n").unwrap();
         assert_eq!(config.scroll_mode, ScrollMode::Nvim);
-        for other in ["vim", "less", "NVIM", ""] {
+        let config = parse_config("[tui]\nscroll_mode = \"nvim-plain\"\n").unwrap();
+        assert_eq!(config.scroll_mode, ScrollMode::NvimPlain);
+        for other in ["vim", "less", "NVIM", "", "nvim_plain", "plain"] {
             let toml = format!("[tui]\nscroll_mode = \"{other}\"\n");
             let refused = parse_config(&toml).unwrap_err().to_string();
             assert!(refused.contains("tui.scroll_mode"), "{other}: {refused}");

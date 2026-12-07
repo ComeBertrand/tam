@@ -941,7 +941,7 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
                 app.mode = Mode::Scroll { agent };
                 Action::None
             }
-            (Some(agent), ScrollMode::Nvim) => Action::OpenEditor { agent },
+            (Some(agent), ScrollMode::Nvim | ScrollMode::NvimPlain) => Action::OpenEditor { agent },
             (None, _) => Action::None,
         },
         (KeyCode::Char('n'), _) => Action::PickProject(Purpose::Task),
@@ -1467,7 +1467,9 @@ fn clipboard(set: &str) {
 
 /// `v` with `[tui] scroll_mode = "nvim"`: a copy of `agent`'s text (the
 /// daemon's `Scrollback`: its history, then its screen) open in nvim, in
-/// the pane; or a notice saying why not, the list keeping the keyboard.
+/// the pane, with its colours (plain text with `nvim-plain`, or from a
+/// daemon that does not say it sent them); or a notice saying why not, the
+/// list keeping the keyboard.
 async fn open_editor(
     client: &mut Client,
     app: &mut App,
@@ -1476,9 +1478,12 @@ async fn open_editor(
 ) {
     let request = tam_proto::Request::Scrollback {
         id: agent.to_string(),
+        formatted: app.scroll_mode == ScrollMode::Nvim,
     };
     let text = match client.send(request).await {
-        Ok(tam_proto::Response::Scrollback { data }) => data,
+        Ok(tam_proto::Response::Scrollback { data, formatted }) => {
+            editor::Text::from_reply(data, formatted)
+        }
         Ok(tam_proto::Response::Error { message }) => {
             return editor_not_opened(app, vec![format!("Its text: {message}.")]);
         }
@@ -1495,7 +1500,7 @@ fn start_editor(
     app: &mut App,
     program: &editor::Program,
     agent: &str,
-    text: &str,
+    text: &editor::Text,
     events: tokio::sync::mpsc::UnboundedSender<editor::Event>,
 ) {
     let start = (app.peek.agent.as_deref() == Some(agent))
@@ -3339,6 +3344,13 @@ mod tests {
             Action::OpenEditor { agent } if agent == "m-2"
         ));
         assert!(matches!(app.mode, Mode::Normal));
+        // `nvim-plain` too (the daemon is then asked for plain text).
+        app.scroll_mode = ScrollMode::NvimPlain;
+        assert!(matches!(
+            handle_key_event(press('v'), &mut app, &config),
+            Action::OpenEditor { agent } if agent == "m-2"
+        ));
+        app.scroll_mode = ScrollMode::Nvim;
 
         // Open: every key but the leave key is nvim's, as a terminal sends
         // it, the page keys and esc too.
@@ -3450,6 +3462,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
+        let text = |data: &str, format| editor::Text {
+            data: data.into(),
+            format,
+        };
+        let plain = text("the text", editor::Format::Plain);
 
         // The pane scrolled back to line 14 of a history kept from line 10:
         // the copy's fifth line on top.
@@ -3463,7 +3480,7 @@ mod tests {
         app.peek.from = Some(14);
         app.peek.room = (90, 25);
         let args = program("printf '<%s>\\n' \"$@\"; exec cat");
-        start_editor(&mut app, &args, "m-2", "the text", tx.clone());
+        start_editor(&mut app, &args, "m-2", &plain, tx.clone());
         assert!(matches!(&app.mode, Mode::Editor { agent } if agent == "m-2"));
         wait(&mut app, &|app| {
             let editor = app.editor.as_mut().unwrap();
@@ -3476,11 +3493,27 @@ mod tests {
             screen.screen().size(),
             (25.try_into().unwrap(), 90.try_into().unwrap())
         );
+        // With its colours: the row on top, its fifth too.
+        app.leave_pane();
+        app.check_editor();
+        let out = tempfile::tempdir().unwrap();
+        let written = out.path().join("args");
+        let script = format!(
+            "printf '<%s>\\n' \"$@\" > '{}'; exec cat",
+            written.display()
+        );
+        app.peek.from = Some(14);
+        let coloured = text("the text", editor::Format::Coloured);
+        start_editor(&mut app, &program(&script), "m-2", &coloured, tx.clone());
+        assert!(matches!(&app.mode, Mode::Editor { agent } if agent == "m-2"));
+        wait(&mut app, &|_| {
+            std::fs::read_to_string(&written).is_ok_and(|a| a.contains("<lua local start = 5\n"))
+        });
         // Live: at its end.
         app.leave_pane();
         app.check_editor();
         assert!(app.editor.is_none());
-        start_editor(&mut app, &args, "m-2", "the text", tx.clone());
+        start_editor(&mut app, &args, "m-2", &plain, tx.clone());
         wait(&mut app, &|app| {
             let editor = app.editor.as_mut().unwrap();
             editor.refresh();
@@ -3491,7 +3524,7 @@ mod tests {
         app.check_editor();
 
         // `:q`: back to the list, the pane live again, the copy gone.
-        start_editor(&mut app, &program("sleep 0.2"), "m-2", "x", tx.clone());
+        start_editor(&mut app, &program("sleep 0.2"), "m-2", &plain, tx.clone());
         assert!(app.editor.is_some());
         app.peek.from = Some(14);
         wait(&mut app, &|app| {
@@ -3503,7 +3536,7 @@ mod tests {
         assert_eq!(app.status_message(), None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         // `:cq`: said.
-        start_editor(&mut app, &program("exit 3"), "m-2", "x", tx.clone());
+        start_editor(&mut app, &program("exit 3"), "m-2", &plain, tx.clone());
         wait(&mut app, &|app| {
             app.check_editor();
             matches!(app.mode, Mode::Normal)
@@ -3515,7 +3548,7 @@ mod tests {
             argv: vec!["/nonexistent/nvim".into()],
             copies: dir.path().to_path_buf(),
         };
-        start_editor(&mut app, &missing, "m-2", "x", tx);
+        start_editor(&mut app, &missing, "m-2", &plain, tx);
         let Mode::Notice { title, lines } = &app.mode else {
             panic!("no notice");
         };

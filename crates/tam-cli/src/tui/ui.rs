@@ -501,7 +501,7 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         if terminal && free('v') {
             let v = match app.scroll_mode {
                 ScrollMode::Standard => "scroll",
-                ScrollMode::Nvim => "nvim",
+                ScrollMode::Nvim | ScrollMode::NvimPlain => "nvim",
             };
             hints.push(("v", v.into(), 3));
         }
@@ -1282,7 +1282,9 @@ fn scroll_help(app: &App) -> (String, String) {
             let (pages, _) = page_keys(app.leave);
             ("v".into(), format!("scroll (j/k, {pages}, wheel)"))
         }
-        (None, ScrollMode::Nvim) => ("v".into(), "read it in nvim (:q back)".into()),
+        (None, ScrollMode::Nvim | ScrollMode::NvimPlain) => {
+            ("v".into(), "read it in nvim (:q back)".into())
+        }
         (Some(_), _) => ("(v)".into(), "scroll: taken (wheel)".into()),
     }
 }

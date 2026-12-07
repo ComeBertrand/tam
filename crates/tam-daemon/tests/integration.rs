@@ -838,10 +838,11 @@ async fn resize_updates_pty_and_signals_agent() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut last = String::new();
     while tokio::time::Instant::now() < deadline {
-        if let Response::Scrollback { data } = send(
+        if let Response::Scrollback { data, .. } = send(
             &mut stream,
             &Request::Scrollback {
                 id: "resize-test".into(),
+                formatted: false,
             },
         )
         .await
@@ -1193,8 +1194,11 @@ async fn member_agent_runs_in_its_worktree_under_its_id() {
     let expected = format!("id={member} dir={}", work.display());
     let mut scrollback = String::new();
     for _ in 0..50 {
-        if let Response::Scrollback { data } = cmd
-            .request(&Request::Scrollback { id: member.clone() })
+        if let Response::Scrollback { data, .. } = cmd
+            .request(&Request::Scrollback {
+                id: member.clone(),
+                formatted: false,
+            })
             .await
         {
             scrollback = data;

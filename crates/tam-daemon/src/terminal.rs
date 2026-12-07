@@ -188,6 +188,34 @@ impl Terminal {
         text.trim_end().to_string()
     }
 
+    /// The rows of the terminal with their attributes: its history (main
+    /// screen), then its screen, one row per line, up to the last row with
+    /// something on it. Wrapped rows are not joined: line N is the Nth row
+    /// kept, as [`ScreenInfo`] numbers them from its `oldest`. Each line is
+    /// SGR sequences and characters only, from the default attributes and
+    /// back to them by its end.
+    pub fn formatted(&self) -> String {
+        let screen = self.parser.screen();
+        let mut lines = Vec::new();
+        let mut line = |screen: &vt100::Screen, row, cols| {
+            let mut out = String::new();
+            write_row(&mut out, screen, row, cols);
+            lines.push(out);
+        };
+        // History rows can be wider than the screen after a resize.
+        for_each_history_row(screen, |screen, row| line(screen, row, u16::MAX));
+        let (rows, cols) = screen.size();
+        for row in 0..rows.get() {
+            line(screen, row, cols.get());
+        }
+        let end = lines
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map_or(0, |i| i + 1);
+        lines.truncate(end);
+        lines.join("\n")
+    }
+
     /// Run `f` on the parser. A parser bug must not take the PTY reader
     /// (and with it the attach relay and silence detection) down: on a
     /// panic, start over on a blank screen.
@@ -212,6 +240,20 @@ impl Terminal {
 /// Write the history, oldest line first, each from the bottom row (where
 /// the cursor is) so that it scrolls the line before up.
 fn write_history(out: &mut String, screen: &vt100::Screen) {
+    let mut wrapped = false;
+    for_each_history_row(screen, |screen, row| {
+        if !wrapped {
+            out.push_str("\x1b[m\r\n");
+        }
+        // History rows can be wider than the screen after a resize.
+        write_row(out, screen, row, u16::MAX);
+        wrapped = screen.row_wrapped(row);
+    });
+}
+
+/// Call `f` on each row of the history (none on the alternate screen),
+/// oldest first: a visible row of a copy of `screen` paged back to it.
+fn for_each_history_row(screen: &vt100::Screen, mut f: impl FnMut(&vt100::Screen, u16)) {
     let history = screen.scrollback_len();
     if history == 0 {
         return;
@@ -219,17 +261,11 @@ fn write_history(out: &mut String, screen: &vt100::Screen) {
     // Paging through it grows each row to the screen's width: on a copy.
     let mut screen = screen.clone();
     let page = usize::from(screen.size().0.get());
-    let mut wrapped = false;
     for start in (0..history).step_by(page) {
         // The window's rows are history[start..start + page].
         screen.set_scrollback(history - start);
         for row in 0..page.min(history - start) as u16 {
-            if !wrapped {
-                out.push_str("\x1b[m\r\n");
-            }
-            // History rows can be wider than the screen after a resize.
-            write_row(out, &screen, row, u16::MAX);
-            wrapped = screen.row_wrapped(row);
+            f(&screen, row);
         }
     }
 }
@@ -514,6 +550,82 @@ mod tests {
         let mut t = Terminal::with_history(10, 2, 10);
         t.feed(b"one\r\n\x1b[1mtwo\x1b[m\r\nthree and more\r\n");
         assert_eq!(t.text(), "one\ntwo\nthree and more");
+    }
+
+    #[test]
+    fn formatted_is_every_row_kept_with_its_attributes() {
+        let plain =
+            |line: &str| -> String { vt100::capture::basic_formatted_to_plain(line).collect() };
+        // 10 columns, 3 rows: the first rows go into the history.
+        let mut t = Terminal::with_history(10, 3, 20);
+        t.feed(b"\x1b[31mred\x1b[m plain\r\n");
+        t.feed(b"0123456789abc\r\n");
+        t.feed(b"\x1b[1;38;2;255;100;0mbold orange\x1b[m\r\n");
+        t.feed(b"\x1b[44m  \x1b[m\r\n");
+        t.feed("\x1b[2mdim 漢字\x1b[m\r\nlast".as_bytes());
+        let formatted = t.formatted();
+        let lines: Vec<&str> = formatted.split('\n').collect();
+        // A row per line, wrapped ones too (line N is the Nth row kept),
+        // the history's first.
+        assert_eq!(
+            lines.iter().map(|l| plain(l)).collect::<Vec<_>>(),
+            [
+                "red plain",
+                "0123456789",
+                "abc",
+                "bold orang",
+                "e",
+                "  ",
+                "dim 漢字",
+                "last"
+            ]
+        );
+        assert_eq!(t.screen(None).oldest + 8, t.screen(None).live + 3);
+        // The attributes, each line from the defaults and back to them by
+        // its end; SGR sequences only.
+        assert!(lines[0].starts_with("\x1b[0;31mred"), "{:?}", lines[0]);
+        assert!(
+            lines[3].starts_with("\x1b[0;1;38;2;255;100;0mbold"),
+            "{:?}",
+            lines[3]
+        );
+        assert!(
+            lines[4].starts_with("\x1b[0;1;38;2;255;100;0me"),
+            "{:?}",
+            lines[4]
+        );
+        assert!(lines[5].starts_with("\x1b[0;44m  "), "{:?}", lines[5]);
+        assert!(lines[6].starts_with("\x1b[0;2mdim"), "{:?}", lines[6]);
+        assert_eq!(lines[7], "last");
+        for line in &lines {
+            let sequences: Vec<&str> = line.split('\x1b').skip(1).collect();
+            assert!(
+                sequences
+                    .iter()
+                    .all(|s| s.starts_with('[') && s.contains('m')),
+                "{line:?}"
+            );
+            if let Some(last) = line.rfind('\x1b') {
+                assert!(
+                    line[last..].starts_with("\x1b[m") || line[last..].starts_with("\x1b[0m"),
+                    "{line:?}"
+                );
+            }
+        }
+        assert_eq!(plain(&formatted).replace('\n', ""), {
+            let text = t.text();
+            text.replace('\n', "")
+        });
+
+        // Up to the last row with something on it.
+        let mut t = Terminal::with_history(10, 5, 20);
+        t.feed(b"one\r\n\r\n\x1b[32mtwo\x1b[m\r\n");
+        assert_eq!(t.formatted(), "one\n\n\x1b[0;32mtwo\x1b[m");
+        // The alternate screen has no history.
+        t.feed(b"\x1b[?1049h\x1b[Hfull screen");
+        assert_eq!(t.formatted(), "full scree\nn");
+        // Nothing at all: nothing.
+        assert_eq!(Terminal::new(80, 24).formatted(), "");
     }
 
     #[test]

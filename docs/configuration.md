@@ -36,7 +36,7 @@ keep_days = 30                          # its files older than this are removed 
 theme = "dark"                          # 24-bit palette; "unicorn": brighter, with rainbows; "ansi": the terminal's 16 colours. Default: dark when COLORTERM says truecolor
 animate = true                          # unicorn: the rainbows move (the logo, the selection's bar, the spinners, the rules, the pane's border)
 leave_key = "ctrl-]"                    # gives the keyboard back: from the pane to the list, out of an attach (default)
-scroll_mode = "standard"                # v scrolls the pane (default); "nvim": v opens the agent's text in nvim, in the pane
+scroll_mode = "standard"                # v scrolls the pane (default); "nvim": v opens the agent's text in nvim, in the pane, with its colours; "nvim-plain": the same as plain text
 
 [[tui.commands]]                        # on the selected task's focused member, or the selected chat
 name = "open in editor"
@@ -59,7 +59,7 @@ A custom command's key is a single character the dashboard does not use: a confi
 
 ### Scroll mode
 
-`scroll_mode` says what `v` does in the dashboard. `"standard"` (the default) scrolls the pane through the agent's history: `j`/`k` a line, `ctrl-b`/`ctrl-f` a page, `g`/`G` to the oldest line and back to live, the mouse dragged over it to copy. `"nvim"` opens a copy of the agent's text (its history, then its screen) in nvim, inside the pane, read-only and with your nvim config: motions, search, visual mode, yanks through your `clipboard` option; `:q` or the leave key come back to the list. nvim must be on the `PATH` the dashboard runs with. Any other value refuses the config, as an unknown `theme` does. See [Reading in nvim](dashboard.md#reading-in-nvim).
+`scroll_mode` says what `v` does in the dashboard. `"standard"` (the default) scrolls the pane through the agent's history: `j`/`k` a line, `ctrl-b`/`ctrl-f` a page, `g`/`G` to the oldest line and back to live, the mouse dragged over it to copy. `"nvim"` opens a copy of the agent's text (its history, then its screen) in nvim, inside the pane, with its colours, read-only and with your nvim config: motions, search, visual mode, yanks through your `clipboard` option; `:q` or the leave key come back to the list. It is drawn in a terminal buffer, a line per row of the agent's terminal: a line the agent's terminal wrapped stays several lines, for search and yanks too. `"nvim-plain"` opens the same copy as plain text instead, a file: no colours, a wrapped line one line again (a long command or URL searched or yanked whole). nvim must be on the `PATH` the dashboard runs with. Any other value refuses the config, as an unknown `theme` does. See [Reading in nvim](dashboard.md#reading-in-nvim).
 
 ### Brief patterns
 

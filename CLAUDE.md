@@ -439,7 +439,19 @@ adopt). `tam-cli` depends on all three.
   several: `strdisplaywidth` over `getwininfo().textoff`'s width), cursor
   'scrolloff' below. A buffer-local `TermEnter` schedules `stopinsert`
   (`i`, the user's autocmds), one more is scheduled after startup. The
-  user's `TermClose` (deleting the buffer) runs only as nvim exits. The
+  user's `TermClose` (deleting the buffer) runs only as nvim exits.
+  `enter` types (either format, a last `-c`: `lua local status = 75`
+  then `tui/editor_enter.lua`, `ENTER_TYPES`): a buffer-local normal-mode
+  `<CR>` sends `ESC ] tam;type BEL` (`nvim_ui_send`, else `chansend` to
+  `v:stderr`, the terminal before 0.12), then `:cquit 75`
+  (`editor::TYPE_STATUS`). `Watch::unhandled_osc` reads it
+  (`TYPE_SIGNAL`): `Event::Type`, at once, `App::type_from_editor`
+  (`Mode::Terminal` on that agent, `peek.from` cleared, the editor
+  dropped: hung up while it quits); `check_editor` takes exit status 75
+  the same (the signal missed: up to 100 ms later, keys typed meanwhile
+  lost). A command line, a search, prompts, visual mode and other buffers
+  keep their `enter`. The loop fetches the pane again when `check_editor`
+  moved `peek.from` (`:q` from a pane scrolled back too). The
   copy (`editor::Copy`): `copy-<pid>-<id>`, 0600, in the socket's
   directory, removed on drop; copies of dead pids swept at the next open.
   Keys: every key but the leave key (`handle_editor_key`, `keys::encode`
@@ -1208,12 +1220,14 @@ cargo test
   size at start (`stty size`), keys, a resize, an exit status, a missing
   program, copies of dead pids swept, a reply coloured only when flagged;
   a tokio test: an OSC 52 set passed on, a query and a malformed set not,
-  `CSI 5 n` and DA1 answered; the wheel's bytes; the real nvim, skipped
+  `CSI 5 n` and DA1 answered; the wheel's bytes; enter's OSC read and no
+  other, and told at once from a stand-in; the real nvim, skipped
   without one on the `PATH` (CI, the Nix build): its own `XDG_*` dirs and
   a `TermOpen` `startinsert` through `env` in `Program::argv`, queried
   with `--listen`/`--remote-expr`: the row on top below a row wider than
   the window, its 24-bit colour on the editor's screen, normal mode, `i`
-  harmless, `:q`, the end, every row kept), `terminal.rs` (`formatted`: a
+  harmless, `:q`, the end, every row kept, enter ending a search kept,
+  enter in normal mode signalled and status 75), `terminal.rs` (`formatted`: a
   row per line with the history, attributes reset by each line's end,
   trailing blank rows, the alternate screen), the daemon's `shells.rs`
   (`Scrollback` plain and formatted from a real shell), `tam-proto`
@@ -1223,12 +1237,14 @@ cargo test
   `v` in each mode, every key but the leave key nvim's, the wheel and a
   drag on nvim's screen, the leave key, a click, the agent exiting;
   `start_editor` with stand-ins: the start line and size, `:q`, a non-zero
-  exit, a missing program's notice), `ui.rs` (no `a`, the page keys in the
+  exit, exit 75 typing, a missing program's notice; `type_from_editor`),
+  `ui.rs` (no `a`, the page keys in the
   hints, nvim's chip, title, footer, help and colour, every mode),
   `log.rs` (keys into nvim counted, never named). The whole chain (the
   daemon's formatted reply, `v`, nvim's colours on the dashboard's
-  screen): in the sandbox, a shell printing colours, the dashboard as an
-  agent, its `Screen` read; a yank (the dashboard under `script -qfc`, an
+  screen; enter after a search kept, in normal mode typing, the keys
+  typed 20 ms after it reaching the shell): in the sandbox, a shell
+  printing colours, the dashboard as an agent, its `Screen` read; a yank (the dashboard under `script -qfc`, an
   `init.lua` with `vim.g.clipboard = "osc52"`, `DISPLAY` unset: the
   yank's `]52;c;` in the log); in kitty, by hand.
 - Shells: the daemon's `shells.rs` (real repositories; `sh`, or scripts

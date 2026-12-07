@@ -16,7 +16,7 @@ use ratatui::layout::Rect;
 
 use super::answer::AnswerDialog;
 use super::branch::{self, BranchState, Observation};
-use super::editor::Editor;
+use super::editor::{self, Editor};
 use super::fuzzy::fuzzy;
 use super::input::TextInput;
 use super::keys::LeaveKey;
@@ -1300,7 +1300,8 @@ impl App {
     /// The editor runs in its mode only: whatever left it (the leave key, a
     /// click in the list, the pane giving the keyboard back, a dialog), it
     /// is hung up and its copy removed. Exited (`:q`), it leaves its mode:
-    /// back to the list, the pane live again.
+    /// back to the list, the pane live again; or typing into the agent
+    /// ([`editor::TYPE_STATUS`]: `enter`, its signal missed).
     pub fn check_editor(&mut self) {
         if !matches!(self.mode, Mode::Editor { .. }) {
             self.editor = None;
@@ -1309,6 +1310,10 @@ impl App {
         let Some(status) = self.editor.as_mut().and_then(Editor::exited) else {
             return;
         };
+        if status == editor::TYPE_STATUS {
+            self.type_from_editor();
+            return;
+        }
         self.editor = None;
         self.mode = Mode::Normal;
         self.peek.from = None;
@@ -1318,6 +1323,21 @@ impl App {
                 std::time::Duration::from_secs(4),
             );
         }
+    }
+
+    /// `enter` in nvim's normal mode (`editor::Event::Type`, or its exit
+    /// status): the pane types into the agent nvim read, at its live
+    /// screen, as `enter` from scrolling does. nvim, quitting, is hung up
+    /// with its copy.
+    pub fn type_from_editor(&mut self) {
+        let Mode::Editor { agent } = &self.mode else {
+            return;
+        };
+        self.mode = Mode::Terminal {
+            agent: agent.clone(),
+        };
+        self.editor = None;
+        self.peek.from = None;
     }
 
     /// The pane gives the keyboard back without having been asked to

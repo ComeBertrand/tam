@@ -2,7 +2,9 @@
 //! (or shell) the pane shows in nvim, in the pane, until nvim exits (`:q`)
 //! or the leave key hangs it up. With its colours ([`Format::Coloured`]: a
 //! terminal buffer, see `editor.lua`), or as plain text (`nvim-plain`, or a
-//! daemon older than formatted text: [`Format::Plain`], a file).
+//! daemon older than formatted text: [`Format::Plain`], a file). `enter` in
+//! normal mode types into the agent instead ([`Event::Type`],
+//! `editor_enter.lua`).
 //!
 //! nvim runs on a PTY the dashboard owns (`tam_daemon::pty::Pty`, as the
 //! daemon's agents and shells do), in the dashboard's environment: it never
@@ -40,6 +42,11 @@ const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[?62;22c";
 /// no mouse reports.
 const WHEEL_LINES: usize = 3;
 
+/// nvim's exit status when `enter` asked to type into the agent
+/// (`editor_enter.lua`): taken for [`Event::Type`] when that did not come
+/// first.
+pub const TYPE_STATUS: i32 = 75;
+
 /// What the editor tells the dashboard (its event loop).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -48,6 +55,9 @@ pub enum Event {
     /// It set the clipboard (OSC 52): the sequence to pass on to the
     /// dashboard's terminal, which does it.
     Clipboard(String),
+    /// `enter` in normal mode (`editor_enter.lua`): the pane is to type
+    /// into the agent; nvim is quitting.
+    Type,
 }
 
 /// What the copy holds, so how nvim shows it.
@@ -262,22 +272,35 @@ impl Drop for Running {
 /// `start` (see `nvim_args`).
 const TERMINAL_BUFFER: &str = include_str!("editor.lua");
 
+/// What nvim runs on the copy's buffer, either format, after a line
+/// setting `status` ([`TYPE_STATUS`]): `enter` in normal mode types into
+/// the agent.
+const ENTER_TYPES: &str = include_str!("editor_enter.lua");
+
+/// The OSC `editor_enter.lua` sends (`ESC ] tam;type BEL`), as vt100 splits
+/// it.
+const TYPE_SIGNAL: [&[u8]; 2] = [b"tam", b"type"];
+
 /// nvim's arguments: read-only, no swap file, no shada (the copy is never
 /// among its recent files), no columns before the text (the agent's lines
 /// are cut at the pane's width already), at `start`; the user's config
-/// otherwise (a yank goes through their `clipboard`). A coloured copy is
-/// the file nvim opens too (started without one, nvim may show a start
-/// screen instead), which `editor.lua` draws in a terminal buffer.
+/// otherwise (a yank goes through their `clipboard`); `enter` in normal
+/// mode on the copy types into the agent (`editor_enter.lua`, last). A
+/// coloured copy is the file nvim opens too (started without one, nvim may
+/// show a start screen instead), which `editor.lua` draws in a terminal
+/// buffer.
 fn nvim_args(format: Format, start: Start, file: &Path) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> =
         ["-M", "-n", "-i", "NONE"].iter().map(Into::into).collect();
+    let enter = format!("lua local status = {TYPE_STATUS}\n{ENTER_TYPES}");
     if format == Format::Coloured {
         let start = match start {
             Start::End => "nil".to_string(),
             Start::Line(line) => line.to_string(),
         };
         let script = format!("lua local start = {start}\n{TERMINAL_BUFFER}");
-        args.extend(["-c".into(), script.into(), "--".into(), file.into()]);
+        args.extend(["-c".into(), script.into(), "-c".into(), enter.into()]);
+        args.extend(["--".into(), file.into()]);
         return args;
     }
     args.extend([
@@ -298,7 +321,7 @@ fn nvim_args(format: Format, start: Start, file: &Path) -> Vec<std::ffi::OsStrin
             .into(),
         ]),
     }
-    args.extend(["--".into(), file.into()]);
+    args.extend(["-c".into(), enter.into(), "--".into(), file.into()]);
     args
 }
 
@@ -374,6 +397,9 @@ async fn watch_output(
                             return;
                         }
                     }
+                    if std::mem::take(&mut watch.typing) && events.send(Event::Type).is_err() {
+                        return;
+                    }
                 }
                 // Output went by unread: nothing to draw from it.
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -398,18 +424,26 @@ fn watch_parser() -> vt100::Parser<Watch> {
 /// answers then), so the ones nvim waits on are given here: its status
 /// (`CSI 5 n`: else it draws 100 ms late) and its device attributes
 /// (`CSI c`: else it takes a second to exit). Not the cursor position,
-/// which nvim does not ask.
+/// which nvim does not ask. And `enter`'s signal ([`TYPE_SIGNAL`]).
 #[derive(Default)]
 struct Watch {
     /// For its input, in order.
     answers: Vec<u8>,
     /// OSC 52 sequences, for the dashboard's terminal.
     sets: Vec<String>,
+    /// `enter` asked to type into the agent.
+    typing: bool,
 }
 
 impl vt100::Callbacks for Watch {
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
         self.sets.extend(clipboard_set(ty, data));
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if params == TYPE_SIGNAL {
+            self.typing = true;
+        }
     }
 
     fn unhandled_csi(
@@ -606,12 +640,15 @@ mod tests {
     #[test]
     fn nvim_reads_a_private_copy_at_the_line_the_pane_showed() {
         let dir = tempfile::tempdir().unwrap();
-        // Prints the size of its terminal and its arguments, then what it
-        // is typed.
-        let program = stand_in(
-            dir.path(),
-            "echo \"size $(stty size)\"; printf '<%s>\\n' \"$@\"; exec cat",
+        let out = tempfile::tempdir().unwrap();
+        let args = out.path().join("args");
+        // Prints the size of its terminal, writes its arguments down
+        // (longer than its screen), then prints what it is typed.
+        let script = format!(
+            "echo \"size $(stty size)\"; printf '<%s>\\n' \"$@\" > '{}'; echo ready; exec cat",
+            args.display()
         );
+        let program = stand_in(dir.path(), &script);
         let (mut editor, _events) = open(&program, Start::Line(42));
         // The copy: the agent's text, its user's only.
         let copies = copies(dir.path());
@@ -620,21 +657,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "line 1\nline 2\n");
         let mode = std::fs::metadata(copy).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        // Its arguments, the copy last.
-        let text = wait_for(&mut editor, &format!("<-->\n<{}>", copy.display()));
+        // Its terminal had the pane's size from the start (rows, columns).
+        let text = wait_for(&mut editor, "ready");
+        assert!(text.starts_with("size 30 100\n"), "{text}");
+        // Its arguments: read-only, no swap, no shada, no columns, the
+        // line on top, enter typing; the copy last.
+        let written = std::fs::read_to_string(&args).unwrap();
+        let enter = format!("<lua local status = 75\n{ENTER_TYPES}>");
         for arg in [
-            "<-M>",
-            "<-n>",
-            "<-i>",
-            "<NONE>",
+            "<-M>\n<-n>\n<-i>\n<NONE>\n<-c>\n",
             "<setlocal nonumber norelativenumber signcolumn=no foldcolumn=0>",
             "'topline': min([42, line('$')])",
+            &format!("<-c>\n{enter}\n<-->\n<{}>\n", copy.display()),
         ] {
-            assert!(text.contains(arg), "{arg}: {text}");
+            assert!(written.contains(arg), "{arg}: {written}");
         }
-
-        // Its terminal had the pane's size from the start (rows, columns).
-        assert!(text.starts_with("size 30 100\n"), "{text}");
 
         // Keys reach it, in its terminal of the pane's size, which follows
         // the pane.
@@ -668,7 +705,13 @@ mod tests {
     fn a_live_pane_opens_at_the_end() {
         let args = nvim_args(Format::Plain, Start::End, Path::new("/run/tam/copy"));
         let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(args[6..], ["+", "-c", "normal! zb", "--", "/run/tam/copy"]);
+        assert_eq!(args[6..10], ["+", "-c", "normal! zb", "-c"]);
+        assert!(
+            args[10].starts_with("lua local status = 75\n"),
+            "{}",
+            args[10]
+        );
+        assert_eq!(args[11..], ["--", "/run/tam/copy"]);
         let args = nvim_args(Format::Coloured, Start::End, Path::new("/run/tam/copy"));
         let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
         assert!(
@@ -708,7 +751,8 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&args).unwrap(),
             format!(
-                "<-M>\n<-n>\n<-i>\n<NONE>\n<-c>\n<lua local start = 42\n{TERMINAL_BUFFER}>\n<-->\n<{}>\n",
+                "<-M>\n<-n>\n<-i>\n<NONE>\n<-c>\n<lua local start = 42\n{TERMINAL_BUFFER}>\n\
+                 <-c>\n<lua local status = 75\n{ENTER_TYPES}>\n<-->\n<{}>\n",
                 copy.display()
             )
         );
@@ -728,7 +772,8 @@ mod tests {
     /// it): a coloured copy in a terminal buffer, in normal mode whatever
     /// its TermOpen autocmds ask, the row the pane showed on top (below a
     /// row wider than the window, two lines there), the colours on its
-    /// screen; `i` harmless; at the end when live; `:q` exits.
+    /// screen; `i` harmless; at the end when live; `:q` exits; enter ends a
+    /// search, and in normal mode types into the agent.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_real_nvim_shows_the_colours_in_normal_mode_at_the_row_the_pane_showed() {
         let Some(nvim) = on_path("nvim") else {
@@ -827,7 +872,7 @@ mod tests {
         drop(editor);
 
         // Live: the last row at the bottom, the cursor on it.
-        let (mut editor, _events) = open(Start::End);
+        let (mut editor, mut events) = open(Start::End);
         wait_for(&mut editor, "row 60");
         settled();
         assert_eq!(
@@ -837,6 +882,32 @@ mod tests {
         // Every row is there (the history tam keeps fits in its
         // 'scrollback').
         assert_eq!(expr("getline(1)"), "row 1");
+
+        // enter ending a search is nvim's: on row 30 (line 31), still there.
+        editor.keys(b"/row 30\r".to_vec());
+        settled();
+        assert_eq!(expr("string([mode(), line('.')])"), "['n', 31]");
+        assert_eq!(editor.exited(), None);
+        // In normal mode, it types into the agent: said at once, then nvim
+        // quits with its status.
+        editor.keys(b"\r".to_vec());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(Event::Type)) => break,
+                Ok(Some(_)) => {}
+                other => panic!("no signal: {other:?}"),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = editor.exited() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "not exited");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status, TYPE_STATUS);
     }
 
     #[test]
@@ -927,6 +998,35 @@ mod tests {
         let text = text(&editor);
         assert!(text.contains("status:^[[0n"), "{text}");
         assert!(text.contains("attributes:^[[?62;22c"), "{text}");
+    }
+
+    #[test]
+    fn enter_s_signal_is_read_in_the_output_and_no_other() {
+        let mut parser = watch_parser();
+        parser.process(b"\x1b]0;a title\x07\x1b]tam;other\x07\x1b]tam\x07text");
+        assert!(!parser.callbacks().typing);
+        parser.process(b"\x1b]tam;type\x07\x1b[?1049l");
+        assert!(parser.callbacks().typing);
+        // What `editor_enter.lua` sends, quitting with `TYPE_STATUS`.
+        assert!(ENTER_TYPES.contains(r"'\27]tam;type\7'"));
+        assert!(ENTER_TYPES.contains("vim.cmd('cquit ' .. status)"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enter_s_signal_is_told_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // Waits for its output to be read, then signals as nvim's enter
+        // does, and stays.
+        let script = "sleep 0.3; printf '\\033]tam;type\\007'; exec cat";
+        let (_editor, mut events) = open(&stand_in(dir.path(), script), Start::End);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(Event::Type)) => break,
+                Ok(Some(_)) => {}
+                other => panic!("no signal: {other:?}"),
+            }
+        }
     }
 
     #[test]

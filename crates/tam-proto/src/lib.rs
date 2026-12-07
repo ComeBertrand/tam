@@ -607,10 +607,15 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
-    /// The text of an agent's (or a shell's) terminal, without formatting:
-    /// its history, then its screen. Replies `Scrollback`.
+    /// The text of an agent's (or a shell's) terminal: its history, then
+    /// its screen. Replies `Scrollback`.
     Scrollback {
         id: String,
+        /// Its rows with their attributes (`Response::Scrollback`'s
+        /// `formatted`) instead of plain text. A daemon older than this
+        /// field replies plain text, unflagged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        formatted: bool,
     },
     /// Resize an agent's (or a shell's) PTY (e.g. when a viewer's terminal
     /// changes size).
@@ -1173,6 +1178,13 @@ pub enum Response {
     Attached,
     Scrollback {
         data: String,
+        /// `data` is the terminal's rows, one per line (wrapped rows are not
+        /// joined: line N is the Nth row kept), each with its attributes as
+        /// SGR sequences (`ESC [ … m`), from the default attributes and back
+        /// to them by its end; nothing else but characters and `\n`. Else
+        /// plain text, wrapped rows joined.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        formatted: bool,
     },
     Ok,
     Error {
@@ -2159,6 +2171,57 @@ mod tests {
         };
         let json = serde_json::to_string(&info_with_task).unwrap();
         assert!(json.contains("\"task\":\"feat\""));
+    }
+
+    #[test]
+    fn scrollback_asks_and_says_formatted_and_older_peers_read_plain_text() {
+        // An older client's request: plain text. Plain stays off the wire.
+        match serde_json::from_str::<Request>(r#"{"type":"scrollback","id":"m-1"}"#).unwrap() {
+            Request::Scrollback { id, formatted } => {
+                assert_eq!((id.as_str(), formatted), ("m-1", false))
+            }
+            other => panic!("{other:?}"),
+        }
+        let plain = Request::Scrollback {
+            id: "m-1".into(),
+            formatted: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"type":"scrollback","id":"m-1"}"#
+        );
+        let asked = Request::Scrollback {
+            id: "m-1".into(),
+            formatted: true,
+        };
+        let json = serde_json::to_string(&asked).unwrap();
+        assert!(json.contains(r#""formatted":true"#), "{json}");
+        // An older daemon's reply: unflagged, plain text.
+        match serde_json::from_str::<Response>(r#"{"type":"scrollback","data":"x"}"#).unwrap() {
+            Response::Scrollback { data, formatted } => {
+                assert_eq!((data.as_str(), formatted), ("x", false))
+            }
+            other => panic!("{other:?}"),
+        }
+        let reply = Response::Scrollback {
+            data: "\x1b[0;31mx\x1b[m".into(),
+            formatted: true,
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Response>(&json).unwrap(),
+            Response::Scrollback {
+                formatted: true,
+                ..
+            }
+        ));
+        // A field a peer does not know is ignored, not refused: an older
+        // daemon reads `formatted` as it reads this.
+        let json = r#"{"type":"resize","id":"m-1","cols":80,"rows":24,"formatted":true}"#;
+        assert!(matches!(
+            serde_json::from_str::<Request>(json).unwrap(),
+            Request::Resize { .. }
+        ));
     }
 
     #[test]

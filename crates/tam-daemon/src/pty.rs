@@ -122,9 +122,24 @@ impl Pty {
     /// Start `cmd` in `dir` on a new PTY, in the environment `launch`
     /// gives (through its wrapper, if any). What was set on `cmd` (or
     /// removed from it) wins over the client's environment. `what` names
-    /// the program in errors.
+    /// the program in errors. The PTY is 80×24 until resized.
     pub fn spawn(cmd: Command, dir: &Path, launch: &Launch, what: &str) -> Result<Self> {
+        let size = (terminal::DEFAULT_COLS, terminal::DEFAULT_ROWS);
+        Self::spawn_sized(cmd, dir, launch, what, size)
+    }
+
+    /// [`Pty::spawn`] on a PTY of `(cols, rows)` from the start: a program
+    /// that reads its size once (nvim laying out what it opens) never sees
+    /// another.
+    pub fn spawn_sized(
+        cmd: Command,
+        dir: &Path,
+        launch: &Launch,
+        what: &str,
+        (cols, rows): (u16, u16),
+    ) -> Result<Self> {
         anyhow::ensure!(dir.is_dir(), "directory does not exist: {}", dir.display());
+        let (cols, rows) = (cols.max(1), rows.max(1));
 
         let mut cmd = launch.wrap(cmd);
         launch.apply(&mut cmd, dir);
@@ -132,8 +147,8 @@ impl Pty {
         // Create PTY pair, at the terminal's size: a PTY without one
         // reports 0×0 and each program falls back on its own default.
         let size = Winsize {
-            ws_row: terminal::DEFAULT_ROWS,
-            ws_col: terminal::DEFAULT_COLS,
+            ws_row: rows,
+            ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -187,10 +202,7 @@ impl Pty {
         drop(cmd);
 
         let master = Arc::new(master);
-        let terminal = Arc::new(Mutex::new(Terminal::new(
-            terminal::DEFAULT_COLS,
-            terminal::DEFAULT_ROWS,
-        )));
+        let terminal = Arc::new(Mutex::new(Terminal::new(cols, rows)));
         let (screen_changed, _) = watch::channel(());
         let (output_tx, _) = broadcast::channel(64);
         let last_output_at = Arc::new(Mutex::new(Instant::now()));
@@ -332,6 +344,12 @@ impl Pty {
     /// The text of the terminal: history, then screen.
     pub fn text(&self) -> String {
         lock(&self.terminal).text()
+    }
+
+    /// Its rows with their attributes: history, then screen, a row per
+    /// line (`Terminal::formatted`).
+    pub fn formatted(&self) -> String {
+        lock(&self.terminal).formatted()
     }
 
     /// Get a clone of the PTY master fd (kept alive by Arc).

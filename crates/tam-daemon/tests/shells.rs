@@ -662,7 +662,11 @@ async fn a_shells_terminal_takes_screen_keys_attach_and_resize() {
 
     // Keys, then the screen and the scrollback.
     assert!(matches!(
-        conn.request(&keys(&id, "echo hello-$((6*7))\n")).await,
+        conn.request(&keys(
+            &id,
+            "printf 'hello-%s \\033[31mred\\033[m\\n' $((6*7))\n"
+        ))
+        .await,
         Response::Ok
     ));
     let screen = async |conn: &mut Conn| match conn
@@ -684,8 +688,27 @@ async fn a_shells_terminal_takes_screen_keys_attach_and_resize() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(found, "never on the screen");
-    match conn.request(&Request::Scrollback { id: id.clone() }).await {
-        Response::Scrollback { data } => assert!(data.contains("hello-42"), "{data}"),
+    let scrollback = Request::Scrollback {
+        id: id.clone(),
+        formatted: false,
+    };
+    match conn.request(&scrollback).await {
+        Response::Scrollback {
+            data,
+            formatted: false,
+        } => assert!(data.contains("hello-42 red\n"), "{data}"),
+        other => panic!("expected Scrollback, got {other:?}"),
+    }
+    // With its attributes: a row per line, the red kept.
+    let scrollback = Request::Scrollback {
+        id: id.clone(),
+        formatted: true,
+    };
+    match conn.request(&scrollback).await {
+        Response::Scrollback {
+            data,
+            formatted: true,
+        } => assert!(data.contains("hello-42 \x1b[0;31mred\x1b[m\n"), "{data:?}"),
         other => panic!("expected Scrollback, got {other:?}"),
     }
 
@@ -1177,6 +1200,7 @@ exec sleep 120
         Request::ListShells,
         Request::Scrollback {
             id: wrapped.id.clone(),
+            formatted: true,
         },
         Request::Screen {
             id: wrapped.id.clone(),

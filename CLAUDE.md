@@ -149,7 +149,10 @@ adopt). `tam-cli` depends on all three.
   subscription under the terminal lock): history as lines into the viewer's
   own scrollback, the screen row by row (erase-line only: rows below, the
   TUI's status bar, stay), cursor, attributes, input modes (focus reporting
-  tracked in the parser callbacks). `Scrollback` returns its plain text.
+  tracked in the parser callbacks). `Scrollback` returns its plain text
+  (wrapped rows joined), or with `formatted` its rows with their
+  attributes, a row per line (`Terminal::formatted`; the reply says
+  `formatted`: an older daemon ignores the field, sends plain text).
   Line reads on both ends of the socket use `read_until`: `read_line` loses
   a partly read line when `select!` cancels it.
 - **Daemon auto-starts/auto-shuts-down** — client spawns it on first connect,
@@ -398,21 +401,46 @@ adopt). `tam-cli` depends on all three.
   key never acts on a member the pane did not show), and `←`/`→` move it.
   The dashboard redraws every second (times in state).
 - **Reading the pane in nvim (#98)** — `[tui] scroll_mode` (`config::
-  ScrollMode`, `App::scroll_mode`; `standard` by default, another value
-  refuses the config): with `nvim`, `v` is `Action::OpenEditor { agent }`
-  (`open_editor`: the daemon's `Scrollback`, `Terminal::text`, then
-  `start_editor`), `Mode::Editor { agent }` and `App::editor`
-  (`tui/editor.rs`, `Editor`). nvim runs on a PTY the dashboard owns
-  (`tam_daemon::pty::Pty`, resized right after spawn and to the pane at
-  each draw: `Editor::fit`), in the dashboard's environment, no wrapper,
-  `TERM=xterm-256color` (vt100 draws it), in `editor_dir` (a member's
-  worktree, a chat's checkout, a shell's cwd: `gf`): no protocol change,
-  nothing in the daemon. `nvim -M -n -i NONE`, number, relativenumber,
-  sign and fold columns off, the user's config otherwise; at the end
-  (`+`, `zb`), or scrolled back at `Peek::copy_line` (`from - oldest + 1`,
-  off by the wrapped rows joined above it) through `winrestview` (topline,
+  ScrollMode`, `App::scroll_mode`; `standard` by default, `nvim`,
+  `nvim-plain`, another value refuses the config): with either nvim
+  value, `v` is `Action::OpenEditor { agent }` (`open_editor`: the
+  daemon's `Scrollback`, then `start_editor`), `Mode::Editor { agent }`
+  and `App::editor` (`tui/editor.rs`, `Editor`). The copy comes in an
+  `editor::Format` (`editor::Text`): `nvim` asks `Scrollback { formatted:
+  true }` (`Terminal::formatted`: a row per line, wrapped rows not joined,
+  SGR and characters only, each line from and back to the default
+  attributes, `write_row`'s; trailing blank rows dropped) and gets
+  `Coloured` when the reply says `formatted` (`Text::from_reply`); an
+  older daemon ignores the field (serde: no protocol bump) and replies
+  plain text, unflagged: `Plain`, as `nvim-plain` asks. nvim runs on a PTY
+  the dashboard owns (`tam_daemon::pty::Pty::spawn_sized`, at the pane's
+  size from the start: nvim's terminal buffer never wraps its rows again
+  on a resize; resized to the pane at each draw: `Editor::fit`), in the
+  dashboard's environment, no wrapper, `TERM=xterm-256color` (vt100 draws
+  it), in `editor_dir` (a member's worktree, a chat's checkout, a shell's
+  cwd: `gf`). `nvim -M -n -i NONE`, the user's config otherwise, the copy
+  its file (nvim started without one may show a start screen). `Plain`:
+  number, relativenumber, sign and fold columns off; at the end (`+`,
+  `zb`), or scrolled back at `Peek::copy_line` (`from - oldest + 1`, off
+  by the wrapped rows joined above it) through `winrestview` (topline,
   cursor 'scrolloff' below it: `zt` would leave 'scrolloff' lines above).
-  The copy (`editor::Copy`): `copy-<pid>-<id>`, 0600, in the socket's
+  `Coloured` (CR LF between rows in the copy): `-c` runs `lua local start
+  = N` (`nil`: the end) then `tui/editor.lua` (`TERMINAL_BUFFER`), which
+  reads the copy raw, shows a scratch buffer (columns off first: the
+  terminal takes the window's width), wipes the file's, `nvim_open_term`
+  (no process: no `on_input`, keys in terminal mode go nowhere),
+  `stopinsert` (a `TermOpen` autocmd's `startinsert`), 'scrollback'
+  100000 (global before, the terminal reads it at open; local after: a
+  `TermOpen` may lower it), names it after the copy, `nvim_chan_send`,
+  then `vim.wait` until `changedtick` moves (the terminal parses at once
+  but fills the buffer at its next refresh, ~10 ms, in one change). Then
+  `winrestview`: the last non-blank line at the bottom, or `start` on
+  top, counted as the terminal's lines (a row wider than the window takes
+  several: `strdisplaywidth` over `getwininfo().textoff`'s width), cursor
+  'scrolloff' below. A buffer-local `TermEnter` schedules `stopinsert`
+  (`i`, the user's autocmds), one more is scheduled after startup. The
+  user's `TermClose` (deleting the buffer) runs only as nvim exits. The
+  copy (`editor::Copy`): `copy-<pid>-<id>`, 0600, in the socket's
   directory, removed on drop; copies of dead pids swept at the next open.
   Keys: every key but the leave key (`handle_editor_key`, `keys::encode`
   with nvim's cursor-key mode; pastes with its bracketed-paste mode) as
@@ -1172,12 +1200,24 @@ cargo test
   spawned through `script -qfc tam LOG`, SGR drag reports typed with
   `Keys`, then `]52;c;` in the log; what the terminal does: by hand.
 - Scrolling and nvim (#98): `peek.rs` (pages: the pane less two lines,
-  stopping at the oldest line and live), `config.rs` (`scroll_mode`),
-  `editor.rs` (stand-ins for nvim, `sh -c SCRIPT nvim ARGS...`, on real
-  PTYs: the arguments and start line, the copy 0600 and gone with the
-  editor, keys, a resize, an exit status, a missing program, copies of
-  dead pids swept; a tokio test: an OSC 52 set passed on, a query and a
-  malformed set not, `CSI 5 n` and DA1 answered; the wheel's bytes),
+  stopping at the oldest line and live), `config.rs` (`scroll_mode`,
+  `nvim-plain`), `editor.rs` (stand-ins for nvim, `sh -c SCRIPT nvim
+  ARGS...`, on real PTYs: the arguments and start line, plain and
+  coloured (written to a file: the script is longer than the screen), the
+  copy 0600 (CR LF when coloured) and gone with the editor, the pane's
+  size at start (`stty size`), keys, a resize, an exit status, a missing
+  program, copies of dead pids swept, a reply coloured only when flagged;
+  a tokio test: an OSC 52 set passed on, a query and a malformed set not,
+  `CSI 5 n` and DA1 answered; the wheel's bytes; the real nvim, skipped
+  without one on the `PATH` (CI, the Nix build): its own `XDG_*` dirs and
+  a `TermOpen` `startinsert` through `env` in `Program::argv`, queried
+  with `--listen`/`--remote-expr`: the row on top below a row wider than
+  the window, its 24-bit colour on the editor's screen, normal mode, `i`
+  harmless, `:q`, the end, every row kept), `terminal.rs` (`formatted`: a
+  row per line with the history, attributes reset by each line's end,
+  trailing blank rows, the alternate screen), the daemon's `shells.rs`
+  (`Scrollback` plain and formatted from a real shell), `tam-proto`
+  (both flags off the wire when false, an unknown field ignored),
   `mod.rs` (`a` doing nothing, the answer dialog through `open_answer`;
   ctrl-b/ctrl-f in scroll mode and not in the list, a leave key of ctrl-f;
   `v` in each mode, every key but the leave key nvim's, the wheel and a
@@ -1185,10 +1225,12 @@ cargo test
   `start_editor` with stand-ins: the start line and size, `:q`, a non-zero
   exit, a missing program's notice), `ui.rs` (no `a`, the page keys in the
   hints, nvim's chip, title, footer, help and colour, every mode),
-  `log.rs` (keys into nvim counted, never named). Real nvim: in the
-  sandbox (the dashboard under `script -qfc`, an `init.lua` with
-  `vim.g.clipboard = "osc52"`, `DISPLAY` unset: the yank's `]52;c;` in
-  the log); in kitty, by hand.
+  `log.rs` (keys into nvim counted, never named). The whole chain (the
+  daemon's formatted reply, `v`, nvim's colours on the dashboard's
+  screen): in the sandbox, a shell printing colours, the dashboard as an
+  agent, its `Screen` read; a yank (the dashboard under `script -qfc`, an
+  `init.lua` with `vim.g.clipboard = "osc52"`, `DISPLAY` unset: the
+  yank's `]52;c;` in the log); in kitty, by hand.
 - Shells: the daemon's `shells.rs` (real repositories; `sh`, or scripts
   standing for a shell, on the caller's `PATH`): open on a member and a
   checkout, list order, numbers (#1 closed with #2 open: #3; all closed:

@@ -1139,7 +1139,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 id
             ),
         },
-        Request::Scrollback { id } => handle_scrollback(state, &id).await,
+        Request::Scrollback { id, formatted } => handle_scrollback(state, &id, formatted).await,
         Request::Resize { id, cols, rows } => handle_resize(state, &id, cols, rows).await,
         Request::HookEvent {
             agent_id,
@@ -1656,10 +1656,17 @@ async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str) -> Response {
     }
 }
 
-async fn handle_scrollback(state: &Arc<Mutex<DaemonState>>, id: &str) -> Response {
+async fn handle_scrollback(state: &Arc<Mutex<DaemonState>>, id: &str, formatted: bool) -> Response {
     let state = state.lock().await;
     match state.pty(id) {
-        Some(pty) => Response::Scrollback { data: pty.text() },
+        Some(pty) if formatted => Response::Scrollback {
+            data: pty.formatted(),
+            formatted,
+        },
+        Some(pty) => Response::Scrollback {
+            data: pty.text(),
+            formatted,
+        },
         None => Response::Error {
             message: not_found(id),
         },

@@ -1,6 +1,8 @@
 //! `[tui] scroll_mode = "nvim"`: `v` opens a copy of the text of the agent
 //! (or shell) the pane shows in nvim, in the pane, until nvim exits (`:q`)
-//! or the leave key hangs it up.
+//! or the leave key hangs it up. With its colours ([`Format::Coloured`]: a
+//! terminal buffer, see `editor.lua`), or as plain text (`nvim-plain`, or a
+//! daemon older than formatted text: [`Format::Plain`], a file).
 //!
 //! nvim runs on a PTY the dashboard owns (`tam_daemon::pty::Pty`, as the
 //! daemon's agents and shells do), in the dashboard's environment: it never
@@ -48,13 +50,44 @@ pub enum Event {
     Clipboard(String),
 }
 
+/// What the copy holds, so how nvim shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Plain text, wrapped rows joined: nvim opens the file.
+    Plain,
+    /// The rows with their attributes, one per line (the daemon's
+    /// formatted `Scrollback`): nvim draws them in a terminal buffer
+    /// (`editor.lua`), a row per line.
+    Coloured,
+}
+
+/// The text of an agent (the daemon's `Scrollback`), as nvim is to show it.
+pub struct Text {
+    pub data: String,
+    pub format: Format,
+}
+
+impl Text {
+    /// The daemon's reply: coloured only when it says it is (a daemon older
+    /// than formatted text replies plain text, unflagged, whatever it was
+    /// asked).
+    pub fn from_reply(data: String, formatted: bool) -> Self {
+        let format = if formatted {
+            Format::Coloured
+        } else {
+            Format::Plain
+        };
+        Self { data, format }
+    }
+}
+
 /// Where the copy opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
     /// At its last line, at the bottom of the window: the pane was live.
     End,
     /// This line (from 1) on the window's first row: the pane was scrolled
-    /// back to it.
+    /// back to it. A row of the agent's terminal with [`Format::Coloured`].
     Line(u64),
 }
 
@@ -111,7 +144,7 @@ impl Editor {
     pub fn open(
         program: &Program,
         agent: &str,
-        text: &str,
+        text: &Text,
         start: Start,
         size: (u16, u16),
         dir: &Path,
@@ -121,12 +154,14 @@ impl Editor {
         let (name, args) = program.argv.split_first().context("no editor")?;
         let mut cmd = Command::new(name);
         cmd.args(args)
-            .args(nvim_args(start, &copy.path))
+            .args(nvim_args(text.format, start, &copy.path))
             .env("TERM", TERM);
-        // The dashboard's environment (`Launch::default()`), no wrapper.
-        let pty = Pty::spawn(cmd, dir, &pty::Launch::default(), program.name())?;
+        // The dashboard's environment (`Launch::default()`), no wrapper; at
+        // the pane's size from the start: a terminal buffer keeps the width
+        // its rows were drawn at.
         let size = (size.0.max(1), size.1.max(1));
-        pty.resize(size.0, size.1);
+        let launch = pty::Launch::default();
+        let pty = Pty::spawn_sized(cmd, dir, &launch, program.name(), size)?;
         let keys = key_writer(pty.master())?;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (_, output) = pty.attach_output();
@@ -223,22 +258,32 @@ impl Drop for Running {
     }
 }
 
+/// What nvim runs on a [`Format::Coloured`] copy, after a line setting
+/// `start` (see `nvim_args`).
+const TERMINAL_BUFFER: &str = include_str!("editor.lua");
+
 /// nvim's arguments: read-only, no swap file, no shada (the copy is never
 /// among its recent files), no columns before the text (the agent's lines
 /// are cut at the pane's width already), at `start`; the user's config
-/// otherwise (a yank goes through their `clipboard`).
-fn nvim_args(start: Start, file: &Path) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = [
-        "-M",
-        "-n",
-        "-i",
-        "NONE",
-        "-c",
-        "setlocal nonumber norelativenumber signcolumn=no foldcolumn=0",
-    ]
-    .iter()
-    .map(Into::into)
-    .collect();
+/// otherwise (a yank goes through their `clipboard`). A coloured copy is
+/// the file nvim opens too (started without one, nvim may show a start
+/// screen instead), which `editor.lua` draws in a terminal buffer.
+fn nvim_args(format: Format, start: Start, file: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        ["-M", "-n", "-i", "NONE"].iter().map(Into::into).collect();
+    if format == Format::Coloured {
+        let start = match start {
+            Start::End => "nil".to_string(),
+            Start::Line(line) => line.to_string(),
+        };
+        let script = format!("lua local start = {start}\n{TERMINAL_BUFFER}");
+        args.extend(["-c".into(), script.into(), "--".into(), file.into()]);
+        return args;
+    }
+    args.extend([
+        "-c".into(),
+        "setlocal nonumber norelativenumber signcolumn=no foldcolumn=0".into(),
+    ]);
     match start {
         Start::End => args.extend(["+".into(), "-c".into(), "normal! zb".into()]),
         // The line on the window's first row, and the cursor as near it as
@@ -406,7 +451,10 @@ struct Copy {
 }
 
 impl Copy {
-    fn write(dir: &Path, agent: &str, text: &str) -> Result<Self> {
+    /// `text` as nvim reads it: plain, a line each; coloured, as a terminal
+    /// is sent it (CR LF between rows, none after the last: the cursor
+    /// stays on it, the last row of the terminal once it scrolled).
+    fn write(dir: &Path, agent: &str, text: &Text) -> Result<Self> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
         sweep(dir);
@@ -432,9 +480,13 @@ impl Copy {
             .open(&path)
             .with_context(|| format!("failed to write {}", path.display()))?;
         let copy = Self { path };
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .with_context(|| format!("failed to write {}", copy.path.display()))?;
+        let written = match text.format {
+            Format::Plain => file
+                .write_all(text.data.as_bytes())
+                .and_then(|()| file.write_all(b"\n")),
+            Format::Coloured => file.write_all(text.data.replace('\n', "\r\n").as_bytes()),
+        };
+        written.with_context(|| format!("failed to write {}", copy.path.display()))?;
         Ok(copy)
     }
 }
@@ -484,15 +536,30 @@ mod tests {
         }
     }
 
-    fn open(
+    fn plain(data: &str) -> Text {
+        Text {
+            data: data.into(),
+            format: Format::Plain,
+        }
+    }
+
+    fn coloured(data: &str) -> Text {
+        Text {
+            data: data.into(),
+            format: Format::Coloured,
+        }
+    }
+
+    fn open_text(
         program: &Program,
+        text: &Text,
         start: Start,
     ) -> (Editor, tokio::sync::mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let editor = Editor::open(
             program,
             "m-0000abcd",
-            "line 1\nline 2",
+            text,
             start,
             (100, 30),
             &program.copies,
@@ -500,6 +567,21 @@ mod tests {
         )
         .unwrap();
         (editor, rx)
+    }
+
+    fn open(
+        program: &Program,
+        start: Start,
+    ) -> (Editor, tokio::sync::mpsc::UnboundedReceiver<Event>) {
+        open_text(program, &plain("line 1\nline 2"), start)
+    }
+
+    /// The copies in `dir`.
+    fn copies(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
     }
 
     fn text(editor: &Editor) -> String {
@@ -524,14 +606,15 @@ mod tests {
     #[test]
     fn nvim_reads_a_private_copy_at_the_line_the_pane_showed() {
         let dir = tempfile::tempdir().unwrap();
-        // Prints its arguments, then what it is typed.
-        let program = stand_in(dir.path(), "printf '<%s>\\n' \"$@\"; exec cat");
+        // Prints the size of its terminal and its arguments, then what it
+        // is typed.
+        let program = stand_in(
+            dir.path(),
+            "echo \"size $(stty size)\"; printf '<%s>\\n' \"$@\"; exec cat",
+        );
         let (mut editor, _events) = open(&program, Start::Line(42));
         // The copy: the agent's text, its user's only.
-        let copies: Vec<PathBuf> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
+        let copies = copies(dir.path());
         assert_eq!(copies.len(), 1, "{copies:?}");
         let copy = &copies[0];
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "line 1\nline 2\n");
@@ -549,6 +632,9 @@ mod tests {
         ] {
             assert!(text.contains(arg), "{arg}: {text}");
         }
+
+        // Its terminal had the pane's size from the start (rows, columns).
+        assert!(text.starts_with("size 30 100\n"), "{text}");
 
         // Keys reach it, in its terminal of the pane's size, which follows
         // the pane.
@@ -568,10 +654,189 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_is_coloured_only_when_the_daemon_says_so() {
+        let text = Text::from_reply("\x1b[0;31mred\x1b[m".into(), true);
+        assert_eq!(text.format, Format::Coloured);
+        let text = Text::from_reply("one\ntwo".into(), false);
+        assert_eq!(
+            (text.data.as_str(), text.format),
+            ("one\ntwo", Format::Plain)
+        );
+    }
+
+    #[test]
     fn a_live_pane_opens_at_the_end() {
-        let args = nvim_args(Start::End, Path::new("/run/tam/copy"));
+        let args = nvim_args(Format::Plain, Start::End, Path::new("/run/tam/copy"));
         let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args[6..], ["+", "-c", "normal! zb", "--", "/run/tam/copy"]);
+        let args = nvim_args(Format::Coloured, Start::End, Path::new("/run/tam/copy"));
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert!(
+            args[5].starts_with("lua local start = nil\n"),
+            "{}",
+            args[5]
+        );
+    }
+
+    #[test]
+    fn a_coloured_copy_is_sent_to_a_terminal_buffer_at_the_row_the_pane_showed() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let args = out.path().join("args");
+        // Writes its arguments down (the script is longer than its screen).
+        let script = format!(
+            "printf '<%s>\\n' \"$@\" > '{}'; echo ready; exec cat",
+            args.display()
+        );
+        let program = stand_in(dir.path(), &script);
+        let text = coloured("\x1b[0;31mred\x1b[m row\n\nlast");
+        let (mut editor, _events) = open_text(&program, &text, Start::Line(42));
+        // As a terminal is sent it: CR LF between rows, nothing after the
+        // last; its user's only.
+        let copies = copies(dir.path());
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let copy = &copies[0];
+        assert_eq!(
+            std::fs::read_to_string(copy).unwrap(),
+            "\x1b[0;31mred\x1b[m row\r\n\r\nlast"
+        );
+        let mode = std::fs::metadata(copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Read-only, no swap, no shada; the script, told the row it starts
+        // at; the copy.
+        wait_for(&mut editor, "ready");
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap(),
+            format!(
+                "<-M>\n<-n>\n<-i>\n<NONE>\n<-c>\n<lua local start = 42\n{TERMINAL_BUFFER}>\n<-->\n<{}>\n",
+                copy.display()
+            )
+        );
+        drop(editor);
+        assert!(!copy.exists());
+    }
+
+    /// `program` on the `PATH`, if there.
+    fn on_path(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|file| file.is_file())
+    }
+
+    /// The real nvim, where there is one (neither the Nix build nor CI have
+    /// it): a coloured copy in a terminal buffer, in normal mode whatever
+    /// its TermOpen autocmds ask, the row the pane showed on top (below a
+    /// row wider than the window, two lines there), the colours on its
+    /// screen; `i` harmless; at the end when live; `:q` exits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_real_nvim_shows_the_colours_in_normal_mode_at_the_row_the_pane_showed() {
+        let Some(nvim) = on_path("nvim") else {
+            eprintln!("skipped: no nvim on the PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // Its own config, never the user's, asking for terminal mode as
+        // many do; no clipboard tool; 24-bit colours.
+        let config = home.join("config/nvim");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("init.lua"),
+            "vim.o.scrolloff = 3\n\
+             vim.o.termguicolors = true\n\
+             vim.api.nvim_create_autocmd('TermOpen', {\n\
+               callback = function() vim.cmd('startinsert') end,\n\
+             })\n",
+        )
+        .unwrap();
+        let socket = home.join("nvim.sock");
+        let vars: Vec<String> = ["CONFIG", "DATA", "STATE", "CACHE"]
+            .iter()
+            .map(|v| format!("XDG_{v}_HOME={}", home.join(v.to_lowercase()).display()))
+            .collect();
+        let mut argv: Vec<String> = ["env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY"]
+            .map(String::from)
+            .to_vec();
+        argv.extend(vars.iter().cloned());
+        argv.extend([
+            "COLORTERM=truecolor".into(),
+            nvim.display().to_string(),
+            "--listen".into(),
+            socket.display().to_string(),
+        ]);
+        let program = Program {
+            argv,
+            copies: home.join("run"),
+        };
+        let expr = |expr: &str| -> String {
+            let out = Command::new(&nvim)
+                .args(["--server".as_ref(), socket.as_os_str()])
+                .args(["--remote-expr", expr])
+                .envs(vars.iter().filter_map(|v| v.split_once('=')))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // 60 rows, every third orange, the tenth wider than the window.
+        let rows: Vec<String> = (1..=60)
+            .map(|i| match i {
+                10 => "w".repeat(150),
+                i if i % 3 == 0 => format!("\x1b[0;38;2;255;100;0mrow {i}\x1b[m"),
+                i => format!("row {i}"),
+            })
+            .collect();
+        let text = coloured(&rows.join("\n"));
+        let open = |start| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let editor = Editor::open(&program, "m-1", &text, start, (100, 20), home, tx);
+            (editor.unwrap(), rx)
+        };
+        let settled = || std::thread::sleep(Duration::from_millis(300));
+
+        // Scrolled back to row 21: on the window's first row (line 22).
+        let (mut editor, _events) = open(Start::Line(21));
+        let screen = wait_for(&mut editor, "row 21");
+        let top = screen.lines().next().map(str::trim_end);
+        assert_eq!(top, Some("row 21"), "{screen}");
+        let view = editor.view.screen.as_ref().unwrap().screen();
+        let orange = vt100::Color::Rgb(255, 100, 0);
+        assert_eq!(view.cell(0, 0).unwrap().fgcolor(), orange);
+        // The next row in nvim's own colours.
+        assert_ne!(view.cell(1, 0).unwrap().fgcolor(), orange);
+        settled();
+        // In normal mode, the cursor 'scrolloff' lines below it.
+        assert_eq!(expr("mode()"), "n");
+        assert_eq!(expr("string([line('w0'), line('.')])"), "[22, 25]");
+        assert_eq!(expr("&buftype"), "terminal");
+        // Terminal mode has nothing to type into: `i` comes back.
+        editor.keys(b"i".to_vec());
+        settled();
+        assert_eq!(expr("mode()"), "n");
+        // `:q`: gone.
+        editor.keys(b":q\r".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = editor.exited() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "not exited");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status, 0);
+        drop(editor);
+
+        // Live: the last row at the bottom, the cursor on it.
+        let (mut editor, _events) = open(Start::End);
+        wait_for(&mut editor, "row 60");
+        settled();
+        assert_eq!(
+            expr("string([mode(), line('.'), line('w$'), line('$')])"),
+            "['n', 61, 61, 61]"
+        );
+        // Every row is there (the history tam keeps fits in its
+        // 'scrollback').
+        assert_eq!(expr("getline(1)"), "row 1");
     }
 
     #[test]
@@ -594,9 +859,17 @@ mod tests {
             copies: dir.path().to_path_buf(),
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let err = Editor::open(&missing, "m-1", "x", Start::End, (80, 24), dir.path(), tx)
-            .err()
-            .expect("no such program");
+        let err = Editor::open(
+            &missing,
+            "m-1",
+            &plain("x"),
+            Start::End,
+            (80, 24),
+            dir.path(),
+            tx,
+        )
+        .err()
+        .expect("no such program");
         assert!(format!("{err:#}").contains("tam-test-nvim"), "{err:#}");
         // No copy left behind.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -614,7 +887,7 @@ mod tests {
         for path in [&gone, &mine, &other] {
             std::fs::write(path, "x").unwrap();
         }
-        let copy = Copy::write(dir.path(), "m-3", "text").unwrap();
+        let copy = Copy::write(dir.path(), "m-3", &plain("text")).unwrap();
         assert!(!gone.exists());
         assert!(mine.exists() && other.exists() && copy.path.exists());
     }

@@ -917,7 +917,8 @@ adopt). `tam-cli` depends on all three.
   at the end of `daemon.rs`): `CreateChat { dir, name, session, provider }`
   records only (`worktrees::check_main_checkout`, the same check as
   `check_new`; the dir resolved; a session is refused unless the files of
-  that agent have it run in that checkout (`session_of`), and when another
+  that agent have it run in that checkout (`session_of`: the error names
+  where it looked; not looked for when that is unknown, no `HOME`), and when another
   chat holds it; checked again at the first start); `RunAgent { member:
   <chat id> }` starts its agent in the checkout, that chat's provider when
   the request names none, `Current` being the latest session it had a turn

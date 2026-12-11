@@ -607,6 +607,11 @@ fn text_of(content: &serde_json::Value) -> Option<String> {
 
 // --- the agents' files, as chats read them ---
 
+/// Whether tam reads the session files of `agent` (`claude`, `pi`).
+pub fn reads(agent: &str) -> bool {
+    matches!(agent, "claude" | "pi")
+}
+
 /// What a session's file says of it, in the files of `agent` (`claude` or
 /// `pi`): its title, its latest prompt, and when it was last written.
 /// `None` for an agent whose files tam does not read.

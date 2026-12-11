@@ -4048,19 +4048,27 @@ fn main_checkout(dir: &Path) -> Result<PathBuf> {
 }
 
 /// What the files of `agent` say of `session`, a session run in `dir`; an
-/// error when they hold no such session. `None` for an empty id: the
-/// ledger refuses it.
+/// error, saying where it looked, when they hold no such session. Not
+/// looked for (`None`) when where the agent keeps its sessions is unknown
+/// (no home directory); an empty id is the ledger's to refuse.
 fn session_of(agent: &str, dir: &Path, session: &str) -> Result<Option<ChatSession>> {
     if session.trim().is_empty() {
+        return Ok(None);
+    }
+    let looked_in = sessions::sessions_dir(agent, dir);
+    if looked_in.is_none() && sessions::reads(agent) {
         return Ok(None);
     }
     match sessions::session_file(agent, dir, session) {
         Some(file) => Ok(Some(chat_session(sessions::read(agent, &file)))),
         None => anyhow::bail!(
-            "{} has no session {} run in {}",
+            "{} has no session {} run in {}{}",
             agent,
             session,
-            dir.display()
+            dir.display(),
+            looked_in
+                .map(|looked_in| format!(" (looked in {})", looked_in.display()))
+                .unwrap_or_default()
         ),
     }
 }

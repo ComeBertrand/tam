@@ -374,6 +374,11 @@ async fn a_pi_chat_lives_in_pis_sessions() {
         })
         .await;
     assert!(unknown.contains("pi has no session"), "{unknown}");
+    let looked_in = pi.join("sessions").join(sessions::pi_project_name(&api));
+    assert!(
+        unknown.contains(&format!("(looked in {})", looked_in.display())),
+        "{unknown}"
+    );
 
     conn.request(&Request::Shutdown).await;
 }

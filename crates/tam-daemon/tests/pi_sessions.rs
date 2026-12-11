@@ -1,7 +1,8 @@
 //! Where a daemon finds pi's sessions, and how it resumes one: by its file,
 //! found where pi keeps the sessions of the agent's directory, resolved (a
 //! worktree reached through a symlink), or in the directory a project's
-//! `sessionDir` setting names; refused once the file is gone.
+//! `sessionDir` setting names; refused once the file is gone, and a chat's
+//! session not looked for where pi keeps none.
 //!
 //! The session files are written here by hand, under a
 //! `PI_CODING_AGENT_DIR` of the test's: kept to a single test, since it sets
@@ -321,6 +322,45 @@ async fn pi_sessions_are_found_where_pi_keeps_them_and_resumed_by_file() {
         .unwrap();
     assert_eq!(resumed.as_deref(), Some(mine));
     assert_eq!(session_arg(&args), Some(file.to_str().unwrap()), "{args:?}");
+    // A session it does not have is refused, naming where tam looked.
+    let refused = match conn
+        .request(&Request::CreateChat {
+            dir: lib.clone(),
+            name: None,
+            session: Some("11111111-2222-3333-4444-555555555555".into()),
+            provider: Some("pi".into()),
+        })
+        .await
+    {
+        Response::Error { message } => message,
+        other => panic!("expected Error, got {other:?}"),
+    };
+    assert!(
+        refused.contains(&format!("(looked in {})", kept.display())),
+        "{refused}"
+    );
+
+    // Where pi keeps a repository's sessions unknown (no home directory,
+    // no PI_CODING_AGENT_DIR): not looked for, so not refused.
+    std::env::remove_var("HOME");
+    std::env::remove_var("PI_CODING_AGENT_DIR");
+    let app = root.join("src").join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let unseen = conn
+        .chat(&Request::CreateChat {
+            dir: app,
+            name: None,
+            session: Some("11111111-2222-3333-4444-555555555555".into()),
+            provider: Some("pi".into()),
+        })
+        .await;
+    assert_eq!(
+        unseen.session.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+    assert_eq!(unseen.title, None);
 
     conn.request(&Request::Shutdown).await;
 }

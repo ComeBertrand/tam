@@ -766,7 +766,14 @@ impl Provider for PiProvider {
         }
         cmd.args(args);
         if let Some(text) = prompt {
-            // Options end here: a prompt may begin with `-`.
+            // Options end here: a prompt may begin with `-`. pi takes an
+            // argument that begins with `@` as a file to attach, even after
+            // `--`: a space before it keeps it the text it is.
+            let text = if text.starts_with('@') {
+                format!(" {text}")
+            } else {
+                text.to_string()
+            };
             cmd.arg("--").arg(text);
         }
         cmd
@@ -1105,6 +1112,13 @@ mod tests {
             "--".to_string(),
             "-fix this".to_string()
         ]));
+        // Not a file to attach.
+        let cmd = p.build_command(Path::new("/tmp"), &[], None, Some("@api look at this"));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.ends_with(&["--".to_string(), " @api look at this".to_string()]));
     }
 
     #[test]

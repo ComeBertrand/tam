@@ -221,7 +221,8 @@ adopt). `tam-cli` depends on all three.
   session's file, found where pi keeps it, else its id: given an id, pi
   looks in every project and asks on the terminal, before any extension
   loads, whether to fork one it finds in another), the client's `args` and
-  `-- <prompt>` (a prompt may begin with `-`). The extension runs `tam
+  `-- <prompt>` (a prompt may begin with `-`; one that begins with `@`, which
+  pi takes as a file to attach even there, gets a space before it). The extension runs `tam
   hook-notify` with Claude's payload shapes, so `PiProvider::handle_hook`
   is `claude_handle_hook`: `session_start` (`SessionStart`, with pi's
   reason as Claude's `source`), `before_agent_start` with `messageType

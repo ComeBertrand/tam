@@ -12,7 +12,7 @@ program = "pi"
 
 ## The extension
 
-pi has no hooks. tam writes an extension to `$XDG_DATA_HOME/tam/agents/pi.js` (by default `~/.local/share/tam/agents/pi.js`) and loads it at every start with `pi --extension <file>`: nothing is added to your pi settings or extensions, and the file is tam's (it is written again when it changes). It runs `tam hook-notify` for each of pi's events, which is how the daemon learns an agent's state, its session, its task and its peers, and it runs `tam inbox-wait` to hand it the messages waiting for it.
+pi has no hooks. tam writes an extension to `$XDG_DATA_HOME/tam/agents/pi-<hash>.js` (by default `~/.local/share/tam/agents/`) and loads it at every start with `pi --extension <file>`: nothing is added to your pi settings or extensions, and the file is tam's. It is named after what it holds, which includes the path of the `tam` that wrote it, so two tams (a release and a development build) never write the same file; an older tam's `pi.js` there is no longer used. It runs `tam hook-notify` for each of pi's events, which is how the daemon learns an agent's state, its session, its task and its peers, and it runs `tam inbox-wait` to hand it the messages waiting for it.
 
 State comes from pi's own events, so it is exact while pi runs: `working` during a turn, `ready` at its prompt, `error` when a turn fails (an API error, say). A turn that ends without an event (an interrupt from the terminal) is covered the way Claude's are: a working agent silent for 10s is taken as back at the prompt.
 

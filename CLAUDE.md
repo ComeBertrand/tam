@@ -216,8 +216,9 @@ adopt). `tam-cli` depends on all three.
 - **pi** — the same daemon, one provider down. pi has no hooks: tam writes
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
-  `$XDG_DATA_HOME/tam/agents/pi.js` (again only when what it would hold
-  changed) and passes `pi --extension <file>`, then `--session <file>` (the
+  `$XDG_DATA_HOME/tam/agents/pi-<hash>.js` (named after what it holds, so
+  each daemon's program has its own file: `pi_extension_path`; written only
+  when the file does not hold it) and passes `pi --extension <file>`, then `--session <file>` (the
   session's file, found where pi keeps it, else its id: given an id, pi
   looks in every project and asks on the terminal, before any extension
   loads, whether to fork one it finds in another), the client's `args` and
@@ -251,10 +252,10 @@ adopt). `tam-cli` depends on all three.
   `PermissionRequest`; pi asks nothing: its agents never wait on an answer). Chats run pi
   too, when it is the configured agent: their sessions, names and history
   are pi's files (`sessions::pi_*`), and the chat keeps its provider. The
-  extension is written again only when its content changes, and does
-  nothing without `TAM_AGENT_ID`. It is written atomically (another spawn's
-  `pi` may load it meanwhile), and a write that fails is logged: that agent
-  then runs without hooks.
+  extension does nothing without `TAM_AGENT_ID`. It is written atomically,
+  through a temporary file of the writer's own (another spawn's `pi` may
+  load it meanwhile), and a write that fails is logged: that agent then
+  runs without hooks.
 - **One session per member, resumed by default** — clients start a member's
   agent with `RunAgent { session: current | new | id }` (`handle_run_agent`):
   the daemon picks the session, then spawns as usual. The current session

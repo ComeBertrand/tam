@@ -158,12 +158,17 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
 
     // What the daemon wrote, and how pi was started: the extension first, a
     // prompt that begins with `-` after `--`.
-    let extension = data.join("tam").join("agents").join("pi.js");
+    let args = read_report(&report).await;
+    let extension = PathBuf::from(&args[1]);
+    assert_eq!(
+        extension.parent(),
+        Some(data.join("tam").join("agents").as_path())
+    );
     let js = std::fs::read_to_string(&extension).expect("the extension was not written");
     assert!(js.contains("\"hook-notify\"") && js.contains("\"inbox-wait\""));
     assert!(!js.contains("__TAM_PROGRAM__"), "{js}");
     assert_eq!(
-        read_report(&report).await,
+        args,
         [
             "--extension".to_string(),
             extension.display().to_string(),

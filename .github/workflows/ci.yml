@@ -47,3 +47,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check
+
+  # tam's pi extension in a real pi, with a fake model
+  # (crates/tam-cli/tests/pi_e2e.rs). The test job runs it too, where it
+  # returns at once: no pi there. TAM_PI_E2E=1 makes a missing pi fail.
+  pi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g @earendil-works/pi-coding-agent@1.9.1
+      - run: cargo test -p tam-cli --test pi_e2e
+        env:
+          TAM_PI_E2E: "1"

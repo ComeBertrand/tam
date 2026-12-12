@@ -1290,6 +1290,20 @@ cargo test
   daemon, child processes with temp XDG dirs and no
   `TAM_AGENT_ID`/`TAM_SOCKET`; `tam peers` and the start note on real git
   worktrees, with a fake `claude` and an `sh` agent running `tam peers`;
+  `pi_e2e.rs`: the real `tam`, its daemon and a real pi 1.9.1 with tam's
+  extension, a fake model and a permission gate in a temporary
+  `PI_CODING_AGENT_DIR` (skipped without `pi` on the `PATH` unless
+  `TAM_PI_E2E=1`, CI's `pi` job): a tool call to ready with its response
+  and context use, ready at start without a prompt, a message steered
+  into a run and delivered, an interrupt with no response, a gate dialog
+  blocked on its title and answered by `Keys`, a denied call, `/new`, a
+  task of two repositories: `write`/`edit` refused in the peer's worktree
+  (a relative path, a link, a tool's own call) with tam's reason and no
+  denial, also after `/new`, a `write` in its own, a
+  delivered message's turn ending ready with no other after it (the
+  scrollback), a new project's trust question answered in pi, not asked
+  again, its first prompt in the history once off its screen, once after a
+  resize (pi drew everything again);
   `merge_split.rs`: `tam merge`/`tam split` text, `--json` and exit statuses;
   `merge_note.rs`: after a merge, the real `tam hook-notify` prints the note
   once, at the next tool call or prompt;

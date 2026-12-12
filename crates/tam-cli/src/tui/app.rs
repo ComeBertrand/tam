@@ -28,10 +28,14 @@ pub enum Mode {
     /// new chat, or where a new shell opens.
     PickProject(PickerState, Purpose),
     /// The task's name, for worktrees in these repositories (main
-    /// checkouts). The name of an existing task adds them to it.
+    /// checkouts). The name of an existing task adds them to it; none, a
+    /// generated one.
     NewTaskEnterName {
         project_dirs: Vec<PathBuf>,
         name: TextInput,
+        /// Drawn once (`ui::render`): until then, enter with no name does
+        /// nothing (the picker's enter, pressed twice in one input batch).
+        shown: bool,
     },
     /// A repository's path, for a new task or chat.
     SpawnEnterPath(TextInput, Purpose),

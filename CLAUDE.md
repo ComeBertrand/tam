@@ -641,8 +641,12 @@ adopt). `tam-cli` depends on all three.
   too). Never recorded or logged. Nothing fetches: a new member starts
   from what git already knows (`repos::new_members`; a branch pushed
   elsewhere needs a `git fetch` first, else it is a new branch from the
-  local default one). `tam new NAME [-r REPO]...
-  [--join]` resolves each REPO in `tam-cli/src/repos.rs`: an existing path
+  local default one). `tam new [NAME] [-r REPO]...
+  [--join]` (no NAME: one is generated, `names::for_task`, an adjective and
+  a pioneer's surname, `bold-ritchie`, as Claude Code names its branches,
+  that no task, branch of the repositories or of their remotes, or worktree
+  directory has; `--join` needs a NAME) resolves each REPO in
+  `tam-cli/src/repos.rs`: an existing path
   (any directory in the repository), else a project name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree
   directories come from `worktree::target_dir` (`<root>/<repo>--<name>`);
@@ -662,10 +666,13 @@ adopt). `tam-cli` depends on all three.
   failure's notice shown once the list has the keys, one after another
   (`show_deferred_notice`); `q` meanwhile quits once the tasks are made,
   `App::quit`, `quit_due`, `q` again at once; `tui.create` logs its steps): `tab` picks several projects
-  (`PickerState::marked`, in order), and the name of an existing task adds
-  them to it (the name popup says so). `CreateTask` (record worktrees made
+  (`PickerState::marked`, in order), the name of an existing task adds
+  them to it (the name popup says so), and an empty one is generated
+  (`create::generated_name`: not one being made either), once the popup
+  was drawn (`NewTaskEnterName::shown`: the picker's enter pressed twice in
+  one batch makes nothing). `CreateTask` (record worktrees made
   otherwise) is only for tests now. Tests: `crates/tam-daemon/tests/create.rs`,
-  `crates/tam-cli/tests/new_task.rs`.
+  `crates/tam-cli/tests/new_task.rs` (a generated name too), `names.rs`.
 - **Dropping one member** — `DropTask` of `<task>/<member>` or a member id
   (`handle_drop` routes; plain `Ledger::resolve`, never a peer's short name)
   drops that member alone as a task drop does for all (`handle_drop_member`,

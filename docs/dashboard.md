@@ -55,7 +55,7 @@ Shells (your `$SHELL`, run by the daemon) have rows too, named `Shell #1`, `Shel
 | `f`, `shift-enter` | Open the agent's terminal on the whole screen; `ctrl-]` detaches and returns to the dashboard. `shift-enter` works in terminals that tell it from `enter`: kitty, and others with its keyboard protocol |
 | `h` / `l`, `←` / `→` | Show another member of the task in the pane |
 | `v` | Scroll through the agent's history (see [Scrolling](#scrolling)), or read it in nvim (see [Reading in nvim](#reading-in-nvim)) |
-| `n` | Create a task: `tab` picks several repositories, `ctrl-n` / `ctrl-p` move in the list; an existing task's name adds them to it. It is made in the background (the status line says `Creating …`): the dashboard goes on meanwhile (the creation starts its agents itself: `r` on it meanwhile only says so), and `q` quits once it is made (`q` again: at once) |
+| `n` | Create a task: `tab` picks several repositories, `ctrl-n` / `ctrl-p` move in the list; an existing task's name adds them to it, and an empty one is generated (`bold-ritchie`). It is made in the background (the status line says `Creating …`): the dashboard goes on meanwhile (the creation starts its agents itself: `r` on it meanwhile only says so), and `q` quits once it is made (`q` again: at once) |
 | `c` | Create a chat (see [Chats](#chats)) |
 | `r` | Run the agent in its current session |
 | `R` | Run the agent in a new session |

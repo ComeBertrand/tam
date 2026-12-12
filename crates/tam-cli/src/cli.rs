@@ -19,10 +19,12 @@ pub enum Commands {
     ///
     /// All or nothing: if one worktree cannot be created, those created
     /// before it are removed again. With several repositories, the agent of
-    /// the first one is attached; name the others as NAME/<repo>.
+    /// the first one is attached; name the others as NAME/<repo>. Without a
+    /// NAME, one is generated (e.g. bold-ritchie) that no task, branch or
+    /// worktree directory of those repositories has.
     New {
-        /// Task name, also the name of its branch
-        name: String,
+        /// Task name, also the name of its branch (default: a generated one)
+        name: Option<String>,
 
         /// Branch from a specific ref (default: the repository's default branch)
         #[arg(short, long)]
@@ -51,7 +53,7 @@ pub enum Commands {
         repo: Vec<String>,
 
         /// Add the worktrees to the existing task NAME instead
-        #[arg(long)]
+        #[arg(long, requires = "name")]
         join: bool,
 
         /// What the task's members work from: a URL, a ticket id or a path

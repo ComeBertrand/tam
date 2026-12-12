@@ -24,6 +24,7 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 ```
 tam new NAME                   Create task: branch NAME and its worktree, in the current repo,
                                and start its agent, attached
+tam new                        ... named for you: an adjective and a pioneer's name (bold-ritchie)
 tam new NAME --no-start        ... without starting an agent
 tam new NAME -s REF            Branch from a specific ref
 tam new NAME -p TEXT           Start its agent on a prompt

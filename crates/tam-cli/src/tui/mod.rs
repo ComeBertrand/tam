@@ -1306,12 +1306,19 @@ fn handle_picker_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
 }
 
 fn handle_new_task_name_key(key: KeyEvent, app: &mut App) -> Action {
-    let Mode::NewTaskEnterName { name, project_dirs } = &mut app.mode else {
+    let Mode::NewTaskEnterName {
+        name,
+        project_dirs,
+        shown,
+    } = &mut app.mode
+    else {
         return Action::None;
     };
     match key.code {
         KeyCode::Esc => app.mode = Mode::Normal,
-        KeyCode::Enter if !name.is_empty() => {
+        // Empty: a generated name (see `create::start`), once the popup
+        // says so.
+        KeyCode::Enter if !name.is_empty() || *shown => {
             let action = Action::DoNewTask {
                 name: name.value().to_string(),
                 dirs: std::mem::take(project_dirs),
@@ -1358,6 +1365,7 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
                     app.mode = Mode::NewTaskEnterName {
                         project_dirs: vec![root],
                         name: TextInput::default(),
+                        shown: false,
                     }
                 }
                 (Ok(root), Purpose::Chat) => return Action::ChatHistory { dir: root },
@@ -1995,6 +2003,7 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
     app.mode = Mode::NewTaskEnterName {
         project_dirs: roots,
         name: TextInput::default(),
+        shown: false,
     };
     Action::None
 }
@@ -5840,6 +5849,7 @@ mod tests {
         app.mode = Mode::NewTaskEnterName {
             project_dirs: vec![PathBuf::from("/src/api")],
             name: TextInput::from("feat-x"),
+            shown: false,
         };
         // ctrl-u clears (it typed a `u` before), ← then a character inserts.
         handle_key_event(
@@ -5858,6 +5868,22 @@ mod tests {
         assert!(
             matches!(action, Action::DoNewTask { ref name, ref dirs } if name == "fix-xnav" && dirs.len() == 1),
         );
+        // None typed: the creation generates one, once the popup said so
+        // (not on a second enter in the batch of the picker's).
+        app.mode = Mode::NewTaskEnterName {
+            project_dirs: vec![PathBuf::from("/src/api")],
+            name: TextInput::from(""),
+            shown: false,
+        };
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        let action = handle_key_event(enter, &mut app, &config);
+        assert!(matches!(action, Action::None));
+        let Mode::NewTaskEnterName { shown, .. } = &mut app.mode else {
+            panic!("the prompt stays");
+        };
+        *shown = true;
+        let action = handle_key_event(enter, &mut app, &config);
+        assert!(matches!(action, Action::DoNewTask { ref name, .. } if name.is_empty()));
 
         // The filter: typed, edited, esc clears it, esc again closes it.
         let mut app = two_member_app(&[]);

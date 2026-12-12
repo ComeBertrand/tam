@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::app::{App, Mode};
 use crate::client::Client;
-use crate::repos;
+use crate::{names, repos};
 
 /// How a creation ended.
 pub struct Created {
@@ -36,10 +36,14 @@ pub enum Ended {
     Failed { title: String, lines: Vec<String> },
 }
 
-/// Create the task `name` (members of it, if it exists) in the
-/// repositories `dirs` (main checkouts, each once), off the event loop: the
-/// outcome is sent on `done`.
+/// Create the task `name` (members of it, if it exists; empty: a new task
+/// of a generated name) in the repositories `dirs` (main checkouts, each
+/// once), off the event loop: the outcome is sent on `done`.
 pub fn start(app: &mut App, name: String, dirs: Vec<PathBuf>, done: &UnboundedSender<Created>) {
+    let name = match name.is_empty() {
+        true => generated_name(app, &dirs),
+        false => name,
+    };
     // Not in the list yet, so it would be made twice: the second refused.
     if app.being_made(&name) {
         app.set_status(
@@ -55,6 +59,17 @@ pub fn start(app: &mut App, name: String, dirs: Vec<PathBuf>, done: &UnboundedSe
         let created = create(name, dirs, join).await;
         let _ = done.send(created);
     });
+}
+
+/// A name for a new task in `dirs` (see `names`): no task's, nor one being
+/// made. Git lists the repositories' branches: milliseconds, on the event
+/// loop.
+fn generated_name(app: &App, dirs: &[PathBuf]) -> String {
+    // A config that cannot be read fails the creation itself.
+    let config = tam_worktree::config::load_config().unwrap_or_default();
+    names::for_task(dirs, &config, |name| {
+        app.tasks.iter().any(|t| t.name == name) || app.being_made(name)
+    })
 }
 
 async fn create(name: String, dirs: Vec<PathBuf>, join: bool) -> Created {
@@ -311,6 +326,22 @@ mod tests {
         // Not over a dialog's keys, nor the pane's.
         app.mode = Mode::Help;
         assert_eq!(app.status_line(), None);
+    }
+
+    #[test]
+    fn an_empty_name_is_a_generated_one() {
+        let mut app = App::new();
+        app.creating.push(("x".into(), false));
+        for _ in 0..50 {
+            let name = generated_name(&app, &[]);
+            assert!(crate::names::is_generated(&name), "{name}");
+        }
+        // Not one being made.
+        let first = generated_name(&app, &[]);
+        app.creating.push((first.clone(), false));
+        for _ in 0..50 {
+            assert_ne!(generated_name(&app, &[]), first);
+        }
     }
 
     #[test]

@@ -738,6 +738,28 @@ pub struct PiProvider {
     agents: Option<PathBuf>,
     /// The other members' worktrees (`TaskAccess::read_only`).
     read_only: Vec<PathBuf>,
+    /// What one agent's start found on disk ([`PiProvider::prepare`]),
+    /// before the daemon's state lock was taken: `build_command` reads no
+    /// file.
+    start: PiStart,
+}
+
+/// What a pi agent's start needs from the disk.
+#[derive(Default)]
+struct PiStart {
+    /// The extension written for it: `None` when it could not be (or was
+    /// not prepared), and the agent runs without hooks or messages.
+    extension: Option<PathBuf>,
+    /// The session it resumes, as looked for where pi keeps them.
+    resume: Option<PiResume>,
+}
+
+struct PiResume {
+    session: String,
+    /// Its file, when found there.
+    file: Option<PathBuf>,
+    /// Where pi keeps its sessions was known: else nothing was looked in.
+    looked: bool,
 }
 
 impl PiProvider {
@@ -748,7 +770,27 @@ impl PiProvider {
             program: std::env::current_exe().ok(),
             agents: tam_worktree::xdg::data_home().map(|data| data.join("tam").join("agents")),
             read_only: Vec::new(),
+            start: PiStart::default(),
         }
+    }
+
+    /// Prepare one agent's start in `dir`, resuming `resume_session`: write
+    /// the extension and find the session's file. Files read and written,
+    /// a directory of every project's sessions listed: done before the
+    /// daemon's state lock is taken ([`Prepared`]).
+    fn prepare(mut self, dir: &Path, resume_session: Option<&str>) -> Self {
+        self.start = PiStart {
+            extension: self.write_extension(),
+            resume: resume_session.map(|session| {
+                let sessions = crate::sessions::pi_sessions(dir);
+                PiResume {
+                    session: session.to_string(),
+                    file: sessions.as_ref().and_then(|s| s.file(session)),
+                    looked: sessions.is_some(),
+                }
+            }),
+        };
+        self
     }
 
     /// For tests: the extension goes to `agents`, not the data directory.
@@ -758,6 +800,7 @@ impl PiProvider {
             program: Some(program),
             agents: Some(agents),
             read_only: Vec::new(),
+            start: PiStart::default(),
         }
     }
 
@@ -798,7 +841,7 @@ impl Provider for PiProvider {
     ) -> Command {
         let mut cmd = Command::new("pi");
         cmd.current_dir(dir);
-        if let Some(extension) = self.write_extension() {
+        if let Some(extension) = &self.start.extension {
             cmd.arg("--extension").arg(extension);
             if !self.read_only.is_empty() {
                 let dirs: Vec<String> = self
@@ -810,14 +853,15 @@ impl Provider for PiProvider {
             }
         }
         if let Some(id) = resume_session {
-            // By its file, found here as the agent starts: pi opens it as it
-            // is. Given an id, pi looks in every project, and one it finds in
-            // another (this directory through a symlink, say) it asks on the
-            // terminal whether to fork, before any extension loads: the
-            // agent would wait there unseen. A file that is not there, pi
-            // starts a new session in: an id tam cannot find here is pi's to
-            // look for.
-            match crate::sessions::pi_sessions(dir).and_then(|sessions| sessions.file(id)) {
+            // By its file, found as the agent was prepared: pi opens it as
+            // it is. Given an id, pi looks in every project, and one it
+            // finds in another (this directory through a symlink, say) it
+            // asks on the terminal whether to fork, before any extension
+            // loads: the agent would wait there unseen. A file that is not
+            // there, pi starts a new session in: an id tam cannot find here
+            // is pi's to look for.
+            let file = self.start.resume.as_ref().filter(|r| r.session == id);
+            match file.and_then(|r| r.file.as_ref()) {
                 Some(file) => cmd.arg("--session").arg(file),
                 None => cmd.arg("--session").arg(id),
             };
@@ -938,13 +982,20 @@ impl Provider for PiProvider {
     }
 
     fn session_exists(&self, dir: &Path, session: &str) -> bool {
-        // One reader of pi's directories: `sessions` (a chat reads them too).
         // Where pi keeps them unknown: nothing to look in.
-        crate::sessions::pi_sessions(dir).is_none_or(|sessions| sessions.file(session).is_some())
+        match self.start.resume.as_ref().filter(|r| r.session == session) {
+            Some(prepared) => !prepared.looked || prepared.file.is_some(),
+            // One reader of pi's directories: `sessions` (a chat reads them
+            // too).
+            None => crate::sessions::pi_sessions(dir)
+                .is_none_or(|sessions| sessions.file(session).is_some()),
+        }
     }
 
     fn inbox_hook(&self) -> bool {
-        self.program.is_some()
+        // Only the extension waits on the inbox: without it, messages wait
+        // for the member's next agent.
+        self.start.extension.is_some()
     }
 }
 
@@ -1116,18 +1167,56 @@ pub fn grants_access(name: &str) -> bool {
 }
 
 /// Like [`resolve`], for the agent of a member that may reach `access`
-/// (see [`grants_access`]).
-pub fn resolve_with(name: &str, access: Option<TaskAccess>) -> Box<dyn Provider> {
+/// (see [`grants_access`]). pi's is [`Prepared::provider`]: its start is
+/// prepared first.
+fn resolve_with(name: &str, access: Option<TaskAccess>) -> Box<dyn Provider> {
     match name {
         "claude" => Box::new(ClaudeProvider {
             access,
             ..ClaudeProvider::with_current_exe()
         }),
-        "pi" => Box::new(PiProvider {
-            read_only: access.map(|a| a.read_only).unwrap_or_default(),
-            ..PiProvider::with_current_exe()
-        }),
         other => resolve(other),
+    }
+}
+
+/// An agent's start, prepared before the daemon's state lock is taken
+/// (`handle_run_agent`, `handle_spawn`): what it does on disk is done here,
+/// never under the lock. A pi agent's extension is written and the file of
+/// the session it resumes found; the access a member's agent gets is added
+/// at the spawn ([`Prepared::provider`]: known under the lock), and touches
+/// no file.
+pub struct Prepared {
+    name: String,
+    pi: Option<PiProvider>,
+}
+
+impl Prepared {
+    pub fn new(name: &str, dir: &Path, resume_session: Option<&str>) -> Self {
+        Self {
+            name: name.to_string(),
+            pi: (name == "pi").then(|| PiProvider::with_current_exe().prepare(dir, resume_session)),
+        }
+    }
+
+    /// [`Provider::session_exists`], from what was found for the session
+    /// prepared.
+    pub fn session_exists(&self, dir: &Path, session: &str) -> bool {
+        match &self.pi {
+            Some(pi) => pi.session_exists(dir, session),
+            None => resolve(&self.name).session_exists(dir, session),
+        }
+    }
+
+    /// The provider the agent runs with, for a member that may reach
+    /// `access` (see [`grants_access`]).
+    pub fn provider(self, access: Option<TaskAccess>) -> Box<dyn Provider> {
+        match self.pi {
+            Some(pi) => Box::new(PiProvider {
+                read_only: access.map(|a| a.read_only).unwrap_or_default(),
+                ..pi
+            }),
+            None => resolve_with(&self.name, access),
+        }
     }
 }
 
@@ -1253,10 +1342,24 @@ mod tests {
         let p = resolve("pi");
         assert_eq!(p.name(), "pi");
         // The read-only directories go to the extension (see
-        // `pi_refuses_edits_in_the_read_only_directories`; building the
-        // command here would write it into the data directory).
+        // `pi_refuses_edits_in_the_read_only_directories`; preparing a start
+        // here would write it into the data directory).
         assert!(grants_access("pi"));
-        assert_eq!(resolve_with("pi", Some(TaskAccess::default())).name(), "pi");
+        let (pi, _dir) = pi_provider();
+        let prepared = Prepared {
+            name: "pi".into(),
+            pi: Some(pi.prepare(Path::new("/tmp"), None)),
+        };
+        let access = TaskAccess {
+            dirs: vec![],
+            read_only: vec![PathBuf::from("/w/web--feat")],
+        };
+        let p = prepared.provider(Some(access));
+        assert_eq!(p.name(), "pi");
+        let cmd = p.build_command(Path::new("/tmp"), &[], None, None);
+        assert!(cmd
+            .get_args()
+            .any(|a| a.to_string_lossy() == r#"--tam-read-only=["/w/web--feat"]"#));
     }
 
     fn pi_provider() -> (PiProvider, tempfile::TempDir) {
@@ -1270,6 +1373,7 @@ mod tests {
     #[test]
     fn pi_provider_basics() {
         let (p, dir) = pi_provider();
+        let p = p.prepare(Path::new("/tmp"), None);
         assert_eq!(p.name(), "pi");
 
         let cmd = p.build_command(Path::new("/tmp"), &["--model".into()], None, None);
@@ -1299,6 +1403,7 @@ mod tests {
     #[test]
     fn pi_resumes_a_session_and_takes_a_prompt_after_a_double_dash() {
         let (p, _dir) = pi_provider();
+        let p = p.prepare(Path::new("/tmp"), Some("abc-123"));
         let cmd = p.build_command(Path::new("/tmp"), &[], Some("abc-123"), Some("-fix this"));
         let args: Vec<_> = cmd
             .get_args()
@@ -1325,7 +1430,8 @@ mod tests {
         let p = PiProvider {
             read_only: vec![PathBuf::from("/w/web--feat"), PathBuf::from("/w/a \"b")],
             ..p
-        };
+        }
+        .prepare(Path::new("/tmp"), None);
         let cmd = p.build_command(Path::new("/tmp"), &["--model".into()], None, Some("go"));
         let args: Vec<_> = cmd
             .get_args()
@@ -1336,16 +1442,19 @@ mod tests {
         assert_eq!(args[3..], ["--model", "--", "go"]);
 
         // Nothing read only, or no extension to register the flag: no flag.
-        let (p, _dir) = pi_provider();
-        let cmd = p.build_command(Path::new("/tmp"), &[], None, None);
+        let (p, dir) = pi_provider();
+        let cmd =
+            p.prepare(Path::new("/tmp"), None)
+                .build_command(Path::new("/tmp"), &[], None, None);
         assert!(!cmd
             .get_args()
             .any(|a| a.to_string_lossy().starts_with("--tam-read-only")));
         let p = PiProvider {
             program: None,
             read_only: vec![PathBuf::from("/w/web--feat")],
-            ..p
-        };
+            ..PiProvider::at(PathBuf::new(), dir.path().to_path_buf())
+        }
+        .prepare(Path::new("/tmp"), None);
         assert_eq!(
             p.build_command(Path::new("/tmp"), &[], None, None)
                 .get_args()
@@ -1395,6 +1504,20 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn pi_without_its_extension_gets_no_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        // Where the extension goes is a file: it cannot be written.
+        let agents = dir.path().join("agents");
+        std::fs::write(&agents, "").unwrap();
+        let p = PiProvider::at(PathBuf::from("/opt/tam"), agents).prepare(dir.path(), None);
+        let cmd = p.build_command(dir.path(), &[], None, None);
+        assert_eq!(cmd.get_args().count(), 0);
+        assert!(!p.inbox_hook());
+        // Nor one never prepared (the provider of no agent).
+        assert!(!pi_provider().0.inbox_hook());
     }
 
     #[test]

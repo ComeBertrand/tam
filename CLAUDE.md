@@ -285,8 +285,14 @@ adopt). `tam-cli` depends on all three.
   message; a session start while a run goes (a prompt on the command line)
   injects it instead. Sessions: `reports_sessions` and `can_resume` are
   true; `session_exists(dir, id)` (the agent's directory: pi's sessions are
-  per directory) and `build_command` ask `sessions::pi_sessions(dir)` (the
-  one reader of pi's directories, see Chats) for the file.
+  per directory) and the file `build_command` passes come from
+  `sessions::pi_sessions(dir)` (the one reader of pi's directories, see
+  Chats). Both the extension and the file are found before the state lock
+  is taken (`provider::Prepared`: `handle_run_agent`, which also answers its
+  resume check from it, else `handle_spawn` before its lock; kept in that
+  agent's `PiProvider`, so `build_command` reads no file); the member's
+  access is added under the lock (`Prepared::provider`: Claude's settings,
+  pi's `read_only`).
   `TaskAccess` (`grants_access`): only `read_only` (pi reaches any
   directory), as `--tam-read-only=<JSON array>` after `--extension` (one
   value: pi keeps the last of a repeated flag; only with the extension,
@@ -308,7 +314,8 @@ adopt). `tam-cli` depends on all three.
   extension does nothing without `TAM_AGENT_ID`. It is written atomically,
   through a temporary file of the writer's own (another spawn's `pi` may
   load it meanwhile), and a write that fails is logged: that agent then
-  runs without hooks.
+  runs without hooks, and without messages (`inbox_hook` is whether its
+  extension was passed: they wait for the member's next agent).
 - **One session per member, resumed by default** — clients start a member's
   agent with `RunAgent { session: current | new | id }` (`handle_run_agent`):
   the daemon picks the session, then spawns as usual. The current session

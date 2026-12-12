@@ -1133,6 +1133,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     prompt,
                     member,
                     launch: crate::agent::Launch::default(),
+                    prepared: None,
                 },
             )
             .await
@@ -1386,10 +1387,11 @@ struct SpawnSpec {
     member: Option<String>,
     /// The client's environment (`RunAgent`); never kept.
     launch: crate::agent::Launch,
+    /// The start prepared in `dir` (`RunAgent`), else prepared here.
+    prepared: Option<provider::Prepared>,
 }
 
 async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Response {
-    let mut state = state.lock().await;
     let SpawnSpec {
         provider,
         dir,
@@ -1399,7 +1401,25 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         prompt,
         member,
         launch,
+        prepared,
     } = spec;
+    // Before the lock: it reads and writes files. A member's directory is
+    // checked again under it.
+    let prepared = match prepared {
+        Some(prepared) => prepared,
+        None => {
+            let dir = match &member {
+                Some(member) if dir.as_os_str().is_empty() => {
+                    let state = state.lock().await;
+                    let owner = state.ledger.owner(member);
+                    owner.map(|o| o.dir().to_path_buf()).unwrap_or_default()
+                }
+                _ => dir.clone(),
+            };
+            provider::Prepared::new(&provider, &dir, resume_session.as_deref())
+        }
+    };
+    let mut state = state.lock().await;
 
     // A member's agent runs in its worktree, under the member id; a chat's
     // in its repository's main checkout, under the chat id.
@@ -1471,7 +1491,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         .as_ref()
         .map(|a| a.read_only.clone())
         .unwrap_or_default();
-    let resolved = Arc::from(provider::resolve_with(&provider, access));
+    let resolved = Arc::from(prepared.provider(access));
     let started = Instant::now();
     let spawned = Agent::spawn(
         resolved,
@@ -1574,7 +1594,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
     };
 
     let agent = provider::resolve(&provider);
-    let resume_session = match session {
+    let resume_session = match &session {
         SessionChoice::New => None,
         SessionChoice::Id(id) => {
             if !agent.can_resume() {
@@ -1582,32 +1602,30 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
                     message: format!("agent '{}' cannot resume a session", provider),
                 };
             }
-            Some(id)
+            Some(id.clone())
         }
         // Agents that report no sessions have no current one: tam would
         // resume the one it started them in, not the one they ended in.
-        SessionChoice::Current => match current {
-            Some(id) if agent.reports_sessions() => {
-                // Outside the lock: it reads the provider's files.
-                if !agent.session_exists(&dir, &id) {
-                    let hint = if chat {
-                        ""
-                    } else {
-                        " (R in the TUI, tam run --new-session)"
-                    };
-                    return Response::Error {
-                        message: format!(
-                            "the {} session of '{}' ({}) can no longer be resumed: start a \
-                             new one{}",
-                            provider, label, id, hint
-                        ),
-                    };
-                }
-                Some(id)
-            }
-            _ => None,
-        },
+        SessionChoice::Current => current.filter(|_| agent.reports_sessions()),
     };
+    // Outside the lock: it reads the provider's files (and writes pi's
+    // extension).
+    let prepared = provider::Prepared::new(&provider, &dir, resume_session.as_deref());
+    if let (SessionChoice::Current, Some(id)) = (&session, &resume_session) {
+        if !prepared.session_exists(&dir, id) {
+            let hint = if chat {
+                ""
+            } else {
+                " (R in the TUI, tam run --new-session)"
+            };
+            return Response::Error {
+                message: format!(
+                    "the {} session of '{}' ({}) can no longer be resumed: start a new one{}",
+                    provider, label, id, hint
+                ),
+            };
+        }
+    }
 
     // The spawn checks the member again (e.g. no agent started meanwhile).
     let response = handle_spawn(
@@ -1621,6 +1639,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
             prompt,
             member: Some(member),
             launch,
+            prepared: Some(prepared),
         },
     )
     .await;

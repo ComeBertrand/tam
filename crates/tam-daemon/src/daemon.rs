@@ -1723,6 +1723,7 @@ async fn handle_hook_event(
     };
     let before = agent.info(agent_id).detail;
     let was = agent.current_state();
+    let context_before = agent.context_percent();
     let Some(result) = agent.handle_hook_event(event, payload) else {
         return Response::Error {
             message: format!("unknown hook event '{}' for agent '{}'", event, agent_id),
@@ -1733,6 +1734,10 @@ async fn handle_hook_event(
     let answered = autoclean::waits_on_user(was) && agent.current_state() != was;
 
     let changed = agent.info(agent_id).detail != before;
+    // Reported with the hook (pi's), not read by the context monitor.
+    let context = agent
+        .context_percent()
+        .filter(|_| agent.context_percent() != context_before);
     let session = agent
         .owner()
         .zip(agent.resumable_session())
@@ -1744,6 +1749,12 @@ async fn handle_hook_event(
                 info,
             });
         }
+    }
+    if let Some(context_percent) = context {
+        state.broadcast(Event::ContextUpdate {
+            id: agent_id.to_string(),
+            context_percent,
+        });
     }
     if let Some((member, session_id)) = session {
         state.record_hook_session(&member, &session_id);
@@ -2916,7 +2927,10 @@ async fn handle_inbox_hook(
                 for id in &ids {
                     state.record_delivery(id, true);
                 }
-            } else if inbox::is_user_prompt(prompt) {
+            } else if inbox::is_user_prompt(prompt) && !inbox::is_delivery(prompt) {
+                // A delivery whose messages are no longer in flight (pi
+                // reports the messages it was handed as they are steered
+                // in, a second time if pi takes one twice) is no turn.
                 state.inbox.reset_chain(&member);
                 if state.ledger.is_chat(&member) {
                     state.chat_turn(&member);

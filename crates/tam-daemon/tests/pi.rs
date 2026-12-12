@@ -1,13 +1,18 @@
 //! A pi agent: tam writes the extension pi loads (`pi --extension <path>`)
 //! and pi's events, in the payload shape of Claude's hooks, drive the
-//! agent's state and session as Claude's do.
+//! agent's state and session as Claude's do; pi's own (`Pi…`) add what
+//! Claude has hooks for: a run another extension started, an interrupt,
+//! another extension's dialog, and its context use. (The extension itself
+//! runs in a real pi in `tam-cli`'s `pi_e2e.rs`.)
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tam_daemon::daemon::Daemon;
-use tam_proto::{AgentEnv, AgentState, Request, Response, ServerMessage, SessionChoice};
+use tam_proto::{
+    AgentEnv, AgentInfo, AgentState, Event, Request, Response, ServerMessage, SessionChoice,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -30,17 +35,53 @@ impl Conn {
         json.push('\n');
         self.writer.write_all(json.as_bytes()).await.unwrap();
         loop {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => panic!("daemon closed the connection"),
-                Ok(_) => {
-                    if let ServerMessage::Response(resp) =
-                        serde_json::from_str(line.trim()).unwrap()
-                    {
-                        return resp;
+            if let ServerMessage::Response(resp) = self.next().await {
+                return resp;
+            }
+        }
+    }
+
+    async fn next(&mut self) -> ServerMessage {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => panic!("daemon closed the connection"),
+            Ok(_) => serde_json::from_str(line.trim()).unwrap(),
+        }
+    }
+
+    /// The first event `pick` takes, on a subscribed connection.
+    async fn event<T>(&mut self, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+        let wait = async {
+            loop {
+                if let ServerMessage::Event(event) = self.next().await {
+                    if let Some(found) = pick(event) {
+                        return found;
                     }
                 }
             }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("no such event")
+    }
+
+    /// Play the extension's report of `event` for agent `id`.
+    async fn hook(&mut self, id: &str, event: &str, payload: serde_json::Value) -> Response {
+        self.request(&Request::HookEvent {
+            agent_id: id.into(),
+            event: event.into(),
+            payload: Some(payload),
+        })
+        .await
+    }
+
+    async fn agent(&mut self, id: &str) -> AgentInfo {
+        match self.request(&Request::List).await {
+            Response::Agents { agents } => agents
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("no agent {id}")),
+            other => panic!("expected Agents, got {other:?}"),
         }
     }
 }
@@ -87,16 +128,7 @@ async fn read_report(report: &Path) -> Vec<String> {
 }
 
 async fn agent_state(conn: &mut Conn, id: &str) -> AgentState {
-    match conn.request(&Request::List).await {
-        Response::Agents { agents } => {
-            agents
-                .into_iter()
-                .find(|a| a.id == id)
-                .unwrap_or_else(|| panic!("no agent {id}"))
-                .state
-        }
-        other => panic!("expected Agents, got {other:?}"),
-    }
+    conn.agent(id).await.state
 }
 
 #[tokio::test]
@@ -188,6 +220,7 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
             payload: Some(serde_json::json!({
                 "session_id": "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c",
                 "source": "startup",
+                "idle": true,
             })),
         })
         .await
@@ -200,7 +233,7 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
     assert_eq!(
         agent_state(&mut cmd, &member).await,
         AgentState::Working,
-        "a session start leaves a working agent working"
+        "the prompt pi was started with follows its session start"
     );
     match cmd
         .request(&Request::HookEvent {
@@ -216,19 +249,80 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
         Response::Ok => {}
         other => panic!("expected Ok, got {other:?}"),
     }
+    // Another extension's dialog about the tool call it gates: blocked on
+    // it until it closes. Nothing to answer through tam (no ask).
+    let session = "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c";
+    let gate = serde_json::json!({
+        "session_id": session,
+        "kind": "select",
+        "title": "Dangerous command:\n\n  rm -rf build\n\nAllow?",
+        "tool_name": "bash",
+        "tool_input": {"command": "rm -rf build"},
+    });
+    assert!(matches!(
+        cmd.hook(&member, "PiDialogStart", gate).await,
+        Response::Ok
+    ));
+    let info = cmd.agent(&member).await;
+    assert_eq!(info.state, AgentState::Blocked);
+    let pending = info.detail.pending.expect("nothing pending");
+    assert_eq!(pending.tool.as_deref(), Some("bash"));
+    assert_eq!(pending.summary, "Dangerous command: rm -rf build Allow?");
+    assert!(info.detail.ask.is_none());
+    let end = serde_json::json!({"session_id": session, "idle": false});
+    cmd.hook(&member, "PiDialogEnd", end).await;
+    let info = cmd.agent(&member).await;
+    assert_eq!(info.state, AgentState::Working);
+    assert!(info.detail.pending.is_none());
+
+    // The context use comes with the reports: clients are told.
+    let mut events = Conn::connect(&sock).await;
+    assert!(matches!(
+        events.request(&Request::Subscribe).await,
+        Response::Ok
+    ));
+    let stop = serde_json::json!({
+        "session_id": session,
+        "last_assistant_message": "Fixed it.",
+        "context_tokens": 42_000,
+        "context_window": 100_000,
+    });
+    assert!(matches!(
+        cmd.hook(&member, "Stop", stop).await,
+        Response::Ok
+    ));
+    let (id, percent) = events
+        .event(|e| match e {
+            Event::ContextUpdate {
+                id,
+                context_percent,
+            } => Some((id, context_percent)),
+            _ => None,
+        })
+        .await;
+    assert_eq!((id.as_str(), percent), (member.as_str(), 42));
+    let info = cmd.agent(&member).await;
+    assert_eq!(info.state, AgentState::Ready);
+    assert_eq!(info.context_percent, Some(42));
+
+    // An interrupted run: at the prompt, without a response.
+    let prompt = serde_json::json!({"session_id": session, "prompt": "and the tests"});
+    cmd.hook(&member, "UserPromptSubmit", prompt).await;
+    let aborted = serde_json::json!({"session_id": session});
+    assert!(matches!(
+        cmd.hook(&member, "PiAborted", aborted).await,
+        Response::Ok
+    ));
     match cmd
-        .request(&Request::HookEvent {
-            agent_id: member.clone(),
-            event: "Stop".into(),
-            payload: Some(serde_json::json!({
-                "session_id": "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c",
-                "last_assistant_message": "Fixed it.",
-            })),
+        .request(&Request::GetOutcomes {
+            members: vec![member.clone()],
         })
         .await
     {
-        Response::Ok => {}
-        other => panic!("expected Ok, got {other:?}"),
+        Response::Outcomes { members, .. } => {
+            assert_eq!(members[0].response, None, "{members:?}");
+        }
+        other => panic!("expected Outcomes, got {other:?}"),
     }
     assert_eq!(agent_state(&mut cmd, &member).await, AgentState::Ready);
 

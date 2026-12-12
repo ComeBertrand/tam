@@ -8,54 +8,83 @@
  * Each event runs `tam hook-notify` with the payload shape of Claude's
  * hooks, which is what the daemon reads whatever the agent: the agent's
  * state and session, its task and peers, and the messages waiting for it.
- * Outside tam there is no `TAM_AGENT_ID` (the daemon that spawned the agent
- * sets it), so the extension does nothing.
+ * What Claude has no hook for goes as events of pi's own (`Pi…`), which
+ * only the daemon's pi provider reads. Outside tam there is no
+ * `TAM_AGENT_ID` (the daemon that spawned the agent sets it), so the
+ * extension does nothing.
+ *
+ * pi awaits most handlers: a report holds pi up until the daemon answers,
+ * 5 s at most. Nothing here may throw into pi (a `tool_call` handler that
+ * throws blocks the call), and nothing may call pi once its session is
+ * torn down (`/new`, `/resume`, `/fork`, `/reload`, exit): a stale `pi`
+ * throws, and a throw in a child process's callback ends pi.
  */
 import { spawn } from "node:child_process";
+import { resolve } from "node:path";
 
 /** The tam that started this agent: `hook-notify`, `inbox-wait`. */
 const TAM = __TAM_PROGRAM__;
 const AGENT = process.env.TAM_AGENT_ID || "";
 
-/** pi's `session_start` reasons, as the sources of Claude's `SessionStart`. */
-const SOURCE = {
-	startup: "startup",
-	resume: "resume",
-	new: "clear",
-	fork: "clear",
-	reload: "startup",
-};
+/** How long a report may take: as long as Claude gives its hooks. */
+const REPORT_TIMEOUT_MS = 5000;
+
+/** How long pi may take from asking about trust to starting its session
+ * before the question is reported: pi asks every extension before it
+ * reads a decision already taken, so most of these never show a dialog. */
+const TRUST_DELAY_MS = 1000;
 
 /** Run `tam` with `input` on stdin; its stdout, or "" (never rejects). */
 function tam(args, input) {
-	return new Promise((resolve) => {
+	return new Promise((done) => {
 		let out = "";
 		let child;
 		try {
 			child = spawn(TAM, args, { stdio: ["pipe", "pipe", "ignore"] });
 		} catch {
-			resolve("");
+			done("");
 			return;
 		}
-		child.on("error", () => resolve(out));
+		// A daemon that does not answer must not hold pi up.
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			done("");
+		}, REPORT_TIMEOUT_MS);
+		const finish = () => {
+			clearTimeout(timer);
+			done(out);
+		};
+		child.on("error", finish);
+		child.on("close", finish);
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (chunk) => {
 			out += chunk;
 		});
 		child.stdin.on("error", () => {});
 		child.stdin.end(input ?? "");
-		child.on("close", () => resolve(out));
 	});
 }
 
-/** Tell the daemon about an event; the context it answers with, if any. */
-async function report(name, payload) {
-	const out = await tam(["hook-notify"], JSON.stringify({ hook_event_name: name, ...payload }));
-	try {
-		return JSON.parse(out).hookSpecificOutput.additionalContext ?? null;
-	} catch {
-		return null;
-	}
+/** The reports not sent yet: one at a time, in the order of the events. */
+let reports = Promise.resolve();
+
+/**
+ * Tell the daemon about an event; the context it answers with, if any.
+ * Never rejects. The payload is taken now, sent after the reports before.
+ */
+function report(name, payload) {
+	const input = JSON.stringify({ hook_event_name: name, ...payload });
+	const sent = reports
+		.then(() => tam(["hook-notify"], input))
+		.then((out) => {
+			try {
+				return JSON.parse(out).hookSpecificOutput.additionalContext ?? null;
+			} catch {
+				return null;
+			}
+		});
+	reports = sent;
+	return sent;
 }
 
 /** The text of a message's content. */
@@ -72,46 +101,80 @@ function textOf(message) {
 export default function (pi) {
 	if (!AGENT) return;
 
+	/** This runtime's session was torn down: `pi` and its contexts are stale. */
+	let dead = false;
+	/** The session started (the trust question, if any, is over). */
+	let started = false;
+	/** Reports the trust question unless the session starts first. */
+	let trustTimer = null;
 	/** The daemon's `SessionStart` note, injected into the next run. */
 	let note = null;
-	/** The last turn's text, for `tam result` when the session has no entry. */
+	/** This run's prompt was reported at `before_agent_start`: its message
+	 * is not reported again when the run takes it. */
+	let prompted = false;
+	/** This run's last assistant message, and its last text. */
+	let lastAssistant = null;
 	let replied = "";
 	/** The running `tam inbox-wait`, if any (the newest waiter wins). */
 	let waiter = null;
+	/** Messages handed over that pi has not taken yet (`sent`: given to pi
+	 * since the last retry). */
+	const inbox = [];
+	/** A compaction runs: pi refuses prompts meanwhile. */
+	let compacting = false;
+	/** The tool calls in flight, not a tool's own calls: name, input, and
+	 * whether tam's `tool_call` and `tool_result` saw them. */
+	const calls = new Map();
+	/** The last call `tool_call` saw: another extension's dialog that
+	 * opens now is about it (tam's handlers run first). */
+	let gating = null;
+	/** A dialog was reported as what the agent waits on. */
+	let waiting = false;
+
+	/** Call pi unless this runtime is gone; never throws. */
+	const live = (call) => {
+		if (dead) return;
+		try {
+			call();
+		} catch {}
+	};
 
 	/** What every event tells the daemon about the session it is in. */
 	const session = (ctx) => {
-		const out = { session_id: ctx.sessionManager.getSessionId() };
-		const file = ctx.sessionManager.getSessionFile();
-		if (file) out.transcript_path = file;
-		return out;
+		try {
+			const out = { session_id: ctx.sessionManager.getSessionId() };
+			// pi writes a relative `sessionDir` where it runs.
+			const file = ctx.sessionManager.getSessionFile();
+			if (file) out.transcript_path = resolve(file);
+			return out;
+		} catch {
+			return {};
+		}
 	};
 
-	/** The last assistant message committed to the session. */
-	const lastAssistant = (ctx) => {
-		const branch = ctx.sessionManager.getBranch();
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i];
-			if (entry.type === "message" && entry.message?.role === "assistant") {
-				return entry.message;
-			}
+	/** How full the model's context is, when pi knows (not right after a
+	 * compaction, until the next response). */
+	const usage = (ctx) => {
+		try {
+			const used = ctx.getContextUsage();
+			if (used?.tokens == null || !used.contextWindow) return {};
+			return { context_tokens: used.tokens, context_window: used.contextWindow };
+		} catch {
+			return {};
 		}
-		return undefined;
 	};
 
 	/** Give the agent `text` as hidden context, read at its next step. */
 	const inject = (text) => {
 		if (!text) return;
-		pi.sendMessage(
-			{ customType: "tam", content: text, display: false },
-			{ deliverAs: "steer" },
+		live(() =>
+			pi.sendMessage({ customType: "tam", content: text, display: false }, { deliverAs: "steer" }),
 		);
 	};
 
 	/**
 	 * Hold a note from the daemon for the next run's first message, or give
-	 * it to the run already going (a prompt on the command line: no
-	 * before_agent_start comes for it).
+	 * it to a run already going.
 	 */
 	const keep = (text, ctx) => {
 		if (ctx.isIdle()) note = text;
@@ -119,14 +182,33 @@ export default function (pi) {
 	};
 
 	/**
+	 * Give pi the messages handed over: a user message, which starts a run
+	 * when idle and is read at the next step of a busy one ("steer"). pi
+	 * reports a refusal elsewhere (during a compaction), so a message stays
+	 * until the `input` event shows pi took it, and is given again after a
+	 * compaction and when a run settles.
+	 */
+	const deliver = () => {
+		if (compacting) return;
+		for (const message of inbox) {
+			if (message.sent) continue;
+			message.sent = true;
+			live(() => pi.sendUserMessage(message.text, { deliverAs: "steer" }));
+		}
+	};
+	const redeliver = () => {
+		for (const message of inbox) message.sent = false;
+		deliver();
+	};
+
+	/**
 	 * Hand the agent the messages waiting for it. `tam inbox-wait` holds a
-	 * connection to the daemon and prints them on stderr, exiting 2; they
-	 * become a user message, which wakes an idle agent and is read at the
-	 * next step of a busy one. Armed when its session starts and after each
-	 * run settles, as Claude's inbox hooks are.
+	 * connection to the daemon and prints them on stderr, exiting 2. Armed
+	 * when its session starts and after each run settles, as Claude's inbox
+	 * hooks are; killed with the session.
 	 */
 	const arm = () => {
-		if (waiter) return;
+		if (waiter || dead) return;
 		let child;
 		try {
 			child = spawn(TAM, ["inbox-wait"], { stdio: ["ignore", "ignore", "pipe"] });
@@ -140,21 +222,53 @@ export default function (pi) {
 			out += chunk;
 		});
 		child.on("error", () => {
-			waiter = null;
+			if (waiter === child) waiter = null;
 		});
 		child.on("close", (code) => {
-			waiter = null;
-			if (code === 2 && out.trim()) pi.sendUserMessage(out);
+			if (waiter === child) waiter = null;
+			if (dead || code !== 2 || !out.trim()) return;
+			inbox.push({ text: out, sent: false });
+			deliver();
 		});
 	};
 
+	pi.on("project_trust", (event, ctx) => {
+		// tam never decides trust. pi asks only with a terminal, and only
+		// when no decision was taken: reported if the session does not
+		// start soon, the next `SessionStart` ends it.
+		if (ctx.hasUI && !trustTimer) {
+			trustTimer = setTimeout(() => {
+				if (!started && !dead) report("PiTrust", { cwd: event.cwd });
+			}, TRUST_DELAY_MS);
+		}
+		return { trusted: "undecided" };
+	});
+
 	pi.on("session_start", async (event, ctx) => {
+		started = true;
+		clearTimeout(trustTimer);
+		compacting = false;
+		// Claude's sources: `--session` and `--continue` start pi with
+		// reason `startup`, in a session that already has a conversation.
+		let source = "clear";
+		if (event.reason !== "new") {
+			const resumed = ctx.sessionManager.getBranch().some((entry) => entry.type === "message");
+			source = resumed ? "resume" : "startup";
+		}
 		const context = await report("SessionStart", {
 			...session(ctx),
-			source: SOURCE[event.reason] ?? "startup",
+			source,
+			// At its prompt, unless a prompt from the command line follows.
+			idle: ctx.isIdle(),
+			...usage(ctx),
 		});
+		if (dead) return;
 		if (context) keep(context, ctx);
 		arm();
+	});
+
+	pi.on("session_before_compact", () => {
+		compacting = true;
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
@@ -162,60 +276,168 @@ export default function (pi) {
 		// compacted session.
 		const context = await report("SessionStart", { ...session(ctx), source: "compact" });
 		if (context) keep(context, ctx);
+		compacting = false;
+		// pi takes prompts once the compaction is over, after this handler.
+		setTimeout(() => {
+			if (!dead) redeliver();
+		}, 0);
+	});
+
+	pi.on("session_compact_failed", () => {
+		compacting = false;
+		setTimeout(() => {
+			if (!dead) redeliver();
+		}, 0);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
-		await report("SessionEnd", session(ctx));
+		const payload = session(ctx);
+		dead = true;
+		clearTimeout(trustTimer);
+		// Its messages go to the next session's waiter (or back to the
+		// queue): this one could only hand them to a stale `pi`.
+		if (waiter) {
+			waiter.kill();
+			waiter = null;
+		}
+		await report("SessionEnd", payload);
+	});
+
+	pi.on("input", (event) => {
+		if (event.source !== "extension") return;
+		const at = inbox.findIndex((message) => message.text === event.text);
+		if (at >= 0) inbox.splice(at, 1);
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		// The prompt also carries what changed since a merge or split.
-		const change =
-			event.messageType === "user"
-				? await report("UserPromptSubmit", {
-						...session(ctx),
-						prompt: event.prompt ?? "",
-					})
-				: null;
+		// Every run starts here: a prompt (typed, from the command line, a
+		// message delivered while idle), or another extension's message
+		// (`pi.sendMessage(..., { triggerTurn: true })`), which is no user
+		// turn. A prompt's answer may carry what changed since a merge or
+		// split.
+		prompted = event.messageType === "user";
+		const change = prompted
+			? await report("UserPromptSubmit", { ...session(ctx), prompt: event.prompt ?? "" })
+			: await report("PiRunStart", session(ctx));
 		const texts = [change, note].filter(Boolean);
-		if (!texts.length) return;
+		if (!texts.length || dead) return;
 		note = null;
 		return {
 			message: { customType: "tam", content: texts.join("\n\n"), display: false },
 		};
 	});
 
-	pi.on("turn_end", async (event) => {
-		const text = textOf(event.message);
-		if (text) replied = text;
+	pi.on("message_end", async (event, ctx) => {
+		const message = event.message;
+		if (message?.role === "assistant") {
+			lastAssistant = message;
+			const text = textOf(message);
+			if (text) replied = text;
+			return;
+		}
+		if (message?.role !== "user") return;
+		// The prompt that started the run was reported already. The others
+		// were typed while it ran, or are messages delivered meanwhile: they
+		// show only now, when the run takes them.
+		if (prompted) {
+			prompted = false;
+			return;
+		}
+		inject(await report("UserPromptSubmit", { ...session(ctx), prompt: textOf(message) }));
+	});
+
+	pi.on("tool_execution_start", (event) => {
+		if (event.parentToolCallId) return;
+		calls.set(event.toolCallId, { name: event.toolName, input: event.args ?? {} });
+	});
+
+	pi.on("tool_call", (event) => {
+		// A tool's own calls (`ctx.executeTool`) are part of it.
+		if (event.parentToolCallId) return;
+		const call = calls.get(event.toolCallId);
+		if (!call) return;
+		call.input = event.input ?? call.input;
+		call.gated = true;
+		gating = event.toolCallId;
+	});
+
+	pi.on("tool_result", (event) => {
+		const call = calls.get(event.toolCallId);
+		if (call) call.ran = true;
 	});
 
 	pi.on("tool_execution_end", async (event, ctx) => {
-		// A subagent's tool: its calls are not the agent's.
 		if (event.parentToolCallId) return;
-		const context = await report("PostToolUse", {
-			...session(ctx),
-			tool_name: event.toolName,
-			tool_input: event.args ?? {},
-		});
+		const call = calls.get(event.toolCallId);
+		calls.delete(event.toolCallId);
+		if (gating === event.toolCallId) gating = null;
+		const tool = { tool_name: event.toolName, tool_input: call?.input ?? {} };
+		// Refused before it ran: past tam's `tool_call`, another extension's
+		// blocked it (an interrupt ends calls the same way).
+		let aborted = false;
+		try {
+			aborted = ctx.signal?.aborted === true;
+		} catch {}
+		if (call?.gated && !call.ran && event.isError && !aborted) {
+			report("PermissionDenied", {
+				...session(ctx),
+				...tool,
+				reason: textOf(event.result),
+			});
+		}
+		const context = await report("PostToolUse", { ...session(ctx), ...tool, ...usage(ctx) });
 		// After a merge or split: what changed, read at the next step.
 		inject(context);
 	});
 
-	pi.on("agent_settled", async (_event, ctx) => {
-		// What this run's turns said; a run that committed none has no
-		// answer, never the previous run's (the branch still holds it).
-		const last = lastAssistant(ctx);
-		if (last?.stopReason === "error") {
+	pi.on("ui_prompt_start", (event, ctx) => {
+		if (dead) return;
+		// Another extension's dialog: about the tool call it gates, or a
+		// question of its own. A custom screen outside a tool call need
+		// not wait on the user (a picker, a viewer).
+		const call = gating ? calls.get(gating) : undefined;
+		if (!call && event.kind === "custom") return;
+		waiting = true;
+		report("PiDialogStart", {
+			...session(ctx),
+			kind: event.kind,
+			...(event.title ? { title: event.title } : {}),
+			...(call ? { tool_name: call.name, tool_input: call.input } : {}),
+		});
+	});
+
+	pi.on("ui_prompt_end", (_event, ctx) => {
+		if (!waiting || dead) return;
+		waiting = false;
+		let idle = false;
+		try {
+			idle = ctx.isIdle();
+		} catch {}
+		report("PiDialogEnd", { ...session(ctx), idle });
+	});
+
+	pi.on("agent_settled", async (event, ctx) => {
+		// What this run said: a run that committed no answer has none,
+		// never the previous run's; an interrupted one has none either.
+		const last = lastAssistant;
+		const text = replied;
+		lastAssistant = null;
+		replied = "";
+		prompted = false;
+		compacting = false;
+		if (event.aborted) {
+			await report("PiAborted", { ...session(ctx), ...usage(ctx) });
+		} else if (last?.stopReason === "error") {
 			await report("StopFailure", {
 				...session(ctx),
 				error: "error",
 				error_details: last.errorMessage ?? "",
 			});
 		} else {
-			await report("Stop", { ...session(ctx), last_assistant_message: replied });
+			await report("Stop", { ...session(ctx), last_assistant_message: text, ...usage(ctx) });
 		}
-		replied = "";
+		if (dead) return;
+		redeliver();
 		arm();
 	});
 }

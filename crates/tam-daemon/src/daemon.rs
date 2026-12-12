@@ -253,7 +253,8 @@ impl Daemon {
         clean_chats(&state, &mut autoclean).await;
 
         // The chats' titles before the first client asks.
-        refresh_chat_sessions(&state).await;
+        let mut session_reads = sessions::Reads::default();
+        refresh_chat_sessions(&state, &mut session_reads).await;
 
         // Create socket directory
         if let Some(parent) = self.socket_path.parent() {
@@ -304,6 +305,7 @@ impl Daemon {
         tokio::spawn(chat_session_loop(
             Arc::downgrade(&state),
             self.chat_sessions_every,
+            session_reads,
         ));
 
         // The activity log's old files, for a daemon up for days.
@@ -1542,7 +1544,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
         launch,
     } = spec;
 
-    let (label, chat, provider, current) = {
+    let (label, dir, chat, provider, current) = {
         let state = state.lock().await;
         let Some(owner) = state.ledger.owner(&member) else {
             return Response::Error {
@@ -1550,6 +1552,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
             };
         };
         let label = owner.label();
+        let dir = owner.dir().to_path_buf();
         let chat = match &owner {
             Owner::Chat(chat) => Some(chat.provider.clone()),
             Owner::Member(..) => None,
@@ -1567,7 +1570,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
             .or(chat.clone())
             .unwrap_or_else(tam_proto::default_provider);
         let current = state.ledger.current_session(&member, &provider);
-        (label, chat.is_some(), provider, current)
+        (label, dir, chat.is_some(), provider, current)
     };
 
     let agent = provider::resolve(&provider);
@@ -1586,7 +1589,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
         SessionChoice::Current => match current {
             Some(id) if agent.reports_sessions() => {
                 // Outside the lock: it reads the provider's files.
-                if !agent.session_exists(&id) {
+                if !agent.session_exists(&dir, &id) {
                     let hint = if chat {
                         ""
                     } else {
@@ -4025,7 +4028,10 @@ impl DaemonState {
         in_session: &ChatInSession,
     ) -> Option<PathBuf> {
         if let Some(transcript) = &in_session.transcript {
-            return transcript.is_file().then(|| transcript.clone());
+            // Relative to where the agent runs (pi's, with a relative
+            // `sessionDir`).
+            let transcript = dir.join(transcript);
+            return transcript.is_file().then_some(transcript);
         }
         sessions::session_file(provider, dir, in_session.session.as_deref()?)
     }
@@ -4069,7 +4075,11 @@ fn chat_session(read: Option<tam_proto::SessionInfo>) -> ChatSession {
 
 /// Holds the state only while it reads: a daemon shut down lets go of its
 /// ledger at once (a test starts the next one in the same process).
-async fn chat_session_loop(state: Weak<Mutex<DaemonState>>, every: Duration) {
+async fn chat_session_loop(
+    state: Weak<Mutex<DaemonState>>,
+    every: Duration,
+    mut reads: sessions::Reads,
+) {
     // The first pass ran before the daemon took clients.
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4081,13 +4091,14 @@ async fn chat_session_loop(state: Weak<Mutex<DaemonState>>, every: Duration) {
         if state.lock().await.shutdown {
             break;
         }
-        refresh_chat_sessions(&state).await;
+        refresh_chat_sessions(&state, &mut reads).await;
     }
 }
 
-/// Read again what the agents' files say of each open chat's session, and
-/// push `ChatUpdated` for each chat where it changed.
-async fn refresh_chat_sessions(state: &Arc<Mutex<DaemonState>>) {
+/// Read again what the agents' files say of each open chat's session (a
+/// file unchanged since `reads` read it is not), and push `ChatUpdated` for
+/// each chat where it changed.
+async fn refresh_chat_sessions(state: &Arc<Mutex<DaemonState>>, reads: &mut sessions::Reads) {
     // What to read comes from memory, under the lock; the files are found
     // and read without it.
     let chats: Vec<(ChatInfo, Option<ChatInSession>)> = {
@@ -4103,10 +4114,12 @@ async fn refresh_chat_sessions(state: &Arc<Mutex<DaemonState>>) {
             .collect()
     };
     if chats.is_empty() {
+        *reads = sessions::Reads::default();
         return;
     }
+    let mut taken = std::mem::take(reads);
     let read = tokio::task::spawn_blocking(move || {
-        chats
+        let read = chats
             .into_iter()
             .map(|(chat, in_session)| {
                 let file = in_session.as_ref().and_then(|in_session| {
@@ -4114,16 +4127,19 @@ async fn refresh_chat_sessions(state: &Arc<Mutex<DaemonState>>) {
                 });
                 let said = chat_session(
                     file.as_deref()
-                        .and_then(|file| sessions::read(&chat.provider, file)),
+                        .and_then(|file| taken.read(&chat.provider, file)),
                 );
                 (chat, in_session, said)
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        taken.pass_done();
+        (read, taken)
     })
     .await;
-    let Ok(read) = read else {
+    let Ok((read, taken)) = read else {
         return;
     };
+    *reads = taken;
     let mut state = state.lock().await;
     for (chat, in_session, said) in read {
         // Its agent went to another session meanwhile: the next pass reads it.

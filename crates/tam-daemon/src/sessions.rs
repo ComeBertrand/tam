@@ -24,22 +24,30 @@
 //! from the last 64 KiB, then the first 64 KiB. So does this module
 //! ([`WINDOW`]).
 //!
-//! pi's are read too, for its chats: `<pi dir>/sessions/<project>/<timestamp>_<id>.jsonl`,
-//! `<project>` the directory it ran in with `/`, `\` and `:` made `-` between
-//! `--` ([`pi_project_name`]), or one directory for every project when
-//! `$PI_CODING_AGENT_SESSION_DIR` is set. Its first line is the header (`id`,
-//! `cwd`); the lines read here are `{"type":"session_info","name":…}` (the
-//! name the user gave the session; pi generates no title) and its messages,
-//! the last `{"type":"message","message":{"role":"user",…}}` being the latest
-//! prompt. pi appends like Claude, so the same window is read.
+//! pi's are read too, for its agents and chats: `<timestamp>_<id>.jsonl` in
+//! the directory pi decides on at its start for the directory it runs in
+//! ([`PiEnv::sessions`]): by default `<pi dir>/sessions/<project>`,
+//! `<project>` the directory with `/`, `\` and `:` made `-` between `--`
+//! ([`pi_project_name`]), or one directory for every project that an
+//! environment variable or a setting names. A file's first line is the
+//! header (`id`, `cwd`: where it ran, which says whose it is); the lines
+//! read here are `{"type":"session_info","name":…}` (the name the user gave
+//! the session) and its `{"type":"message","message":{"role":"user",…}}`,
+//! the prompts, but those that are tam's deliveries
+//! ([`crate::inbox::is_delivery`]). pi generates no title: its own list
+//! shows the name, else the first prompt, and so does this module. pi
+//! appends like Claude, so the same window is read; the first prompt is
+//! looked for further from the start (`FIRST_PROMPT_SCAN`).
 //!
 //! Known limit, as for transcripts elsewhere in the daemon: the files are
-//! looked for under the daemon's own `HOME`/`CLAUDE_CONFIG_DIR`/`PI_CODING_AGENT_DIR`.
+//! looked for under the daemon's own `HOME`/`CLAUDE_CONFIG_DIR`/
+//! `PI_CODING_AGENT_DIR`/`PI_CODING_AGENT_SESSION_DIR`.
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use tam_proto::SessionInfo;
@@ -199,23 +207,154 @@ fn open_session(file: &Path) -> Option<(File, u64, u64)> {
 
 // --- pi ---
 
-/// pi's data directory: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
-pub fn pi_dir() -> Option<PathBuf> {
-    match std::env::var_os("PI_CODING_AGENT_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Some(PathBuf::from(dir)),
-        None => Some(
-            PathBuf::from(std::env::var_os("HOME")?)
-                .join(".pi")
-                .join("agent"),
-        ),
+/// What pi reads from its environment to find its files: the daemon's own
+/// (see the known limit above), or a test's.
+#[derive(Debug, Clone, Default)]
+pub struct PiEnv {
+    /// `$HOME`, for `~`.
+    home: Option<PathBuf>,
+    /// `$PI_CODING_AGENT_DIR`: pi's agent directory (settings, sessions).
+    agent_dir: Option<PathBuf>,
+    /// `$PI_CODING_AGENT_SESSION_DIR`: one directory for every project's
+    /// sessions.
+    session_dir: Option<PathBuf>,
+}
+
+impl PiEnv {
+    /// The daemon's (an empty variable is unset, as pi takes it).
+    pub fn from_process() -> Self {
+        let var = |name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            home: var("HOME"),
+            agent_dir: var("PI_CODING_AGENT_DIR"),
+            session_dir: var("PI_CODING_AGENT_SESSION_DIR"),
+        }
+    }
+
+    /// Where pi keeps the sessions it runs in `cwd`, as pi decides at its
+    /// start: `$PI_CODING_AGENT_SESSION_DIR`, else the `sessionDir` of the
+    /// project's settings (`<cwd>/.pi/settings.json`), else of pi's own
+    /// (`<agent dir>/settings.json`), else `<agent dir>/sessions/<project>`
+    /// ([`pi_project_name`]). `None` when that needs a home directory there
+    /// is none of. pi's `--session-dir` (in an agent's arguments) is not
+    /// looked at.
+    pub fn sessions(&self, cwd: &Path) -> Option<PiSessions> {
+        // pi works in `process.cwd()`: the directory, resolved.
+        let cwd = tam_worktree::worktree::resolve_path(cwd);
+        let agent_dir = match &self.agent_dir {
+            Some(dir) => self.path(dir, &cwd),
+            None => self
+                .home
+                .as_ref()
+                .map(|home| home.join(".pi").join("agent")),
+        };
+        let custom = match &self.session_dir {
+            Some(dir) => Some(dir.clone()),
+            // The project's setting wins, even an empty one (none, then),
+            // trusted or not: pi reads it for the sessions' directory
+            // before it asks about trust (`main.js`, 1.9.1).
+            None => pi_session_dir_setting(&cwd.join(".pi").join("settings.json"))
+                .or_else(|| pi_session_dir_setting(&agent_dir.as_ref()?.join("settings.json")))
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+        };
+        let dir = match custom {
+            Some(dir) => self.path(&dir, &cwd)?,
+            None => agent_dir?.join("sessions").join(pi_project_name(&cwd)),
+        };
+        Some(PiSessions { dir, cwd })
+    }
+
+    /// `path` as pi takes it: a leading `~` is the home directory, and a
+    /// relative path is relative to where pi runs (`cwd`), `..` taken as
+    /// written (Node's `path.resolve`). `None` for `~` without a home
+    /// directory.
+    fn path(&self, path: &Path, cwd: &Path) -> Option<PathBuf> {
+        let path = match path.strip_prefix("~") {
+            Ok(rest) => self.home.as_ref()?.join(rest),
+            Err(_) => path.to_path_buf(),
+        };
+        let mut resolved = PathBuf::new();
+        for part in cwd.join(path).components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                part => resolved.push(part),
+            }
+        }
+        Some(resolved)
     }
 }
 
-/// `$PI_CODING_AGENT_SESSION_DIR`: one directory for every project, when set.
-fn pi_session_dir() -> Option<PathBuf> {
-    std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+/// The `sessionDir` of pi's settings file `file`, as written (`~` and a
+/// relative path are the caller's), when it has one.
+fn pi_session_dir_setting(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let settings: serde_json::Value =
+        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
+    settings.get("sessionDir")?.as_str().map(str::to_string)
+}
+
+/// Where pi keeps the sessions it runs in `cwd`, under the daemon's
+/// environment (see [`PiEnv::sessions`]).
+pub fn pi_sessions(cwd: &Path) -> Option<PiSessions> {
+    PiEnv::from_process().sessions(cwd)
+}
+
+/// Where pi keeps the sessions it runs in a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiSessions {
+    /// The directory of their files: the project's own under pi's agent
+    /// directory, or one a setting or `$PI_CODING_AGENT_SESSION_DIR` names,
+    /// which every project shares.
+    pub dir: PathBuf,
+    /// Where they ran, resolved.
+    cwd: PathBuf,
+}
+
+impl PiSessions {
+    /// The sessions run there that have a title or a prompt, newest first:
+    /// what a chat can be made from.
+    pub fn history(&self) -> Vec<SessionInfo> {
+        newest_first(
+            jsonl_files(&self.dir)
+                .iter()
+                // The header first: a directory of every project's sessions
+                // holds many run elsewhere, not read further.
+                .filter(|file| {
+                    pi_header_of(file).is_some_and(|(_, cwd)| self.ran_here(cwd.as_deref()))
+                })
+                .filter_map(|file| pi_session(file))
+                .collect(),
+        )
+    }
+
+    /// The file of session `session` run there, when it is there: pi names
+    /// its files `<timestamp>_<session id>.jsonl`, and their header says
+    /// which session they hold and where it ran (given a file, pi works
+    /// there).
+    pub fn file(&self, session: &str) -> Option<PathBuf> {
+        if !valid_session(session) {
+            return None;
+        }
+        let suffix = format!("_{session}.jsonl");
+        jsonl_files(&self.dir).into_iter().find(|file| {
+            names_session(file, &suffix)
+                && pi_header_of(file)
+                    .is_some_and(|(id, cwd)| id == session && self.ran_here(cwd.as_deref()))
+        })
+    }
+
+    /// Whether a session whose header says `cwd` ran there.
+    fn ran_here(&self, cwd: Option<&Path>) -> bool {
+        cwd.is_some_and(|cwd| tam_worktree::worktree::same_path(cwd, &self.cwd))
+    }
 }
 
 /// How pi names the directory of the sessions run in `dir`: one leading
@@ -232,16 +371,6 @@ pub fn pi_project_name(dir: &Path) -> String {
         })
         .collect();
     format!("--{name}--")
-}
-
-/// The directory holding pi's sessions of `dir`: its project's, or the one
-/// `$PI_CODING_AGENT_SESSION_DIR` names (every project in it, a file's
-/// header saying where it ran).
-fn pi_project_dir(dir: &Path) -> Option<PathBuf> {
-    match pi_session_dir() {
-        Some(flat) => Some(flat),
-        None => Some(pi_dir()?.join("sessions").join(pi_project_name(dir))),
-    }
 }
 
 /// The header of pi's session file (its first line): the session's id and
@@ -271,84 +400,62 @@ fn pi_header_of(file: &Path) -> Option<(String, Option<PathBuf>)> {
     pi_header(&read_at(&mut f, 0, HEAD)?)
 }
 
-/// Whether pi ran the session in `file` in `dir`. `own`: the file is in
-/// `dir`'s own project directory (not the one every project is in), where
-/// every session ran in it.
-fn pi_ran_in(file: &Path, dir: &Path, own: bool) -> bool {
-    own || pi_header_of(file)
-        .and_then(|(_, cwd)| cwd)
-        .is_some_and(|cwd| tam_worktree::worktree::same_path(&cwd, dir))
-}
-
-/// Whether `project` is the directory pi keeps the sessions run in `dir` in.
-fn pi_owns(project: &Path, dir: &Path) -> bool {
-    project
-        .file_name()
-        .is_some_and(|name| name == pi_project_name(dir).as_str())
-}
-
-/// What pi's file of a session says of it: the name the user gave it
-/// (`/name`; pi generates no title), the latest prompt typed, and when it
-/// was last written. `None` when it cannot be read.
+/// What pi's file of a session says of it: its title, as pi's own session
+/// list shows it (the name the user gave it, `/name`, else its first
+/// prompt: pi generates no title), the latest prompt typed, and when it was
+/// last written. `None` when it cannot be read.
 pub fn pi_session(file: &Path) -> Option<SessionInfo> {
     let (mut f, len, modified_at) = open_session(file)?;
-    let (id, _cwd) = pi_header(&read_at(&mut f, 0, HEAD.min(len))?)?;
+    let (id, _) = pi_header(&read_at(&mut f, 0, HEAD.min(len))?)?;
     // pi appends, so the end holds the latest name and prompt; a name set
     // long ago (or a turn that wrote more than a window) may be only at the
     // start.
     let start = len.saturating_sub(WINDOW);
     let mut found = PiFound::default();
     found.scan(&read_at(&mut f, start, len - start)?, start > 0);
-    if start > 0 && !found.complete() {
-        let mut earlier = PiFound::default();
-        earlier.scan(&read_at(&mut f, 0, WINDOW)?, false);
-        found.fill_from(earlier);
+    if start > 0 {
+        // The end's first prompt is not the session's.
+        found.first = None;
+        if !found.complete() {
+            let mut earlier = PiFound::default();
+            earlier.scan(&read_at(&mut f, 0, WINDOW)?, false);
+            found.fill_from(earlier);
+        }
+        // Past the start's window (a long line before it).
+        if found.title().is_none() && found.first.is_none() {
+            found.first = pi_first_prompt(&mut f);
+        }
     }
     Some(SessionInfo {
         id,
-        title: found.title.as_deref().and_then(clean),
+        title: found.title(),
         last_prompt: found.prompt.as_deref().and_then(clean),
         modified_at,
     })
 }
 
-/// pi's sessions of `dir` that have a name or a prompt, newest first: what
-/// a chat can be made from.
-pub fn pi_history(dir: &Path) -> Vec<SessionInfo> {
-    pi_project_dir(dir)
-        .map(|project| pi_history_of(&project, dir))
-        .unwrap_or_default()
-}
+/// How far into pi's file its first prompt is looked for: a line before it
+/// (a long system prompt, files attached to it) can be longer than a
+/// window.
+const FIRST_PROMPT_SCAN: u64 = 4 * 1024 * 1024;
 
-/// [`pi_history`] of `project` (pi's directory for `dir`, or the one
-/// holding every project: a file's header then says where it ran).
-fn pi_history_of(project: &Path, dir: &Path) -> Vec<SessionInfo> {
-    let own = pi_owns(project, dir);
-    newest_first(
-        jsonl_files(project)
-            .iter()
-            .filter(|file| pi_ran_in(file, dir, own))
-            .filter_map(|file| pi_session(file))
-            .collect(),
-    )
-}
-
-/// The file of pi's session `session` run in `dir`, when it is there: pi
-/// names its files `<timestamp>_<session id>.jsonl`.
-pub fn pi_session_file(dir: &Path, session: &str) -> Option<PathBuf> {
-    pi_session_file_of(&pi_project_dir(dir)?, dir, session)
-}
-
-/// [`pi_session_file`] in `project`.
-fn pi_session_file_of(project: &Path, dir: &Path, session: &str) -> Option<PathBuf> {
-    if !valid_session(session) {
-        return None;
+/// The first prompt typed in pi's file, line by line from its start, in its
+/// first [`FIRST_PROMPT_SCAN`] bytes.
+fn pi_first_prompt(f: &mut File) -> Option<String> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut lines = BufReader::new(f.take(FIRST_PROMPT_SCAN));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if lines.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        let mut found = PiFound::default();
+        found.scan(&line, false);
+        if found.first.is_some() {
+            return found.first;
+        }
     }
-    let suffix = format!("_{session}.jsonl");
-    let own = pi_owns(project, dir);
-    jsonl_files(project)
-        .into_iter()
-        .find(|file| names_session(file, &suffix) && pi_ran_in(file, dir, own))
 }
 
 /// Whether `file` is the file of the session whose file name ends `suffix`
@@ -356,21 +463,6 @@ fn pi_session_file_of(project: &Path, dir: &Path, session: &str) -> Option<PathB
 fn names_session(file: &Path, suffix: &str) -> bool {
     file.file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
-}
-
-/// Whether `dir` (a project's, or the one every project is in) holds pi's
-/// session `session`.
-fn dir_holds_session(dir: &Path, session: &str) -> bool {
-    if !valid_session(session) {
-        return false;
-    }
-    let suffix = format!("_{session}.jsonl");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries
-        .filter_map(|e| e.ok())
-        .any(|file| names_session(&file.path(), &suffix))
 }
 
 /// Whether `claude` holds a transcript of session `session`, in any of its
@@ -397,34 +489,18 @@ pub fn claude_session_anywhere(session: &str) -> bool {
     }
 }
 
-/// Whether pi has session `session` anywhere tam looks: in its project's
-/// directory, or in the one every project is in. `true` when pi's
-/// directory is unknown (nothing to look in).
-pub fn pi_session_anywhere(session: &str) -> bool {
-    match pi_session_dir() {
-        Some(flat) => dir_holds_session(&flat, session),
-        None => match pi_dir() {
-            Some(pi) => {
-                let Ok(projects) = std::fs::read_dir(pi.join("sessions")) else {
-                    return false;
-                };
-                projects.filter_map(|e| e.ok()).any(|project| {
-                    project.path().is_dir() && dir_holds_session(&project.path(), session)
-                })
-            }
-            None => true,
-        },
-    }
-}
-
 /// What pi's lines say of a session (see [`pi_session`]): the latest
-/// `session_info` and the last user message.
+/// `session_info`, and the first and the last prompts typed (user messages
+/// but tam's deliveries: [`crate::inbox::is_delivery`]).
 #[derive(Default)]
 struct PiFound {
-    title: Option<String>,
+    name: Option<String>,
     /// Whether a `session_info` was seen: a name taken back is not one an
     /// earlier line gives again.
     named: bool,
+    /// The first prompt in what was read: the session's first only when
+    /// that started at the file's start.
+    first: Option<String>,
     prompt: Option<String>,
 }
 
@@ -465,7 +541,7 @@ impl PiFound {
             match line.kind.as_str() {
                 "session_info" => {
                     self.named = true;
-                    self.title = line.name;
+                    self.name = line.name;
                 }
                 "message" => {
                     let Some(message) = line.message else {
@@ -474,11 +550,16 @@ impl PiFound {
                     if message.role.as_deref() != Some("user") {
                         continue;
                     }
-                    if let Some(text) = message.content.as_ref().and_then(text_of) {
-                        if !text.trim().is_empty() {
-                            self.prompt = Some(text);
-                        }
+                    let Some(text) = message.content.as_ref().and_then(text_of) else {
+                        continue;
+                    };
+                    if text.trim().is_empty() || crate::inbox::is_delivery(&text) {
+                        continue;
                     }
+                    if self.first.is_none() {
+                        self.first = Some(text.clone());
+                    }
+                    self.prompt = Some(text);
                 }
                 _ => {}
             }
@@ -492,10 +573,19 @@ impl PiFound {
     /// Take from `earlier` (the start of the file) what this has not.
     fn fill_from(&mut self, earlier: PiFound) {
         if !self.named {
-            self.title = earlier.title;
+            self.name = earlier.name;
             self.named = earlier.named;
         }
+        self.first = earlier.first;
         self.prompt = self.prompt.take().or(earlier.prompt);
+    }
+
+    /// pi's own label for the session: its name, else its first prompt.
+    fn title(&self) -> Option<String> {
+        self.name
+            .as_deref()
+            .and_then(clean)
+            .or_else(|| self.first.as_deref().and_then(clean))
     }
 }
 
@@ -528,6 +618,49 @@ pub fn read(agent: &str, file: &Path) -> Option<SessionInfo> {
     }
 }
 
+/// What [`read`] gave for files read in passes (the chats' sessions, every
+/// 10s), each read again only once its modification time or size changed:
+/// an unnamed pi session with no prompt near its start is read up to
+/// `FIRST_PROMPT_SCAN` in. A pass keeps only the files it read.
+#[derive(Default)]
+pub struct Reads {
+    /// The files of this pass, then of the one before.
+    now: HashMap<PathBuf, (FileStamp, Option<SessionInfo>)>,
+    before: HashMap<PathBuf, (FileStamp, Option<SessionInfo>)>,
+}
+
+/// A file's modification time and size.
+type FileStamp = (SystemTime, u64);
+
+impl Reads {
+    /// [`read`], unless the file was read unchanged in this pass or the one
+    /// before.
+    pub fn read(&mut self, agent: &str, file: &Path) -> Option<SessionInfo> {
+        // Taken before the read: what is appended meanwhile is read next
+        // time.
+        let stamp = std::fs::metadata(file)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())))?;
+        let kept = self
+            .now
+            .get(file)
+            .cloned()
+            .or_else(|| self.before.remove(file));
+        let session = match kept {
+            Some((seen, session)) if seen == stamp => session,
+            _ => read(agent, file),
+        };
+        self.now
+            .insert(file.to_path_buf(), (stamp, session.clone()));
+        session
+    }
+
+    /// End a pass: the files it did not read are forgotten.
+    pub fn pass_done(&mut self) {
+        self.before = std::mem::take(&mut self.now);
+    }
+}
+
 /// The sessions of `agent` run in `dir` (a repository's main checkout) that
 /// have a title or a prompt, newest first: what a chat can be made from.
 /// None for an agent whose files tam does not read.
@@ -536,7 +669,9 @@ pub fn history(agent: &str, dir: &Path) -> Vec<SessionInfo> {
         "claude" => claude_dir()
             .map(|claude| claude_history(&claude, dir))
             .unwrap_or_default(),
-        "pi" => pi_history(dir),
+        "pi" => pi_sessions(dir)
+            .map(|sessions| sessions.history())
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -549,7 +684,18 @@ pub fn session_file(agent: &str, dir: &Path, session: &str) -> Option<PathBuf> {
             let claude = claude_dir()?;
             claude_session_file(&claude, dir, session).filter(|file| file.is_file())
         }
-        "pi" => pi_session_file(dir, session),
+        "pi" => pi_sessions(dir)?.file(session),
+        _ => None,
+    }
+}
+
+/// The directory where `agent` keeps the sessions run in `dir`, to say
+/// where a session was looked for. `None` when it is unknown (no home
+/// directory), or for an agent whose files tam does not read.
+pub fn sessions_dir(agent: &str, dir: &Path) -> Option<PathBuf> {
+    match agent {
+        "claude" => Some(project_dir(&claude_dir()?, dir)),
+        "pi" => Some(pi_sessions(dir)?.dir),
         _ => None,
     }
 }
@@ -1040,6 +1186,50 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_read_again_only_once_it_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/src/app");
+        let file = pi_file(
+            tmp.path(),
+            PI_ID,
+            &[pi_header_line(PI_ID, cwd), pi_user("first prompt")],
+        );
+        let title = |reads: &mut Reads| reads.read("pi", &file).and_then(|s| s.title);
+        let mut reads = Reads::default();
+        assert_eq!(title(&mut reads).as_deref(), Some("first prompt"));
+        reads.pass_done();
+
+        // Other text of the same size, its time put back: not read again.
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        write(
+            &file,
+            &[pi_header_line(PI_ID, cwd), pi_user("other prompt")],
+        );
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(title(&mut reads).as_deref(), Some("first prompt"));
+        reads.pass_done();
+        // Grown: read again.
+        write(
+            &file,
+            &[pi_header_line(PI_ID, cwd), pi_user("a longer prompt")],
+        );
+        assert_eq!(title(&mut reads).as_deref(), Some("a longer prompt"));
+        reads.pass_done();
+
+        // A pass that did not read it forgets it.
+        reads.pass_done();
+        assert!(reads.now.is_empty() && reads.before.is_empty());
+        // Gone: nothing.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(title(&mut reads), None);
+    }
+
+    #[test]
     fn pi_project_names_are_pis() {
         assert_eq!(
             pi_project_name(Path::new("/home/user/Workspace/tam")),
@@ -1124,6 +1314,87 @@ mod tests {
     }
 
     #[test]
+    fn pi_titles_are_the_name_else_the_first_prompt_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/src/app");
+        let delivery =
+            "Message msg-1a2b3c4d from api:\ntests pass\nTo reply, run: tam msg api \"<reply>\"";
+        // No name: the first prompt typed, tam's deliveries left out of
+        // both.
+        let file = pi_file(
+            tmp.path(),
+            PI_ID,
+            &[
+                pi_header_line(PI_ID, cwd),
+                pi_user(delivery),
+                pi_user("why is the\npool leaking?"),
+                pi_assistant("a cursor"),
+                pi_user("and the tests"),
+                pi_user_blocks(delivery),
+            ],
+        );
+        let session = pi_session(&file).unwrap();
+        assert_eq!(session.title.as_deref(), Some("why is the pool leaking?"));
+        assert_eq!(session.last_prompt.as_deref(), Some("and the tests"));
+
+        // A name taken back: the first prompt again, as pi shows it.
+        let file = pi_file(
+            tmp.path(),
+            "1a2b3c4d-0000-4000-8000-000000000002",
+            &[
+                pi_header_line("1a2b3c4d-0000-4000-8000-000000000002", cwd),
+                pi_user("first"),
+                pi_name("named"),
+                pi_nameless(),
+            ],
+        );
+        assert_eq!(pi_session(&file).unwrap().title.as_deref(), Some("first"));
+        // Only deliveries: nothing typed.
+        let file = pi_file(
+            tmp.path(),
+            "1a2b3c4d-0000-4000-8000-000000000003",
+            &[
+                pi_header_line("1a2b3c4d-0000-4000-8000-000000000003", cwd),
+                pi_user(delivery),
+            ],
+        );
+        let session = pi_session(&file).unwrap();
+        assert_eq!((session.title, session.last_prompt), (None, None));
+    }
+
+    #[test]
+    fn pi_finds_a_first_prompt_past_a_long_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/src/app");
+        // A line longer than a window before the first prompt, then more
+        // than a window of turns.
+        let long = serde_json::json!({"type": "custom_message", "customType": "x",
+                                      "content": "y".repeat(2 * WINDOW as usize)})
+        .to_string();
+        let mut lines = vec![pi_header_line(PI_ID, cwd), long, pi_user("the first")];
+        for i in 0..1000 {
+            lines.push(pi_assistant(&format!("line {i} {}", "x".repeat(80))));
+        }
+        lines.push(pi_user("the last"));
+        let file = pi_file(tmp.path(), PI_ID, &lines);
+        let session = pi_session(&file).unwrap();
+        assert_eq!(session.title.as_deref(), Some("the first"));
+        assert_eq!(session.last_prompt.as_deref(), Some("the last"));
+        // Past the scan's end: the last prompt (the end's), no title.
+        let lines = [
+            pi_header_line(PI_ID, cwd),
+            serde_json::json!({"type": "custom_message",
+                               "content": "y".repeat(FIRST_PROMPT_SCAN as usize)})
+            .to_string(),
+            pi_user("too far"),
+        ];
+        let file = pi_file(tmp.path(), PI_ID, &lines);
+        let session = pi_session(&file).unwrap();
+        assert_eq!(session.title, None);
+        assert_eq!(session.last_prompt.as_deref(), Some("too far"));
+    }
+
+    #[test]
     fn claude_sessions_are_found_in_any_project() {
         let tmp = tempfile::tempdir().unwrap();
         let claude = tmp.path();
@@ -1140,30 +1411,21 @@ mod tests {
         assert!(!claude_has_session(claude, "../projects/-w-app-feat/s1"));
     }
 
-    #[test]
-    fn pi_sessions_are_found_by_id() {
-        let tmp = tempfile::tempdir().unwrap();
-        let id = "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c";
-        pi_file(tmp.path(), id, &[pi_header_line(id, Path::new("/src/app"))]);
-        assert!(dir_holds_session(tmp.path(), id));
-        assert!(!dir_holds_session(
-            tmp.path(),
-            "11111111-2222-3333-4444-555555555555"
-        ));
-        // Nothing that could leave the directory.
-        for bad in ["", "..", "a/b", "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c/../x"] {
-            assert!(!dir_holds_session(tmp.path(), bad), "{bad}");
+    /// `PiSessions` of `cwd` in `dir`.
+    fn pi_in(dir: &Path, cwd: &Path) -> PiSessions {
+        PiSessions {
+            dir: dir.to_path_buf(),
+            cwd: cwd.to_path_buf(),
         }
-        assert!(!dir_holds_session(&tmp.path().join("nope"), id));
     }
 
     #[test]
     fn pi_history_and_session_files_are_found() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = Path::new("/src/app");
-        let project = tmp.path().join(pi_project_name(cwd));
+        let project = pi_in(&tmp.path().join(pi_project_name(cwd)), cwd);
         let named = pi_file(
-            &project,
+            &project.dir,
             "1a2b3c4d-0000-4000-8000-000000000001",
             &[
                 pi_header_line("1a2b3c4d-0000-4000-8000-000000000001", cwd),
@@ -1172,7 +1434,7 @@ mod tests {
             ],
         );
         let asked = pi_file(
-            &project,
+            &project.dir,
             "1a2b3c4d-0000-4000-8000-000000000002",
             &[
                 pi_header_line("1a2b3c4d-0000-4000-8000-000000000002", cwd),
@@ -1181,17 +1443,35 @@ mod tests {
         );
         // A session nobody typed in says nothing worth listing.
         pi_file(
-            &project,
+            &project.dir,
             "1a2b3c4d-0000-4000-8000-000000000003",
             &[
                 pi_header_line("1a2b3c4d-0000-4000-8000-000000000003", cwd),
                 pi_assistant("nothing asked"),
             ],
         );
+        // One whose header says it ran elsewhere (another path pi names the
+        // same, `/src-app`), and one whose header is another session's.
+        pi_file(
+            &project.dir,
+            "1a2b3c4d-0000-4000-8000-000000000006",
+            &[
+                pi_header_line(
+                    "1a2b3c4d-0000-4000-8000-000000000006",
+                    Path::new("/src-app"),
+                ),
+                pi_user("not here"),
+            ],
+        );
+        pi_file(
+            &project.dir,
+            "1a2b3c4d-0000-4000-8000-000000000007",
+            &[pi_header_line("1a2b3c4d-0000-4000-8000-000000000001", cwd)],
+        );
         set_mtime(&named, 2_000);
         set_mtime(&asked, 3_000);
 
-        let history = pi_history_of(&project, cwd);
+        let history = project.history();
         let ids: Vec<&str> = history.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1203,23 +1483,32 @@ mod tests {
         assert_eq!(history[0].last_prompt.as_deref(), Some("just a question"));
         assert_eq!(history[1].title.as_deref(), Some("pool"));
 
-        // By id: the file, and nothing for an id no file has, nor for a path.
-        let found =
-            pi_session_file_of(&project, cwd, "1a2b3c4d-0000-4000-8000-000000000002").unwrap();
-        assert_eq!(found, asked);
+        // By id: the file, and nothing for an id no file has, nor for a
+        // path, nor for a file that ran elsewhere or holds another session.
         assert_eq!(
-            pi_session_file_of(&project, cwd, "11111111-2222-3333-4444-555555555555"),
+            project.file("1a2b3c4d-0000-4000-8000-000000000002"),
+            Some(asked)
+        );
+        for missing in [
+            "11111111-2222-3333-4444-555555555555",
+            "1a2b3c4d-0000-4000-8000-000000000006",
+            "1a2b3c4d-0000-4000-8000-000000000007",
+            "",
+            "..",
+            "a/b",
+            "1a2b3c4d-0000-4000-8000-000000000002/../x",
+        ] {
+            assert_eq!(project.file(missing), None, "{missing}");
+        }
+        assert_eq!(
+            pi_in(&tmp.path().join("nope"), cwd).file("1a2b3c4d-0000-4000-8000-000000000002"),
             None
         );
-        for bad in ["", "..", "a/b"] {
-            assert_eq!(pi_session_file_of(&project, cwd, bad), None, "{bad}");
-        }
 
         // The one directory every project is in: only its own sessions.
-        let flat = tmp.path().join("flat");
-        std::fs::create_dir_all(&flat).unwrap();
+        let flat = pi_in(&tmp.path().join("flat"), cwd);
         let elsewhere = pi_file(
-            &flat,
+            &flat.dir,
             "1a2b3c4d-0000-4000-8000-000000000004",
             &[
                 pi_header_line(
@@ -1230,7 +1519,7 @@ mod tests {
             ],
         );
         let mine = pi_file(
-            &flat,
+            &flat.dir,
             "1a2b3c4d-0000-4000-8000-000000000005",
             &[
                 pi_header_line("1a2b3c4d-0000-4000-8000-000000000005", cwd),
@@ -1239,12 +1528,122 @@ mod tests {
         );
         set_mtime(&elsewhere, 1_000);
         set_mtime(&mine, 2_000);
-        let history = pi_history_of(&flat, cwd);
+        let history = flat.history();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, "1a2b3c4d-0000-4000-8000-000000000005");
+        assert_eq!(flat.file("1a2b3c4d-0000-4000-8000-000000000004"), None);
         assert_eq!(
-            pi_session_file_of(&flat, cwd, "1a2b3c4d-0000-4000-8000-000000000004"),
-            None
+            flat.file("1a2b3c4d-0000-4000-8000-000000000005"),
+            Some(mine)
         );
+    }
+
+    /// A `PiEnv` with `HOME` at `home` and nothing else set.
+    fn pi_env(home: &Path) -> PiEnv {
+        PiEnv {
+            home: Some(home.to_path_buf()),
+            ..PiEnv::default()
+        }
+    }
+
+    fn settings(file: &Path, json: &str) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, json).unwrap();
+    }
+
+    #[test]
+    fn pi_keeps_sessions_where_its_environment_and_settings_say() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let cwd = root.join("src").join("app");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let project = pi_project_name(&cwd);
+        let dir = |env: &PiEnv| env.sessions(&cwd).unwrap().dir;
+
+        // By default, the project's directory under `~/.pi/agent`.
+        let env = pi_env(&home);
+        assert_eq!(dir(&env), home.join(".pi/agent/sessions").join(&project));
+        assert_eq!(env.sessions(&cwd).unwrap().cwd, cwd);
+        // `$PI_CODING_AGENT_DIR`, `~` expanded.
+        let env = PiEnv {
+            agent_dir: Some("~/pi".into()),
+            ..pi_env(&home)
+        };
+        assert_eq!(dir(&env), home.join("pi/sessions").join(&project));
+
+        // pi's own settings, then the project's, which win.
+        settings(
+            &home.join("pi/settings.json"),
+            r#"{"theme": "dark", "sessionDir": "~/all-sessions"}"#,
+        );
+        assert_eq!(dir(&env), home.join("all-sessions"));
+        settings(
+            &cwd.join(".pi/settings.json"),
+            "\u{feff}{\"sessionDir\": \"/var/pi\"}",
+        );
+        assert_eq!(dir(&env), Path::new("/var/pi"));
+        // Relative: to where pi runs.
+        settings(
+            &cwd.join(".pi/settings.json"),
+            r#"{"sessionDir": "my-sessions"}"#,
+        );
+        assert_eq!(dir(&env), cwd.join("my-sessions"));
+        settings(
+            &cwd.join(".pi/settings.json"),
+            r#"{"sessionDir": "../shared/./s"}"#,
+        );
+        assert_eq!(dir(&env), root.join("src/shared/s"));
+        // An empty one is none, even over pi's own; one that does not parse
+        // is not there.
+        settings(&cwd.join(".pi/settings.json"), r#"{"sessionDir": ""}"#);
+        assert_eq!(dir(&env), home.join("pi/sessions").join(&project));
+        settings(&cwd.join(".pi/settings.json"), r#"{"sessionDir": "#);
+        assert_eq!(dir(&env), home.join("all-sessions"));
+
+        // `$PI_CODING_AGENT_SESSION_DIR` above all, `~` expanded.
+        let env = PiEnv {
+            session_dir: Some("~/env-sessions".into()),
+            ..env
+        };
+        assert_eq!(dir(&env), home.join("env-sessions"));
+
+        // No home directory: `~` cannot be found, nor pi's default.
+        let lost = PiEnv::default();
+        assert_eq!(lost.sessions(&cwd), None);
+        let lost = PiEnv {
+            session_dir: Some("/var/pi".into()),
+            ..PiEnv::default()
+        };
+        assert_eq!(dir(&lost), Path::new("/var/pi"));
+    }
+
+    #[test]
+    fn pi_sessions_are_those_of_the_resolved_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real = root.join("real").join("app");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        let through = link.join("app");
+        let env = pi_env(&root.join("home"));
+
+        // pi runs in the resolved path, and names its project after it.
+        let sessions = env.sessions(&through).unwrap();
+        assert_eq!(sessions.cwd, real);
+        assert_eq!(
+            sessions.dir,
+            root.join("home/.pi/agent/sessions")
+                .join(pi_project_name(&real))
+        );
+        // Its header has the resolved path too: found through the link.
+        let file = pi_file(
+            &sessions.dir,
+            PI_ID,
+            &[pi_header_line(PI_ID, &real), pi_user("hello")],
+        );
+        assert_eq!(env.sessions(&through).unwrap().file(PI_ID), Some(file));
+        assert_eq!(env.sessions(&through).unwrap().history().len(), 1);
     }
 }

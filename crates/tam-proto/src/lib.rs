@@ -355,13 +355,14 @@ pub struct ChatInfo {
     /// Number of agent runs started for it.
     #[serde(default)]
     pub run_count: usize,
-    /// The title of its session in Claude: the name the user gave it there
-    /// (`/rename`), else the one Claude generated. Read from Claude's files
-    /// (the daemon reads them again every 10s), never recorded; `None`
-    /// until its session has one.
+    /// The title of its session: in Claude the name the user gave it
+    /// (`/rename`), else the one Claude generated; in pi the name the user
+    /// gave it (`/name`), else its first prompt. Read from its agent's
+    /// files (the daemon reads them again every 10s), never recorded;
+    /// `None` until its session has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// The latest prompt typed in its session, from Claude's files (one
+    /// The latest prompt typed in its session, from its agent's files (one
     /// line, 200 characters at most).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt: Option<String>,
@@ -384,8 +385,9 @@ impl ChatInfo {
 pub struct SessionInfo {
     /// The agent's session id (`CreateChat::session`).
     pub id: String,
-    /// The name the user gave it (`/rename` in Claude or pi), else the
-    /// title Claude generated (pi generates none).
+    /// In Claude the name the user gave it (`/rename`), else the title
+    /// Claude generated; in pi the name the user gave it (`/name`), else
+    /// its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The latest prompt typed in it (one line, 200 characters at most).

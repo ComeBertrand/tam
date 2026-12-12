@@ -489,9 +489,9 @@ pub struct PsChat {
     /// How tam shows it (its name, else `title`, else its id): not always
     /// a name tam takes back.
     pub label: String,
-    /// The name of its session (the user's `/rename` in Claude or pi, else
-    /// the title Claude generated; `null` when it has none), from the
-    /// files of its agent.
+    /// The name of its session: in Claude the user's `/rename`, else the
+    /// title Claude generated; in pi the user's `/name`, else its first
+    /// prompt; `null` when it has none. From the files of its agent.
     pub title: Option<String>,
     /// The latest prompt in its session, from the files of its agent.
     pub last_prompt: Option<String>,

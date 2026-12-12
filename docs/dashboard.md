@@ -39,7 +39,7 @@ Tasks are grouped by repository (a task in several under one header naming them,
 
 ### Chats in the list
 
-Chats come first, in a section of their own, in the order they were made, whatever their repository: the same row as a task's (status, time in it, name, context), the chat's repository where a task has its branch. A chat shows the name you gave it, else the name of its session (Claude's title, or the `/name` you gave it in pi; its id until it has one). `◔` after the name (the name dimmed) means its last day before autoclean closes it, `∞` that it is kept.
+Chats come first, in a section of their own, in the order they were made, whatever their repository: the same row as a task's (status, time in it, name, context), the chat's repository where a task has its branch. A chat shows the name you gave it, else the name of its session (Claude's title, or in pi the `/name` you gave it, else its first prompt; its id until it has one). `◔` after the name (the name dimmed) means its last day before autoclean closes it, `∞` that it is kept.
 
 ### Shells in the list
 

@@ -217,8 +217,11 @@ adopt). `tam-cli` depends on all three.
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
   `$XDG_DATA_HOME/tam/agents/pi.js` (again only when what it would hold
-  changed) and passes `pi --extension <file>`, then `--session <id>`, the
-  client's `args` and `-- <prompt>` (a prompt may begin with `-`). The extension runs `tam
+  changed) and passes `pi --extension <file>`, then `--session <file>` (the
+  session's file, found where pi keeps it, else its id: given an id, pi
+  looks in every project and asks on the terminal, before any extension
+  loads, whether to fork one it finds in another), the client's `args` and
+  `-- <prompt>` (a prompt may begin with `-`). The extension runs `tam
   hook-notify` with Claude's payload shapes, so `PiProvider::handle_hook`
   is `claude_handle_hook`: `session_start` (`SessionStart`, with pi's
   reason as Claude's `source`), `before_agent_start` with `messageType
@@ -238,9 +241,9 @@ adopt). `tam-cli` depends on all three.
   the daemon answers `UserPromptSubmit` (a merge note), in one hidden
   message; a session start while a run goes (a prompt on the command line)
   injects it instead. Sessions: `reports_sessions` and `can_resume` are
-  true; `session_exists` asks `sessions::pi_session_anywhere` (the one
-  reader of pi's directories: `PI_CODING_AGENT_SESSION_DIR`, else the
-  project directories under `sessions` in `PI_CODING_AGENT_DIR`/`~/.pi/agent`).
+  true; `session_exists(dir, id)` (the agent's directory: pi's sessions are
+  per directory) and `build_command` ask `sessions::pi_sessions(dir)` (the
+  one reader of pi's directories, see Chats) for the file.
   No `TaskAccess` (`grants_access` is
   Claude's: pi cannot deny edits), no `context_usage` (pi's session file has
   the tokens, not the model's limit), no answers (`answer.rs` is Claude's
@@ -636,7 +639,9 @@ adopt). `tam-cli` depends on all three.
   else idle; time in state, else since its last turn (`Chat::last`); its
   label (dimmed when neither named nor titled: its id); its repository
   (dim) where a task has its branch, `chat` there attention first (the
-  repository in REPO); context; what it waits on, else its last prompt.
+  repository in REPO); context; what it waits on, else its last prompt
+  (`Chat::last_prompt`: none when its label is that text, an unnamed pi
+  session's title being its first prompt; the pane's triage too).
   After the name, one cell: `◔` (warn, the name dimmed) in its last day
   (`chat::Closes::last_day`: less than a day before autoclean, or due), `∞`
   (dim) when kept; `table::chat_name` cuts the name before it, never the
@@ -947,17 +952,27 @@ adopt). `tam-cli` depends on all three.
   own list, and Claude writes these lines again every 32 KiB): the latest
   `custom-title` (the user's `/rename`; an empty one takes it back), else
   the latest `ai-title`; the latest `last-prompt`; the file's mtime. pi's
-  are `<pi dir>/sessions/<project>/<timestamp>_<id>.jsonl`, the project
-  named by `pi_project_name` (one leading separator dropped, `/`, `\` and
-  `:` a `-`, between `--`), or every project in
-  `$PI_CODING_AGENT_SESSION_DIR` (a file's header `cwd` then says where it
-  ran); the first line is the header (`id`, `cwd`), the lines read the
-  latest `{"type":"session_info","name":…}` (the user's `/name`; pi
-  generates no title) and the last user `message` (a string or text blocks
-  joined), in the same `WINDOW` from the end, then the start. `read`,
-  `history`, `session_file` take the agent; `claude_session`,
-  `claude_history`, `claude_session_file` and `pi_session`, `pi_history`,
-  `pi_session_file` are the readers.
+  are `<timestamp>_<id>.jsonl` where pi decides at its start for the
+  directory it runs in, resolved (`process.cwd()`): `PiEnv::sessions`
+  (`sessions::pi_sessions` with the daemon's environment) takes
+  `$PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in
+  `<dir>/.pi/settings.json`, else in `<agent dir>/settings.json`, else
+  `<agent dir>/sessions/<project>` (`pi_project_name`: one leading separator
+  dropped, `/`, `\` and `:` a `-`, between `--`); the agent dir is
+  `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`; `~` expanded, a relative path
+  joined to the directory, `..` lexically, as pi does. A custom directory
+  is every project's: a session is one whose header (the first line: `id`,
+  `cwd`) says it ran in that directory, wherever it is
+  (`PiSessions::file`, `history`). The lines read the
+  latest `{"type":"session_info","name":…}` (the user's `/name`) and the
+  first and last user `message` (a string or text blocks joined) but tam's
+  deliveries (`inbox::is_delivery`, the shape `format_message` writes), in
+  the same `WINDOW` from the end, then the start, the first further
+  (`FIRST_PROMPT_SCAN`); the title is pi's own label, the name else the
+  first prompt (pi generates no title). `read`,
+  `history`, `session_file`, `sessions_dir` (where it looks, for errors)
+  take the agent; `claude_session`, `claude_history`,
+  `claude_session_file` and `pi_session`, `PiSessions` are the readers.
   `ChatInfo::title`/`last_prompt` are those of the session the chat is in:
   `DaemonState::chat_in_session` says which, from memory (its agent's hooks'
   transcript, and its open run's session, its hooks' session, else the
@@ -967,14 +982,18 @@ adopt). `tam-cli` depends on all three.
   memory
   (`Ledger::set_chat_session`, never written), read off the lock on start
   before the socket is bound, then every 10s (`CHAT_SESSION_INTERVAL`,
-  `Daemon::chat_sessions_every` in tests), `ChatUpdated` when they change.
+  `Daemon::chat_sessions_every` in tests), `ChatUpdated` when they change;
+  a file whose mtime and size are those of the last pass is not read
+  again (`sessions::Reads`, the loop's own: a pass keeps the files it
+  read).
   `ChatHistory { dir, provider }` (a main checkout; the configured agent's
   sessions, Claude's when a client names none) replies `Sessions`
   (`SessionInfo`: id, title, last prompt, `modified_at`), newest first,
   without the sessions with neither title nor prompt and those a chat holds
-  (its `session`, and the one its agent is in). Context use reads a chat's
-  transcript from `chat_transcript` (the chat's provider's files), never
-  guesses it (several sessions share its directory). Known limit: under the
+  (its `session`, and the one its agent is in). Context use reads the
+  transcript of the session a chat is in (`chat_in_session`, then
+  `chat_session_file`: the chat's provider's files), never guesses it
+  (several sessions share its directory). Known limit: under the
   daemon's `HOME`/`CLAUDE_CONFIG_DIR`/`PI_CODING_AGENT_DIR`.
   The dashboard: see Chats in the dashboard.
   CLI (#66, `tam-cli/src/chat.rs`): `tam chat [REPO]` (`repos::resolve`,
@@ -1226,8 +1245,14 @@ cargo test
   session, there at once after a restart) and `chat_pi.rs` (one test,
   `PI_CODING_AGENT_DIR` set and `CLAUDE_CONFIG_DIR` empty, pi's session
   files written by hand: the history of one agent or the other, a chat made
-  from a pi session with its name and last prompt, pi resuming it by id,
-  closed and made again, neither agent taking the other's sessions);
+  from a pi session with its name and last prompt, pi resuming it by its
+  file,
+  closed and made again, neither agent taking the other's sessions) and
+  `pi_sessions.rs` (one test, the same environment: a member's worktree
+  through a symlink resumed by its file, by id or current, an id not found
+  passed on, a current session whose file is gone refused; a repository
+  whose project settings name a relative `sessionDir`: its history, a
+  chat's title from its first prompt, its resume);
   `sessions.rs` unit tests write fixture lines by hand (never copied from
   real files), window and all, for Claude and pi.
   The CLI's `chat_commands.rs` (one test, the real `tam` with a fake

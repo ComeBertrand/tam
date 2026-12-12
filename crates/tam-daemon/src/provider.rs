@@ -119,9 +119,9 @@ pub trait Provider: Send + Sync {
         false
     }
 
-    /// Whether `session` can still be resumed, as far as the provider can
-    /// tell (`true` when it cannot).
-    fn session_exists(&self, _session: &str) -> bool {
+    /// Whether `session` can still be resumed by an agent started in `dir`,
+    /// as far as the provider can tell (`true` when it cannot).
+    fn session_exists(&self, _dir: &Path, _session: &str) -> bool {
         true
     }
 
@@ -344,7 +344,7 @@ impl Provider for ClaudeProvider {
         true
     }
 
-    fn session_exists(&self, session: &str) -> bool {
+    fn session_exists(&self, _dir: &Path, session: &str) -> bool {
         // One reader of Claude's files: `sessions` (a chat reads them too).
         crate::sessions::claude_session_anywhere(session)
     }
@@ -752,7 +752,17 @@ impl Provider for PiProvider {
             cmd.arg("--extension").arg(extension);
         }
         if let Some(id) = resume_session {
-            cmd.arg("--session").arg(id);
+            // By its file, found here as the agent starts: pi opens it as it
+            // is. Given an id, pi looks in every project, and one it finds in
+            // another (this directory through a symlink, say) it asks on the
+            // terminal whether to fork, before any extension loads: the
+            // agent would wait there unseen. A file that is not there, pi
+            // starts a new session in: an id tam cannot find here is pi's to
+            // look for.
+            match crate::sessions::pi_sessions(dir).and_then(|sessions| sessions.file(id)) {
+                Some(file) => cmd.arg("--session").arg(file),
+                None => cmd.arg("--session").arg(id),
+            };
         }
         cmd.args(args);
         if let Some(text) = prompt {
@@ -794,9 +804,10 @@ impl Provider for PiProvider {
         true
     }
 
-    fn session_exists(&self, session: &str) -> bool {
+    fn session_exists(&self, dir: &Path, session: &str) -> bool {
         // One reader of pi's directories: `sessions` (a chat reads them too).
-        crate::sessions::pi_session_anywhere(session)
+        // Where pi keeps them unknown: nothing to look in.
+        crate::sessions::pi_sessions(dir).is_none_or(|sessions| sessions.file(session).is_some())
     }
 
     fn inbox_hook(&self) -> bool {
@@ -1568,7 +1579,7 @@ mod tests {
         assert!(claude.can_resume() && claude.reports_sessions());
         let generic = GenericProvider::new("sh");
         assert!(!generic.can_resume() && !generic.reports_sessions());
-        assert!(generic.session_exists("anything"));
+        assert!(generic.session_exists(Path::new("/tmp"), "anything"));
     }
 
     #[test]

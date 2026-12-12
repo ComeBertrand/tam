@@ -278,7 +278,7 @@ async fn a_pi_chat_lives_in_pis_sessions() {
     // Its session is held now; the other still can be made into a chat.
     assert_eq!(ids(&conn.history(&api, Some("pi")).await), [free]);
 
-    // Its agent resumes it: `pi --session <id>`, from the caller's PATH.
+    // Its agent resumes it, from the caller's PATH: `pi --session <file>`.
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let report = root.join("report");
@@ -319,8 +319,12 @@ async fn a_pi_chat_lives_in_pis_sessions() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let file = pi
+        .join("sessions")
+        .join(sessions::pi_project_name(&api))
+        .join(format!("2024-12-03T14-25-00-000Z_{held}.jsonl"));
     assert!(
-        argv.lines().any(|arg| arg == held),
+        argv.lines().any(|arg| Path::new(arg) == file),
         "pi was not resumed in its session: {argv:?}"
     );
     assert!(matches!(
@@ -348,6 +352,8 @@ async fn a_pi_chat_lives_in_pis_sessions() {
         })
         .await;
     assert_eq!(again.session.as_deref(), Some(free));
+    // Never named: pi's own label, its first prompt.
+    assert_eq!(again.title.as_deref(), Some("and the tests?"));
 
     // Neither agent takes the other's sessions.
     let claude = conn

@@ -3482,6 +3482,18 @@ mod tests {
         let s = screen(&mut app, 100, 34);
         assert!(s.contains(" closes when idle ╯"), "{s}");
         assert!(!s.contains(":keep"), "{s}");
+
+        // An unnamed pi session of one prompt: its title is that prompt,
+        // said once, in its row and its pane.
+        let mut design = app.chats[3].info.clone();
+        design.provider = "pi".into();
+        design.title = Some("can we put the time left on the border instead?".into());
+        app.upsert_chat(design);
+        let s = screen(&mut app, 100, 34);
+        show("one prompt pi chat", &s);
+        assert_eq!(s.matches("can we put the time left").count(), 2, "{s}");
+        assert!(s.contains("╭ can we put the time left"), "{s}");
+        assert!(!s.contains("last prompt:"), "{s}");
     }
 
     #[test]
@@ -3547,6 +3559,13 @@ mod tests {
                     3 * 86400,
                 ),
                 session("s-3", None, Some("why is build 1234 slow"), 9 * 86400),
+                // pi's title is its first prompt: one prompt, its text once.
+                session(
+                    "s-4",
+                    Some("lint the pool module"),
+                    Some("lint the pool module"),
+                    10 * 86400,
+                ),
             ],
         ));
         let (s, cursor) = screen_and_cursor(&mut app, 100, 30);
@@ -3571,6 +3590,8 @@ mod tests {
             slow.contains("│ why is build 1234 slow ") && slow.contains("9d │"),
             "{s}"
         );
+        let lint = s.lines().find(|l| l.contains("lint the pool")).unwrap();
+        assert_eq!(lint.matches("lint the pool module").count(), 1, "{s}");
         assert!(s.contains("enter:start the chat"), "{s}");
         // Filtered: the matched letters of the prompt highlighted.
         if let Mode::PickSession(sessions) = &mut app.mode {
@@ -3578,6 +3599,14 @@ mod tests {
         }
         let qr = cells_of(&mut app, 100, 30, "staging-qr");
         assert_eq!(qr[8].1, theme::get().accent, "{qr:?}");
+        if let Mode::PickSession(sessions) = &mut app.mode {
+            sessions.picker.filter = TextInput::from("module");
+        }
+        let module = cells_of(&mut app, 100, 30, "pool module");
+        assert_eq!(module[5].1, theme::get().accent, "{module:?}");
+        if let Mode::PickSession(sessions) = &mut app.mode {
+            sessions.picker.filter = TextInput::from("qr");
+        }
         let s = screen(&mut app, 100, 30);
         assert!(!s.contains("+ new chat") && !s.contains("Rounding"), "{s}");
         // Narrow: cut, not garbled.

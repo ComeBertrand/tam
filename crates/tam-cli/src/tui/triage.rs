@@ -176,7 +176,7 @@ pub fn chat(
         };
         body.push((enter.to_string(), dim));
     }
-    if let Some(prompt) = &info.last_prompt {
+    if let Some(prompt) = chat.last_prompt() {
         body.push((format!("last prompt: {}", one_line(prompt)), Style::new()));
     }
     body.push((

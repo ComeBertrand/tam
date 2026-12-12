@@ -43,6 +43,14 @@ impl Chat {
     pub fn last(&self) -> u64 {
         self.info.last_turn_at.unwrap_or(self.info.created_at)
     }
+
+    /// What it was last asked, unless its label says it already: an
+    /// unnamed pi session's title is its first prompt, the same text while
+    /// it has one.
+    pub fn last_prompt(&self) -> Option<&str> {
+        let prompt = self.info.last_prompt.as_deref()?;
+        (self.info.label() != prompt).then_some(prompt)
+    }
 }
 
 /// When autoclean closes a chat.

@@ -745,7 +745,8 @@ adopt). `tam-cli` depends on all three.
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
   the main checkout, `{provider}`. `c`, `p`, `N`, `v` and `x` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
-  one still loads (every command reads it, hooks too), the key runs the
+  one still loads (every command reads it but the agents' hooks and
+  inbox, run before it), the key runs the
   custom command (`App::key_taken`, checked first in `handle_normal_key`),
   the footer leaves the dashboard's action out and the help marks it
   taken. The other reserved keys still refuse the config
@@ -1309,7 +1310,9 @@ cargo test
   once, at the next tool call or prompt;
   `noninteractive.rs`:
   new/wait/result/ps --json with no terminal and a fake `claude`;
-  `exit_status.rs`: exit statuses and a closed stdout; `brief.rs`: `tam new
+  `exit_status.rs`: exit statuses and a closed stdout, a daemon of another
+  protocol shut down; `hooks_without_config.rs`: with a config tam refuses,
+  `tam hook-notify` and `tam inbox-wait` still reach a pi agent's daemon; `brief.rs`: `tam new
   --brief` with a pattern, `tam brief`, a written brief kept on drop;
   `chat_cli.rs`: `tam msg` from a chat's agent and the reply back, `tam
   result` from it, `tam attach`/`run`/`peers` in a main checkout). The

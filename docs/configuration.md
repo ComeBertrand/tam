@@ -54,7 +54,7 @@ prompt = "/start-ticket {brief}"        # the agents' start prompt for tam new w
 
 ### The agent
 
-`program` in `[agent]` is the agent `tam new`, `tam run`, `tam chat` and the dashboard start: `claude` (the default, see [How tam runs Claude Code](claude-code.md)) or `pi` (see [pi](pi.md)). A chat keeps the agent it was made with; new ones follow this. `tam run`, `tam chat` and the dashboard read it at each start; a change needs no restart.
+`program` in `[agent]` is the agent `tam new`, `tam run`, `tam chat` and the dashboard start: `claude` (the default, see [How tam runs Claude Code](claude-code.md)) or `pi` (see [pi](pi.md)). A chat keeps the agent it was made with; new ones follow this. `tam run`, `tam chat` and the dashboard read it at each start; a change needs no restart. Any other value (a path, another program) refuses the config: tam's commands then stop with the error until it is fixed, but the agents already running keep reporting their state and getting their messages (their hooks read no config).
 
 ### Custom commands
 

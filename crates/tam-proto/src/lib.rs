@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Protocol version. Increment on any breaking wire format change.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// What an agent is doing right now.
 /// Agents that exit (successfully or with error) are cleaned up immediately —

@@ -159,7 +159,10 @@ adopt). `tam-cli` depends on all three.
   daemon exits after 30s (`IDLE_TIMEOUT`, `Daemon::idle_timeout` in tests)
   with no agents, no shells and no clients. `run` checks the shutdown flag
   100 ms after its last accepted connection: a client connecting more often
-  keeps it up (a test watches the socket file instead).
+  keeps it up (a test watches the socket file instead). Every client sends
+  `Hello` first and stops at a `PROTOCOL_VERSION` mismatch (exit 5, "run
+  `tam shutdown`"), but `tam shutdown`, which connects without it
+  (`Client::connect_any_version`): an upgrade leaves the old daemon running.
 - **Agents run in their caller's environment (#50)** — not the daemon's
   (inherited from whichever shell started it, maybe days ago).
   `RunAgent.env` (`tam_proto::AgentEnv`: its `Debug` shows a count only) is
@@ -953,7 +956,10 @@ adopt). `tam-cli` depends on all three.
   client sends `CreateChat.provider` from `[agent] program` (Claude when it
   names none, and for chats from before pi) and `ChatInfo.provider` is what
   `RunAgent` sends for it, so its sessions, title and history stay one
-  agent's (`sessions::read/history/session_file` take the agent). Ledger:
+  agent's (`sessions::read/history/session_file` take the agent). Protocol
+  6 (`provider` in `CreateChat`, `ChatHistory` and `ChatInfo`, and `pi` in
+  `RunAgent`: an older daemon would run pi as a plain program and record
+  its chats as Claude's). Ledger:
   `ChatCreated { chat, dir, name, session, provider }` (`serde(default)`:
   Claude's),
   `ChatRenamed`, `ChatKept`, `ChatTurn`, `ChatClosed`; the id (`c-xxxxxxxx`) is

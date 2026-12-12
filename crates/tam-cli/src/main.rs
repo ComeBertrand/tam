@@ -508,7 +508,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Shutdown => {
-            let mut client = client::Client::connect().await?;
+            // Whatever its version: a mismatch says to run this.
+            let mut client = client::Client::connect_any_version().await?;
             let resp = client.send(tam_proto::Request::Shutdown).await?;
             match resp {
                 tam_proto::Response::Ok => println!("Daemon shutting down."),

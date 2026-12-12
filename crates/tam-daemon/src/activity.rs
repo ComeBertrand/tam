@@ -626,10 +626,15 @@ pub fn describe(request: &Request) -> Described {
             false,
             json!({ "agent": agent, "ask": ask, "answer": answer_kind(answer) }),
         ),
-        Request::CreateChat { dir, name, session } => (
+        Request::CreateChat {
+            dir,
+            name,
+            session,
+            provider,
+        } => (
             "create_chat",
             false,
-            json!({ "dir": dir, "name": name, "session": session }),
+            json!({ "dir": dir, "name": name, "session": session, "provider": provider }),
         ),
         Request::ListChats => ("list_chats", true, json!({})),
         Request::GetChat { chat } => ("get_chat", true, json!({ "chat": chat })),
@@ -640,7 +645,11 @@ pub fn describe(request: &Request) -> Described {
             ("keep_chat", false, json!({ "chat": chat, "keep": keep }))
         }
         Request::CloseChat { chat } => ("close_chat", false, json!({ "chat": chat })),
-        Request::ChatHistory { dir } => ("chat_history", false, json!({ "dir": dir })),
+        Request::ChatHistory { dir, provider } => (
+            "chat_history",
+            false,
+            json!({ "dir": dir, "provider": provider }),
+        ),
         Request::ResolveTarget { target, from } => (
             "resolve_target",
             true,

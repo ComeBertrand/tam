@@ -95,8 +95,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::ConfirmCloseShell { label, .. } => render_close_shell_popup(frame, label),
         Mode::RenameChat { name, title, .. } => {
             let hint = match title {
-                Some(title) => format!("empty: Claude's title, {title}"),
-                None => "empty: Claude's title, once it has one".into(),
+                Some(title) => format!("empty: session title, {title}"),
+                None => "empty: session title, once it has one".into(),
             };
             render_rename_popup(frame, " Rename Chat ", name, &hint);
         }
@@ -330,7 +330,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
             ],
             Mode::RenameChat { .. } => vec![
                 Span::styled(" enter", Style::new().bold()),
-                Span::raw(":rename (empty: Claude's title)  "),
+                Span::raw(":rename (empty: session title)  "),
                 Span::styled("esc", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
@@ -1326,8 +1326,8 @@ fn render_close_chat_popup(frame: &mut Frame, label: &str) {
             Span::raw("?"),
         ]),
         Line::raw("Its agent stops and tam forgets the chat. Nothing on"),
-        Line::raw("disk changes, and Claude keeps the session: c makes the"),
-        Line::raw("chat again from the repository's history."),
+        Line::raw("disk changes, and the agent keeps the session: c makes"),
+        Line::raw("the chat again from the repository's history."),
         Line::raw(""),
         Line::from(vec![
             red("y"),
@@ -3207,6 +3207,7 @@ mod tests {
 
     fn chat_info(id: &str, name: Option<&str>, title: Option<&str>, repo: &str) -> ChatInfo {
         ChatInfo {
+            provider: "claude".into(),
             id: id.into(),
             name: name.map(str::to_string),
             repo: repo.into(),
@@ -3481,6 +3482,18 @@ mod tests {
         let s = screen(&mut app, 100, 34);
         assert!(s.contains(" closes when idle ╯"), "{s}");
         assert!(!s.contains(":keep"), "{s}");
+
+        // An unnamed pi session of one prompt: its title is that prompt,
+        // said once, in its row and its pane.
+        let mut design = app.chats[3].info.clone();
+        design.provider = "pi".into();
+        design.title = Some("can we put the time left on the border instead?".into());
+        app.upsert_chat(design);
+        let s = screen(&mut app, 100, 34);
+        show("one prompt pi chat", &s);
+        assert_eq!(s.matches("can we put the time left").count(), 2, "{s}");
+        assert!(s.contains("╭ can we put the time left"), "{s}");
+        assert!(!s.contains("last prompt:"), "{s}");
     }
 
     #[test]
@@ -3546,6 +3559,13 @@ mod tests {
                     3 * 86400,
                 ),
                 session("s-3", None, Some("why is build 1234 slow"), 9 * 86400),
+                // pi's title is its first prompt: one prompt, its text once.
+                session(
+                    "s-4",
+                    Some("lint the pool module"),
+                    Some("lint the pool module"),
+                    10 * 86400,
+                ),
             ],
         ));
         let (s, cursor) = screen_and_cursor(&mut app, 100, 30);
@@ -3570,6 +3590,8 @@ mod tests {
             slow.contains("│ why is build 1234 slow ") && slow.contains("9d │"),
             "{s}"
         );
+        let lint = s.lines().find(|l| l.contains("lint the pool")).unwrap();
+        assert_eq!(lint.matches("lint the pool module").count(), 1, "{s}");
         assert!(s.contains("enter:start the chat"), "{s}");
         // Filtered: the matched letters of the prompt highlighted.
         if let Mode::PickSession(sessions) = &mut app.mode {
@@ -3577,6 +3599,14 @@ mod tests {
         }
         let qr = cells_of(&mut app, 100, 30, "staging-qr");
         assert_eq!(qr[8].1, theme::get().accent, "{qr:?}");
+        if let Mode::PickSession(sessions) = &mut app.mode {
+            sessions.picker.filter = TextInput::from("module");
+        }
+        let module = cells_of(&mut app, 100, 30, "pool module");
+        assert_eq!(module[5].1, theme::get().accent, "{module:?}");
+        if let Mode::PickSession(sessions) = &mut app.mode {
+            sessions.picker.filter = TextInput::from("qr");
+        }
         let s = screen(&mut app, 100, 30);
         assert!(!s.contains("+ new chat") && !s.contains("Rounding"), "{s}");
         // Narrow: cut, not garbled.
@@ -3594,7 +3624,7 @@ mod tests {
         let s = screen(&mut app, 100, 30);
         show("close chat", &s);
         assert!(s.contains("Close chat Chat design?"), "{s}");
-        assert!(s.contains("Claude keeps the session"), "{s}");
+        assert!(s.contains("the agent keeps the session"), "{s}");
         assert!(s.contains("y/enter:close"), "{s}");
         app.mode = Mode::RenameChat {
             id: "c-0000dddd".into(),
@@ -3605,7 +3635,7 @@ mod tests {
         let (s, cursor) = screen_and_cursor(&mut app, 100, 30);
         show("rename chat", &s);
         assert!(s.contains("Name: dashboard"), "{s}");
-        assert!(s.contains("empty: Claude's title, Chat design"), "{s}");
+        assert!(s.contains("empty: session title, Chat design"), "{s}");
         assert!(cursor.is_some());
     }
 

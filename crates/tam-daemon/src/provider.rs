@@ -36,6 +36,13 @@ pub struct HookData {
     /// The response that ended the agent's last turn, in full (`detail`
     /// keeps an excerpt for every `AgentInfo`); `None` while a turn runs.
     pub response: Option<AgentResponse>,
+    /// The agent was started with a prompt that has not started its turn
+    /// yet: a session that starts meanwhile is not at its prompt.
+    pub prompt_pending: bool,
+    /// How full the context is, as the last hook that said reported it,
+    /// for the agent to keep (pi's extension; Claude's is read from its
+    /// transcript).
+    pub context_percent: Option<u8>,
 }
 
 /// Outcome of a hook event for a provider.
@@ -365,9 +372,8 @@ fn claude_handle_hook(
     current: AgentState,
     data: &mut HookData,
 ) -> HookResult {
-    // Every event carries the session; it changes on /clear, /resume…
-    if let Some(id) = str_field(p, "session_id") {
-        data.detail.session_id = Some(id.to_string());
+    let result = claude_event(event, p, current, data);
+    if result != HookResult::Unknown {
         // A session can be resumed once it has a conversation: after a turn,
         // or when it was resumed. Not a new one (startup, /clear) yet.
         let resumable = match event {
@@ -375,6 +381,17 @@ fn claude_handle_hook(
             "SessionEnd" | "Notification" => false,
             _ => true,
         };
+        note_session(p, data, resumable);
+    }
+    result
+}
+
+/// What every event says of the agent's session: its id (it changes on
+/// /clear, /resume…), its transcript, and, when `resumable`, that it can be
+/// resumed.
+fn note_session(p: &Value, data: &mut HookData, resumable: bool) {
+    if let Some(id) = str_field(p, "session_id") {
+        data.detail.session_id = Some(id.to_string());
         if resumable {
             data.resumable_session = Some(id.to_string());
         }
@@ -382,30 +399,39 @@ fn claude_handle_hook(
     if let Some(path) = str_field(p, "transcript_path") {
         data.transcript_path = Some(PathBuf::from(path));
     }
-    let detail = &mut data.detail;
-    let tool = str_field(p, "tool_name");
+}
 
+/// A turn starts: what was shown of the previous one goes.
+fn turn_started(data: &mut HookData) {
+    let detail = &mut data.detail;
+    detail.pending = None;
+    detail.error = None;
+    detail.denied = None;
+    // Belongs to the previous turn (an interrupted turn has none)
+    detail.last_message = None;
+    data.response = None;
+    data.prompt_pending = false;
+}
+
+/// The state a Claude hook event leads to (see `claude_handle_hook`).
+fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData) -> HookResult {
+    let tool = str_field(p, "tool_name");
     let state = match event {
         "SessionStart" | "SessionEnd" => None,
         "UserPromptSubmit" => {
-            detail.pending = None;
-            detail.error = None;
-            detail.denied = None;
-            // Belongs to the previous turn (an interrupted turn has none)
-            detail.last_message = None;
-            data.response = None;
+            turn_started(data);
             Some(AgentState::Working)
         }
         // Registered for AskUserQuestion only: the question shows before
         // its PermissionRequest.
         "PreToolUse" if tool == Some(ASK_USER_QUESTION) => {
-            detail.pending = Some(tool_pending(p));
+            data.detail.pending = Some(tool_pending(p));
             Some(AgentState::Question)
         }
         "PreToolUse" => None,
         // Also the way AskUserQuestion and plan approval (ExitPlanMode) wait.
         "PermissionRequest" => {
-            detail.pending = Some(tool_pending(p));
+            data.detail.pending = Some(tool_pending(p));
             if tool == Some(ASK_USER_QUESTION) {
                 Some(AgentState::Question)
             } else {
@@ -413,11 +439,11 @@ fn claude_handle_hook(
             }
         }
         "PostToolUse" | "PostToolUseFailure" => {
-            detail.pending = None;
+            data.detail.pending = None;
             Some(AgentState::Working)
         }
         "PermissionDenied" => {
-            detail.denied = Some(DeniedTool {
+            data.detail.denied = Some(DeniedTool {
                 tool: tool.unwrap_or("?").to_string(),
                 summary: p.get("tool_input").map(|i| tool_summary(tool, i)),
                 reason: str_field(p, "reason").map(|r| truncate(r, MAX_SUMMARY_LEN)),
@@ -428,11 +454,11 @@ fn claude_handle_hook(
             // Backstop for a turn that ended without Stop; leaves question,
             // blocked and error alone.
             Some("idle_prompt") if current == AgentState::Working => {
-                detail.pending = None;
+                data.detail.pending = None;
                 Some(AgentState::Ready)
             }
             Some("elicitation_dialog") => {
-                detail.pending = Some(Pending {
+                data.detail.pending = Some(Pending {
                     tool: None,
                     summary: one_line(str_field(p, "message").unwrap_or("input requested")),
                 });
@@ -441,9 +467,9 @@ fn claude_handle_hook(
             _ => None,
         },
         "Stop" => {
-            detail.pending = None;
-            detail.error = None;
-            detail.last_message =
+            data.detail.pending = None;
+            data.detail.error = None;
+            data.detail.last_message =
                 str_field(p, "last_assistant_message").map(|m| truncate(m, MAX_MESSAGE_LEN));
             data.response = str_field(p, "last_assistant_message").map(|m| AgentResponse {
                 text: truncate(m, MAX_RESPONSE_LEN),
@@ -452,8 +478,8 @@ fn claude_handle_hook(
             Some(AgentState::Ready)
         }
         "StopFailure" => {
-            detail.pending = None;
-            detail.error = Some(AgentError {
+            data.detail.pending = None;
+            data.detail.error = Some(AgentError {
                 kind: str_field(p, "error").unwrap_or("unknown").to_string(),
                 message: str_field(p, "error_details")
                     .or_else(|| str_field(p, "last_assistant_message"))
@@ -514,6 +540,8 @@ fn tool_summary(tool: Option<&str>, input: &Value) -> String {
             "url",
             "pattern",
             "query",
+            // pi's read, edit and write.
+            "path",
         ]
         .iter()
         .find_map(|k| str_field(input, k))
@@ -672,19 +700,26 @@ const PI_EXTENSION: &str = include_str!("pi_extension.js");
 
 /// How long a working pi agent's PTY may stay silent before it is taken as
 /// back at the prompt: pi draws its spinner while a turn runs, nothing at
-/// the prompt. Claude's guess, and the backstop for a turn that ends
-/// without `agent_settled` (an interrupt).
-const PI_SILENT_WORKING_TIMEOUT: Duration = Duration::from_secs(10);
+/// the prompt. Only a backstop for a report that never came (the extension
+/// reports interrupts too), so longer than Claude's: a long tool call may
+/// draw nothing for a while.
+const PI_SILENT_WORKING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a pi agent waits on while pi asks whether to trust its folder.
+const PI_TRUST_QUESTION: &str = "Trust project folder?";
 
 /// A `pi` agent (pi.dev). pi has no hooks of its own: tam writes an
 /// extension (`PI_EXTENSION`) into its data directory and loads it at
 /// every start. The extension forwards pi's events to the daemon in the
 /// payload shape of Claude's hooks, which `claude_handle_hook` reads, so
-/// state, sessions, peer notes and messages work as for Claude. pi has no
-/// permission dialogs, no plan mode and no question tool: a pi agent is
-/// never blocked or asked a question through tam, and the dashboard's `a`
-/// has nothing to answer. Context use is not shown: pi's session file has
-/// the tokens but not the model's limit.
+/// state, sessions, peer notes and messages work as for Claude, and adds
+/// events of pi's own (`Pi…`, see `handle_hook`). pi has no permission
+/// requests, plan mode or question tool of its own: a pi agent waits on
+/// the user when another extension opens a dialog (blocked during a tool
+/// call, a question otherwise) or when pi asks whether to trust its
+/// folder. Nothing of it is answered through tam (no `Ask`): the user
+/// types into the agent. The context use comes with the extension's
+/// reports (pi's session file has the tokens but not the model's limit).
 pub struct PiProvider {
     /// The executable the extension runs (`hook-notify`, `inbox-wait`).
     /// `None` (`current_exe` failed): no extension, so no hooks.
@@ -692,6 +727,28 @@ pub struct PiProvider {
     /// The directory the extension is written in
     /// (`$XDG_DATA_HOME/tam/agents`).
     agents: Option<PathBuf>,
+    /// What one agent's start found on disk ([`PiProvider::prepare`]),
+    /// before the daemon's state lock was taken: `build_command` reads no
+    /// file.
+    start: PiStart,
+}
+
+/// What a pi agent's start needs from the disk.
+#[derive(Default)]
+struct PiStart {
+    /// The extension written for it: `None` when it could not be (or was
+    /// not prepared), and the agent runs without hooks or messages.
+    extension: Option<PathBuf>,
+    /// The session it resumes, as looked for where pi keeps them.
+    resume: Option<PiResume>,
+}
+
+struct PiResume {
+    session: String,
+    /// Its file, when found there.
+    file: Option<PathBuf>,
+    /// Where pi keeps its sessions was known: else nothing was looked in.
+    looked: bool,
 }
 
 impl PiProvider {
@@ -701,7 +758,27 @@ impl PiProvider {
         Self {
             program: std::env::current_exe().ok(),
             agents: tam_worktree::xdg::data_home().map(|data| data.join("tam").join("agents")),
+            start: PiStart::default(),
         }
+    }
+
+    /// Prepare one agent's start in `dir`, resuming `resume_session`: write
+    /// the extension and find the session's file. Files read and written,
+    /// a directory of every project's sessions listed: done before the
+    /// daemon's state lock is taken ([`Prepared`]).
+    fn prepare(mut self, dir: &Path, resume_session: Option<&str>) -> Self {
+        self.start = PiStart {
+            extension: self.write_extension(),
+            resume: resume_session.map(|session| {
+                let sessions = crate::sessions::pi_sessions(dir);
+                PiResume {
+                    session: session.to_string(),
+                    file: sessions.as_ref().and_then(|s| s.file(session)),
+                    looked: sessions.is_some(),
+                }
+            }),
+        };
+        self
     }
 
     /// For tests: the extension goes to `agents`, not the data directory.
@@ -710,6 +787,7 @@ impl PiProvider {
         Self {
             program: Some(program),
             agents: Some(agents),
+            start: PiStart::default(),
         }
     }
 
@@ -750,7 +828,7 @@ impl Provider for PiProvider {
     ) -> Command {
         let mut cmd = Command::new("pi");
         cmd.current_dir(dir);
-        if let Some(extension) = self.write_extension() {
+        if let Some(extension) = &self.start.extension {
             cmd.arg("--extension").arg(extension);
         }
         // On the main screen, as Claude draws: pi's default, fullscreen,
@@ -759,14 +837,15 @@ impl Provider for PiProvider {
         // Before the client's arguments: pi keeps the last one given.
         cmd.arg("--tui-mode").arg("regular");
         if let Some(id) = resume_session {
-            // By its file, found here as the agent starts: pi opens it as it
-            // is. Given an id, pi looks in every project, and one it finds in
-            // another (this directory through a symlink, say) it asks on the
-            // terminal whether to fork, before any extension loads: the
-            // agent would wait there unseen. A file that is not there, pi
-            // starts a new session in: an id tam cannot find here is pi's to
-            // look for.
-            match crate::sessions::pi_sessions(dir).and_then(|sessions| sessions.file(id)) {
+            // By its file, found as the agent was prepared: pi opens it as
+            // it is. Given an id, pi looks in every project, and one it
+            // finds in another (this directory through a symlink, say) it
+            // asks on the terminal whether to fork, before any extension
+            // loads: the agent would wait there unseen. A file that is not
+            // there, pi starts a new session in: an id tam cannot find here
+            // is pi's to look for.
+            let file = self.start.resume.as_ref().filter(|r| r.session == id);
+            match file.and_then(|r| r.file.as_ref()) {
                 Some(file) => cmd.arg("--session").arg(file),
                 None => cmd.arg("--session").arg(id),
             };
@@ -802,8 +881,76 @@ impl Provider for PiProvider {
         current: AgentState,
         data: &mut HookData,
     ) -> HookResult {
-        // tam's extension sends Claude's payloads (see the extension).
-        claude_handle_hook(event, payload.unwrap_or(&Value::Null), current, data)
+        let p = payload.unwrap_or(&Value::Null);
+        if let Some(percent) = pi_context_percent(p) {
+            data.context_percent = Some(percent);
+        }
+        let state = match event {
+            // A run another extension's message started: no user turn.
+            "PiRunStart" => {
+                turn_started(data);
+                Some(AgentState::Working)
+            }
+            // An interrupted run: back at the prompt, without a response.
+            "PiAborted" => {
+                data.detail.pending = None;
+                data.detail.last_message = None;
+                data.response = None;
+                Some(AgentState::Ready)
+            }
+            // Another extension's dialog: about the tool call it holds
+            // (`tool_name`), or a question of its own.
+            "PiDialogStart" => {
+                let title = str_field(p, "title").map(flat);
+                Some(match str_field(p, "tool_name") {
+                    Some(tool) => {
+                        let input = p.get("tool_input").unwrap_or(&Value::Null);
+                        data.detail.pending = Some(Pending {
+                            tool: Some(tool.to_string()),
+                            summary: title.unwrap_or_else(|| tool_summary(Some(tool), input)),
+                        });
+                        AgentState::Blocked
+                    }
+                    None => {
+                        data.detail.pending = Some(Pending {
+                            tool: None,
+                            summary: title.unwrap_or_else(|| "input requested".to_string()),
+                        });
+                        AgentState::Question
+                    }
+                })
+            }
+            "PiDialogEnd" => match current {
+                AgentState::Blocked | AgentState::Question => {
+                    data.detail.pending = None;
+                    Some(pi_at_rest(p))
+                }
+                _ => None,
+            },
+            // Before its session starts; the `SessionStart` that follows
+            // ends it.
+            "PiTrust" => {
+                data.detail.pending = Some(Pending {
+                    tool: None,
+                    summary: PI_TRUST_QUESTION.to_string(),
+                });
+                Some(AgentState::Question)
+            }
+            // The events tam's extension sends in Claude's shape.
+            _ => {
+                let result = claude_handle_hook(event, p, current, data);
+                if event == "SessionStart" {
+                    return HookResult::Handled {
+                        state: pi_session_started(p, current, data),
+                    };
+                }
+                return result;
+            }
+        };
+        // pi's own events: none is a turn in the session (`PiRunStart`'s
+        // run reports one when it ends).
+        note_session(p, data, false);
+        HookResult::Handled { state }
     }
 
     fn silent_working_timeout(&self) -> Option<Duration> {
@@ -819,14 +966,73 @@ impl Provider for PiProvider {
     }
 
     fn session_exists(&self, dir: &Path, session: &str) -> bool {
-        // One reader of pi's directories: `sessions` (a chat reads them too).
         // Where pi keeps them unknown: nothing to look in.
-        crate::sessions::pi_sessions(dir).is_none_or(|sessions| sessions.file(session).is_some())
+        match self.start.resume.as_ref().filter(|r| r.session == session) {
+            Some(prepared) => !prepared.looked || prepared.file.is_some(),
+            // One reader of pi's directories: `sessions` (a chat reads them
+            // too).
+            None => crate::sessions::pi_sessions(dir)
+                .is_none_or(|sessions| sessions.file(session).is_some()),
+        }
     }
 
     fn inbox_hook(&self) -> bool {
-        self.program.is_some()
+        // Only the extension waits on the inbox: without it, messages wait
+        // for the member's next agent.
+        self.start.extension.is_some()
     }
+}
+
+/// The state of a pi agent no longer waiting on a dialog: working, or at
+/// its prompt when pi was idle (`idle` in the payload).
+fn pi_at_rest(p: &Value) -> AgentState {
+    if p.get("idle").and_then(Value::as_bool) == Some(true) {
+        AgentState::Ready
+    } else {
+        AgentState::Working
+    }
+}
+
+/// A pi session started (or a compaction made it anew): pi no longer asks
+/// about trust, and is at its prompt when idle (`idle`), unless the agent
+/// was started with a prompt pi has not taken yet.
+fn pi_session_started(p: &Value, current: AgentState, data: &mut HookData) -> Option<AgentState> {
+    let trust = current == AgentState::Question
+        && data.detail.pending.as_ref().map(|q| q.summary.as_str()) == Some(PI_TRUST_QUESTION);
+    if trust {
+        data.detail.pending = None;
+    }
+    match pi_at_rest(p) {
+        AgentState::Ready if !data.prompt_pending => {
+            data.detail.pending = None;
+            Some(AgentState::Ready)
+        }
+        _ if trust => Some(AgentState::Working),
+        _ => None,
+    }
+}
+
+/// The context use the extension reports (`context_tokens` of
+/// `context_window`), as a percentage.
+fn pi_context_percent(p: &Value) -> Option<u8> {
+    // pi estimates what follows the last response: not always whole.
+    let tokens = |key| p.get(key)?.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64);
+    let limit = tokens("context_window").filter(|l| *l > 0)?;
+    Some(
+        ContextUsage {
+            used_tokens: tokens("context_tokens")?,
+            limit_tokens: limit,
+        }
+        .percent(),
+    )
+}
+
+/// `s` on one line (every run of whitespace a space), capped to a summary.
+fn flat(s: &str) -> String {
+    truncate(
+        &s.split_whitespace().collect::<Vec<_>>().join(" "),
+        MAX_SUMMARY_LEN,
+    )
 }
 
 /// Where tam writes the extension `js` its pi agents load, in `agents`: a
@@ -944,14 +1150,53 @@ pub fn grants_access(name: &str) -> bool {
 }
 
 /// Like [`resolve`], for the agent of a member that may reach `access`
-/// (see [`grants_access`]).
-pub fn resolve_with(name: &str, access: Option<TaskAccess>) -> Box<dyn Provider> {
+/// (see [`grants_access`]). pi's is [`Prepared::provider`]: its start is
+/// prepared first.
+fn resolve_with(name: &str, access: Option<TaskAccess>) -> Box<dyn Provider> {
     match name {
         "claude" => Box::new(ClaudeProvider {
             access,
             ..ClaudeProvider::with_current_exe()
         }),
         other => resolve(other),
+    }
+}
+
+/// An agent's start, prepared before the daemon's state lock is taken
+/// (`handle_run_agent`, `handle_spawn`): what it does on disk is done here,
+/// never under the lock. A pi agent's extension is written and the file of
+/// the session it resumes found; the access a member's agent gets is added
+/// at the spawn ([`Prepared::provider`]: known under the lock), and touches
+/// no file.
+pub struct Prepared {
+    name: String,
+    pi: Option<PiProvider>,
+}
+
+impl Prepared {
+    pub fn new(name: &str, dir: &Path, resume_session: Option<&str>) -> Self {
+        Self {
+            name: name.to_string(),
+            pi: (name == "pi").then(|| PiProvider::with_current_exe().prepare(dir, resume_session)),
+        }
+    }
+
+    /// [`Provider::session_exists`], from what was found for the session
+    /// prepared.
+    pub fn session_exists(&self, dir: &Path, session: &str) -> bool {
+        match &self.pi {
+            Some(pi) => pi.session_exists(dir, session),
+            None => resolve(&self.name).session_exists(dir, session),
+        }
+    }
+
+    /// The provider the agent runs with, for a member that may reach
+    /// `access` (see [`grants_access`]).
+    pub fn provider(self, access: Option<TaskAccess>) -> Box<dyn Provider> {
+        match self.pi {
+            Some(pi) => Box::new(pi),
+            None => resolve_with(&self.name, access),
+        }
     }
 }
 
@@ -1078,7 +1323,12 @@ mod tests {
         assert_eq!(p.name(), "pi");
         // A member's access is Claude's: pi cannot deny edits to a directory.
         assert!(!grants_access("pi"));
-        assert_eq!(resolve_with("pi", Some(TaskAccess::default())).name(), "pi");
+        let (pi, _dir) = pi_provider();
+        let prepared = Prepared {
+            name: "pi".into(),
+            pi: Some(pi.prepare(Path::new("/tmp"), None)),
+        };
+        assert_eq!(prepared.provider(Some(TaskAccess::default())).name(), "pi");
     }
 
     fn pi_provider() -> (PiProvider, tempfile::TempDir) {
@@ -1092,6 +1342,7 @@ mod tests {
     #[test]
     fn pi_provider_basics() {
         let (p, dir) = pi_provider();
+        let p = p.prepare(Path::new("/tmp"), None);
         assert_eq!(p.name(), "pi");
 
         let cmd = p.build_command(Path::new("/tmp"), &["--model".into()], None, None);
@@ -1123,6 +1374,7 @@ mod tests {
     #[test]
     fn pi_resumes_a_session_and_takes_a_prompt_after_a_double_dash() {
         let (p, _dir) = pi_provider();
+        let p = p.prepare(Path::new("/tmp"), Some("abc-123"));
         let cmd = p.build_command(Path::new("/tmp"), &[], Some("abc-123"), Some("-fix this"));
         let args: Vec<_> = cmd
             .get_args()
@@ -1184,6 +1436,23 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn pi_without_its_extension_gets_no_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        // Where the extension goes is a file: it cannot be written.
+        let agents = dir.path().join("agents");
+        std::fs::write(&agents, "").unwrap();
+        let p = PiProvider::at(PathBuf::from("/opt/tam"), agents).prepare(dir.path(), None);
+        let cmd = p.build_command(dir.path(), &[], None, None);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["--tui-mode", "regular"]
+        );
+        assert!(!p.inbox_hook());
+        // Nor one never prepared (the provider of no agent).
+        assert!(!pi_provider().0.inbox_hook());
     }
 
     #[test]
@@ -1765,5 +2034,273 @@ mod tests {
         );
         assert!(grants_access("claude"));
         assert!(!grants_access("sh"));
+    }
+
+    fn pi_hook(
+        event: &str,
+        payload: Value,
+        current: AgentState,
+        data: &mut HookData,
+    ) -> HookResult {
+        pi_provider()
+            .0
+            .handle_hook(event, Some(&payload), current, data)
+    }
+
+    #[test]
+    fn pi_is_at_its_prompt_when_its_session_starts_idle() {
+        let mut d = HookData::default();
+        let start = serde_json::json!({"session_id": "s1", "source": "startup", "idle": true});
+        assert_eq!(
+            pi_hook("SessionStart", start.clone(), AgentState::Working, &mut d),
+            handled(AgentState::Ready)
+        );
+        assert_eq!(d.detail.session_id.as_deref(), Some("s1"));
+        assert_eq!(d.resumable_session, None);
+
+        // Started with a prompt: pi takes it right after, still working.
+        let mut d = HookData {
+            prompt_pending: true,
+            ..HookData::default()
+        };
+        assert_eq!(
+            pi_hook("SessionStart", start.clone(), AgentState::Working, &mut d),
+            NO_CHANGE
+        );
+        let prompt = serde_json::json!({"session_id": "s1", "prompt": "go"});
+        pi_hook("UserPromptSubmit", prompt, AgentState::Working, &mut d);
+        assert!(!d.prompt_pending);
+
+        // A compaction while a run goes says nothing of the prompt.
+        let compact = serde_json::json!({"session_id": "s1", "source": "compact"});
+        assert_eq!(
+            pi_hook("SessionStart", compact, AgentState::Working, &mut d),
+            NO_CHANGE
+        );
+    }
+
+    #[test]
+    fn pi_dialog_during_a_tool_call_blocks_on_its_title() {
+        let mut d = HookData::default();
+        let gate = serde_json::json!({
+            "session_id": "s1",
+            "kind": "select",
+            "title": "⚠️ Dangerous command:\n\n  rm -rf build\n\nAllow?",
+            "tool_name": "bash",
+            "tool_input": {"command": "rm -rf build"},
+        });
+        assert_eq!(
+            pi_hook("PiDialogStart", gate, AgentState::Working, &mut d),
+            handled(AgentState::Blocked)
+        );
+        assert_eq!(
+            d.detail.pending,
+            Some(Pending {
+                tool: Some("bash".into()),
+                summary: "⚠️ Dangerous command: rm -rf build Allow?".into(),
+            })
+        );
+        // Not a turn: a session nobody typed in is no resumable one.
+        assert_eq!(d.detail.session_id.as_deref(), Some("s1"));
+        assert_eq!(d.resumable_session, None);
+
+        let end = serde_json::json!({"session_id": "s1", "idle": false});
+        assert_eq!(
+            pi_hook("PiDialogEnd", end.clone(), AgentState::Blocked, &mut d),
+            handled(AgentState::Working)
+        );
+        assert_eq!(d.detail.pending, None);
+        // Over already (a tool call's end came first): nothing changes.
+        assert_eq!(
+            pi_hook("PiDialogEnd", end, AgentState::Working, &mut d),
+            NO_CHANGE
+        );
+
+        // Without a title, the tool call it holds.
+        let untitled = serde_json::json!({
+            "kind": "confirm",
+            "tool_name": "write",
+            "tool_input": {"path": "src/main.rs", "content": "x"},
+        });
+        pi_hook("PiDialogStart", untitled, AgentState::Working, &mut d);
+        assert_eq!(d.detail.pending.unwrap().summary, "src/main.rs");
+    }
+
+    #[test]
+    fn pi_dialog_outside_a_tool_call_is_a_question() {
+        let mut d = HookData::default();
+        let ask = serde_json::json!({"kind": "input", "title": "Name of the release?"});
+        assert_eq!(
+            pi_hook("PiDialogStart", ask, AgentState::Ready, &mut d),
+            handled(AgentState::Question)
+        );
+        assert_eq!(
+            d.detail.pending,
+            Some(Pending {
+                tool: None,
+                summary: "Name of the release?".into(),
+            })
+        );
+        // Answered while idle: back at the prompt.
+        let end = serde_json::json!({"idle": true});
+        assert_eq!(
+            pi_hook("PiDialogEnd", end, AgentState::Question, &mut d),
+            handled(AgentState::Ready)
+        );
+        assert_eq!(d.detail.pending, None);
+    }
+
+    #[test]
+    fn pi_trust_question_waits_until_its_session_starts() {
+        let mut d = HookData {
+            prompt_pending: true,
+            ..HookData::default()
+        };
+        // Before the session: no session id.
+        let trust = serde_json::json!({"cwd": "/w/app--feat"});
+        assert_eq!(
+            pi_hook("PiTrust", trust, AgentState::Working, &mut d),
+            handled(AgentState::Question)
+        );
+        assert_eq!(
+            d.detail.pending.as_ref().map(|p| p.summary.as_str()),
+            Some(PI_TRUST_QUESTION)
+        );
+        assert_eq!(d.detail.session_id, None);
+
+        // Trusted (or not): the prompt it was started with runs.
+        let start = serde_json::json!({"session_id": "s1", "source": "startup", "idle": true});
+        assert_eq!(
+            pi_hook("SessionStart", start.clone(), AgentState::Question, &mut d),
+            handled(AgentState::Working)
+        );
+        assert_eq!(d.detail.pending, None);
+
+        // Without a prompt: at its prompt.
+        let mut d = HookData::default();
+        pi_hook(
+            "PiTrust",
+            serde_json::json!({}),
+            AgentState::Working,
+            &mut d,
+        );
+        assert_eq!(
+            pi_hook("SessionStart", start, AgentState::Question, &mut d),
+            handled(AgentState::Ready)
+        );
+        assert_eq!(d.detail.pending, None);
+    }
+
+    #[test]
+    fn pi_interrupted_run_has_no_response() {
+        let mut d = HookData::default();
+        let s = |extra: Value| {
+            let mut p = serde_json::json!({"session_id": "s1"});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            p
+        };
+        pi_hook(
+            "Stop",
+            s(serde_json::json!({"last_assistant_message": "Done."})),
+            AgentState::Working,
+            &mut d,
+        );
+        assert!(d.response.is_some());
+        pi_hook(
+            "UserPromptSubmit",
+            s(serde_json::json!({"prompt": "again"})),
+            AgentState::Ready,
+            &mut d,
+        );
+        assert_eq!(
+            pi_hook(
+                "PiAborted",
+                s(serde_json::json!({})),
+                AgentState::Working,
+                &mut d
+            ),
+            handled(AgentState::Ready)
+        );
+        assert_eq!(d.response, None);
+        assert_eq!(d.detail.last_message, None);
+    }
+
+    #[test]
+    fn pi_run_another_extension_started_is_working() {
+        let mut d = HookData {
+            prompt_pending: true,
+            ..HookData::default()
+        };
+        d.detail.error = Some(AgentError {
+            kind: "error".into(),
+            message: None,
+        });
+        assert_eq!(
+            pi_hook(
+                "PiRunStart",
+                serde_json::json!({"session_id": "s1"}),
+                AgentState::Error,
+                &mut d
+            ),
+            handled(AgentState::Working)
+        );
+        assert_eq!(d.detail.error, None);
+        assert!(!d.prompt_pending);
+        // Its run reports the turn when it ends.
+        assert_eq!(d.resumable_session, None);
+    }
+
+    #[test]
+    fn pi_reports_its_context_use() {
+        let mut d = HookData::default();
+        let stop = serde_json::json!({
+            "session_id": "s1",
+            "last_assistant_message": "Done.",
+            "context_tokens": 25_000.5,
+            "context_window": 100_000,
+        });
+        pi_hook("Stop", stop, AgentState::Working, &mut d);
+        assert_eq!(d.context_percent, Some(25));
+
+        // Unknown right after a compaction: none sent, nothing changes.
+        let mut d = HookData::default();
+        let compact = serde_json::json!({"session_id": "s1", "source": "compact"});
+        pi_hook("SessionStart", compact, AgentState::Working, &mut d);
+        assert_eq!(d.context_percent, None);
+        let no_window = serde_json::json!({"context_tokens": 10, "context_window": 0});
+        pi_hook("PostToolUse", no_window, AgentState::Working, &mut d);
+        assert_eq!(d.context_percent, None);
+    }
+
+    #[test]
+    fn summaries_name_pi_tools_paths_after_patterns() {
+        assert_eq!(
+            tool_summary(Some("read"), &serde_json::json!({"path": "src/lib.rs"})),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            tool_summary(
+                Some("Grep"),
+                &serde_json::json!({"pattern": "fn main", "path": "src"})
+            ),
+            "fn main"
+        );
+    }
+
+    #[test]
+    fn unknown_events_leave_the_session_alone() {
+        let mut d = HookData::default();
+        let p = serde_json::json!({"session_id": "s1", "transcript_path": "/t.jsonl"});
+        assert_eq!(
+            hook("Bogus", p.clone(), AgentState::Working, &mut d),
+            HookResult::Unknown
+        );
+        assert_eq!(
+            pi_hook("PiBogus", p, AgentState::Working, &mut d),
+            HookResult::Unknown
+        );
+        assert_eq!(d, HookData::default());
     }
 }

@@ -226,38 +226,84 @@ adopt). `tam-cli` depends on all three.
   loads, whether to fork one it finds in another), the client's `args` and
   `-- <prompt>` (a prompt may begin with `-`; one that begins with `@`, which
   pi takes as a file to attach even there, gets a space before it). The extension runs `tam
-  hook-notify` with Claude's payload shapes, so `PiProvider::handle_hook`
-  is `claude_handle_hook`: `session_start` (`SessionStart`, with pi's
-  reason as Claude's `source`), `before_agent_start` with `messageType
-  "user"` (`UserPromptSubmit`), `tool_execution_end` (not a
-  `parentToolCallId`: `PostToolUse`), `agent_settled` (`Stop` with the last
-  assistant text, `StopFailure` when its `stopReason` is `error`),
-  `session_shutdown` (`SessionEnd`). The `HookContext` a `SessionStart`
-  answers is injected as a hidden custom message from the next
-  `before_agent_start`; a merge note answered on `PostToolUse` goes through
+  hook-notify` with Claude's payload shapes where pi has the event, so
+  `PiProvider::handle_hook` falls through to `claude_handle_hook`:
+  `session_start` (`SessionStart`: `source` `clear` for `/new`, `resume`
+  when the session has messages, else `startup`; `idle`, so a pi started
+  without a prompt is ready at once: `HookData::prompt_pending`, set at
+  spawn, keeps one started with a prompt working), `before_agent_start`
+  with `messageType "user"` (`UserPromptSubmit`), a user message steered or
+  queued into a run (`message_end`, role user, not the run's own prompt:
+  `UserPromptSubmit` too), `tool_execution_end` (not a `parentToolCallId`:
+  `PostToolUse`, the input remembered by `toolCallId` from
+  `tool_execution_start`/`tool_call`), `agent_settled` (`Stop` with this
+  run's last assistant text, `StopFailure` when its `stopReason` is
+  `error`), `session_shutdown` (`SessionEnd`; the runtime is dead after it:
+  the waiter killed, every callback a no-op; the daemon then lets the
+  waiter go and queues again what it handed over and pi did not take,
+  `Inbox::agent_gone`, for the next session's waiter: pi awaits the
+  handler before it starts that session). Pi-only events
+  (`PiProvider` handles them, never `note_session`'s resumable): `PiRunStart`
+  (a run no prompt started, another extension's: working), `PiAborted` (an
+  aborted run: ready, no response; never `Stop`, whose empty text would
+  answer `--wait`ers), `PiDialogStart`/`PiDialogEnd` (`ui_prompt_start`/
+  `end`: another extension's dialog; during a tool call (one whose
+  `tool_call` the extension saw), blocked with `Pending { tool, summary: the title on one
+  line, else tool_summary }`, a `custom` one only then; outside, a
+  question; at its end ready or working as pi's `isIdle` says), `PiTrust`
+  (`project_trust` with a UI, when pi will ask: no decision in its
+  `ProjectTrustStore` and `defaultProjectTrust` `ask`, read through pi's
+  own package, imported by the extension; nothing when it cannot be
+  loaded: a question, cleared by the next `SessionStart`; the handler
+  returns `undecided`, tam never answers trust), and `PermissionDenied` for a call
+  another extension blocked (tam's `tool_call` fired, no `tool_result`,
+  not aborted). Never `PermissionRequest`: the daemon holds no `WaitAnswer`
+  for pi. `Stop`, `PostToolUse` and `SessionStart` carry pi's
+  `getContextUsage()` (`context_tokens`, `context_window`):
+  `HookData::context_percent`, which the agent keeps and the daemon pushes
+  as `ContextUpdate` when it changes (`context_usage` stays `None`, so the
+  10s monitor leaves it). Reports go out one at a time in event order (one
+  promise chain), each `tam hook-notify` killed after 5s. The
+  `HookContext` a `SessionStart` answers is injected as a hidden custom
+  message from the next `before_agent_start`; one answered during a run (a
+  merge note on `PostToolUse` or a steered prompt) goes through
   `pi.sendMessage(..., { deliverAs: "steer" })`; `session_compact` reports
   `SessionStart` again. Messages: the extension holds `tam inbox-wait` as a
   child of pi (stdin ignored, stderr captured), armed at `session_start` and
   `agent_settled`, one at a time (the daemon makes the newest waiter win);
-  on exit 2 its stderr becomes `pi.sendUserMessage`, which starts a turn and
-  shows the message ids to the daemon as the prompt does for Claude. The
+  on exit 2 its stderr becomes `pi.sendUserMessage(..., { deliverAs:
+  "steer" })`, which starts a turn when pi is idle and is steered into the
+  run otherwise; its prompt shows the message ids to the daemon as
+  Claude's does. Held while pi compacts (`sendUserMessage` would fail),
+  sent again after `session_compact`/`session_compact_failed` and at
+  `agent_settled` unless pi's `input` event showed it taken (its text
+  matched trimmed), each at most twice (`MAX_SENDS`: another extension may
+  change or swallow the text; one given up on stays the daemon's). The
   `SessionStart` note is held for the next run's first message, with what
   the daemon answers `UserPromptSubmit` (a merge note), in one hidden
   message; a session start while a run goes (a prompt on the command line)
   injects it instead. Sessions: `reports_sessions` and `can_resume` are
   true; `session_exists(dir, id)` (the agent's directory: pi's sessions are
-  per directory) and `build_command` ask `sessions::pi_sessions(dir)` (the
-  one reader of pi's directories, see Chats) for the file.
+  per directory) and the file `build_command` passes come from
+  `sessions::pi_sessions(dir)` (the one reader of pi's directories, see
+  Chats). Both the extension and the file are found before the state lock
+  is taken (`provider::Prepared`: `handle_run_agent`, which also answers its
+  resume check from it, else `handle_spawn` before its lock; kept in that
+  agent's `PiProvider`, so `build_command` reads no file); the member's
+  access is added under the lock (`Prepared::provider`: Claude's settings).
   No `TaskAccess` (`grants_access` is
-  Claude's: pi cannot deny edits), no `context_usage` (pi's session file has
-  the tokens, not the model's limit), no answers (`answer.rs` is Claude's
-  `PermissionRequest`; pi asks nothing: its agents never wait on an answer). Chats run pi
+  Claude's: pi cannot deny edits), no answers (`answer.rs` is Claude's
+  `PermissionRequest`: a pi agent waits on dialogs the user answers in pi,
+  attached or typing in the pane). A pi agent silent for 30s while working
+  falls back to ready (`PI_SILENT_WORKING_TIMEOUT`: pi reports its turns'
+  ends, so this is only for a lost report). Chats run pi
   too, when it is the configured agent: their sessions, names and history
   are pi's files (`sessions::pi_*`), and the chat keeps its provider. The
   extension does nothing without `TAM_AGENT_ID`. It is written atomically,
   through a temporary file of the writer's own (another spawn's `pi` may
   load it meanwhile), and a write that fails is logged: that agent then
-  runs without hooks.
+  runs without hooks, and without messages (`inbox_hook` is whether its
+  extension was passed: they wait for the member's next agent).
 - **One session per member, resumed by default** — clients start a member's
   agent with `RunAgent { session: current | new | id }` (`handle_run_agent`):
   the daemon picks the session, then spawns as usual. The current session
@@ -1218,7 +1264,9 @@ cargo test
 - Integration tests in `crates/tam-daemon/tests/` (~60 async tests, real
   sockets/PTYs/git repos; `pi.rs`: a fake `pi` started with the extension tam
   writes, and the events that extension forwards driving a member's state,
-  session and run; `merge.rs`: merge/split replies, events and what
+  session and run: a gate dialog blocked then released, context use pushed
+  as `ContextUpdate`, an aborted run without response, a message handed over then
+  queued again at `SessionEnd`; `merge.rs`: merge/split replies, events and what
   fake Claude agents are told at their next prompt or tool call; `answer.rs`:
   a fake Claude's waiting permission hook answered, refused when stale,
   released when the request ends otherwise) and `crates/tam-cli/tests/` (`tam hook-notify`

@@ -1133,6 +1133,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     prompt,
                     member,
                     launch: crate::agent::Launch::default(),
+                    prepared: None,
                 },
             )
             .await
@@ -1386,10 +1387,11 @@ struct SpawnSpec {
     member: Option<String>,
     /// The client's environment (`RunAgent`); never kept.
     launch: crate::agent::Launch,
+    /// The start prepared in `dir` (`RunAgent`), else prepared here.
+    prepared: Option<provider::Prepared>,
 }
 
 async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Response {
-    let mut state = state.lock().await;
     let SpawnSpec {
         provider,
         dir,
@@ -1399,7 +1401,25 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         prompt,
         member,
         launch,
+        prepared,
     } = spec;
+    // Before the lock: it reads and writes files. A member's directory is
+    // checked again under it.
+    let prepared = match prepared {
+        Some(prepared) => prepared,
+        None => {
+            let dir = match &member {
+                Some(member) if dir.as_os_str().is_empty() => {
+                    let state = state.lock().await;
+                    let owner = state.ledger.owner(member);
+                    owner.map(|o| o.dir().to_path_buf()).unwrap_or_default()
+                }
+                _ => dir.clone(),
+            };
+            provider::Prepared::new(&provider, &dir, resume_session.as_deref())
+        }
+    };
+    let mut state = state.lock().await;
 
     // A member's agent runs in its worktree, under the member id; a chat's
     // in its repository's main checkout, under the chat id.
@@ -1471,7 +1491,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         .as_ref()
         .map(|a| a.read_only.clone())
         .unwrap_or_default();
-    let resolved = Arc::from(provider::resolve_with(&provider, access));
+    let resolved = Arc::from(prepared.provider(access));
     let started = Instant::now();
     let spawned = Agent::spawn(
         resolved,
@@ -1574,7 +1594,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
     };
 
     let agent = provider::resolve(&provider);
-    let resume_session = match session {
+    let resume_session = match &session {
         SessionChoice::New => None,
         SessionChoice::Id(id) => {
             if !agent.can_resume() {
@@ -1582,32 +1602,30 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
                     message: format!("agent '{}' cannot resume a session", provider),
                 };
             }
-            Some(id)
+            Some(id.clone())
         }
         // Agents that report no sessions have no current one: tam would
         // resume the one it started them in, not the one they ended in.
-        SessionChoice::Current => match current {
-            Some(id) if agent.reports_sessions() => {
-                // Outside the lock: it reads the provider's files.
-                if !agent.session_exists(&dir, &id) {
-                    let hint = if chat {
-                        ""
-                    } else {
-                        " (R in the TUI, tam run --new-session)"
-                    };
-                    return Response::Error {
-                        message: format!(
-                            "the {} session of '{}' ({}) can no longer be resumed: start a \
-                             new one{}",
-                            provider, label, id, hint
-                        ),
-                    };
-                }
-                Some(id)
-            }
-            _ => None,
-        },
+        SessionChoice::Current => current.filter(|_| agent.reports_sessions()),
     };
+    // Outside the lock: it reads the provider's files (and writes pi's
+    // extension).
+    let prepared = provider::Prepared::new(&provider, &dir, resume_session.as_deref());
+    if let (SessionChoice::Current, Some(id)) = (&session, &resume_session) {
+        if !prepared.session_exists(&dir, id) {
+            let hint = if chat {
+                ""
+            } else {
+                " (R in the TUI, tam run --new-session)"
+            };
+            return Response::Error {
+                message: format!(
+                    "the {} session of '{}' ({}) can no longer be resumed: start a new one{}",
+                    provider, label, id, hint
+                ),
+            };
+        }
+    }
 
     // The spawn checks the member again (e.g. no agent started meanwhile).
     let response = handle_spawn(
@@ -1621,6 +1639,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
             prompt,
             member: Some(member),
             launch,
+            prepared: Some(prepared),
         },
     )
     .await;
@@ -1723,6 +1742,7 @@ async fn handle_hook_event(
     };
     let before = agent.info(agent_id).detail;
     let was = agent.current_state();
+    let context_before = agent.context_percent();
     let Some(result) = agent.handle_hook_event(event, payload) else {
         return Response::Error {
             message: format!("unknown hook event '{}' for agent '{}'", event, agent_id),
@@ -1733,6 +1753,10 @@ async fn handle_hook_event(
     let answered = autoclean::waits_on_user(was) && agent.current_state() != was;
 
     let changed = agent.info(agent_id).detail != before;
+    // Reported with the hook (pi's), not read by the context monitor.
+    let context = agent
+        .context_percent()
+        .filter(|_| agent.context_percent() != context_before);
     let session = agent
         .owner()
         .zip(agent.resumable_session())
@@ -1744,6 +1768,12 @@ async fn handle_hook_event(
                 info,
             });
         }
+    }
+    if let Some(context_percent) = context {
+        state.broadcast(Event::ContextUpdate {
+            id: agent_id.to_string(),
+            context_percent,
+        });
     }
     if let Some((member, session_id)) = session {
         state.record_hook_session(&member, &session_id);
@@ -2893,12 +2923,10 @@ async fn handle_inbox_hook(
     payload: Option<&serde_json::Value>,
 ) {
     let mut state = state.lock().await;
-    let Some(member) = state
-        .agents
-        .get(agent_id)
-        .and_then(Agent::owner)
-        .map(str::to_string)
-    else {
+    let Some((member, pi)) = state.agents.get(agent_id).and_then(|agent| {
+        let member = agent.owner()?.to_string();
+        Some((member, agent.provider_name() == "pi"))
+    }) else {
         return;
     };
     let field = |key: &str| {
@@ -2916,13 +2944,22 @@ async fn handle_inbox_hook(
                 for id in &ids {
                     state.record_delivery(id, true);
                 }
-            } else if inbox::is_user_prompt(prompt) {
+            } else if inbox::is_user_prompt(prompt) && !inbox::is_delivery(prompt) {
+                // A delivery whose messages are no longer in flight (pi
+                // reports the messages it was handed as they are steered
+                // in, a second time if pi takes one twice) is no turn.
                 state.inbox.reset_chain(&member);
                 if state.ledger.is_chat(&member) {
                     state.chat_turn(&member);
                 }
             }
         }
+        // pi's session is replaced (`/new`, `/resume`, `/fork`, `/reload`)
+        // or ends, its extension with it: as if the agent were gone. What
+        // it was handed and pi did not take is queued again, for the next
+        // session's waiter (registered after this: pi waits for this report
+        // before it starts the next session); its waiter, killed, is let go.
+        "SessionEnd" if pi => state.inbox.agent_gone(agent_id, Some(&member)),
         "Stop" => {
             let text = field("last_assistant_message").to_string();
             for id in state.inbox.turn_ended(&member) {

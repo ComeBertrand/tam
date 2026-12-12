@@ -76,7 +76,10 @@ impl Agent {
             reported_since: SystemTime::now(),
             context_percent: None,
             owner: None,
-            hook_data: HookData::default(),
+            hook_data: HookData {
+                prompt_pending: prompt.is_some(),
+                ..HookData::default()
+            },
             readable: Vec::new(),
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
@@ -176,6 +179,10 @@ impl Agent {
             // Pin a silence-derived state, so that a hook that changes no
             // state can't bring back a stale `working`.
             HookResult::Handled { state: None } => self.set_state(current),
+        }
+        // The context use the hook reported (pi's), kept as the monitor's.
+        if let Some(percent) = self.hook_data.context_percent.take() {
+            self.context_percent = Some(percent);
         }
         *self.hooks.entry(event.to_string()).or_default() += 1;
         Some(result)

@@ -1,0 +1,438 @@
+//! pi end to end: the real `tam`, its daemon (started by the first command,
+//! as for a user: the extension calls back into that binary), a real pi on
+//! the PATH and its real extension, with a fake model (`FAUX`: a provider
+//! that answers from directives in the prompt) and a permission gate
+//! (`GATE`, as pi's example) as global extensions in a temporary agent
+//! directory. Covered: a prompt with a bash tool call (working, then ready
+//! with its response, the context use), an agent started without a prompt
+//! waiting at it, a message arriving while pi works (steered, delivered),
+//! an interrupted turn (no response), a gate dialog (blocked on its title,
+//! answered by typing into pi through the daemon; refused: the denied
+//! call), and `/new` (pi goes on, messages still reach it).
+//!
+//! Skipped when pi is not on the PATH, unless `TAM_PI_E2E=1` (CI installs
+//! it). Everything runs with a cleared environment (no API key reaches pi),
+//! temporary HOME, XDG directories and pi agent directory, offline.
+//! Synchronised on states and on pi's screen, each with a deadline.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tam_proto::{AgentInfo, AgentState, MessageInfo, Request, Response, ServerMessage};
+
+/// The fake model. `TOOL:<cmd>`: a bash tool call running `<cmd>`, then
+/// `done: <its output>`; otherwise `reply to: <the prompt>`.
+const FAUX: &str = r#"
+import { fauxProvider, fauxAssistantMessage, fauxToolCall, fauxText } from "@earendil-works/pi-ai";
+
+function text(m) {
+	const c = m?.content;
+	if (typeof c === "string") return c;
+	if (!Array.isArray(c)) return "";
+	return c.filter((b) => b?.type === "text").map((b) => b.text).join("\n");
+}
+
+// What came after the model's last message, but for tam's notes (its
+// messages stay).
+const reply = (context) => {
+	const msgs = context.messages.filter((m) => m.role !== "system");
+	let i = msgs.length;
+	while (i > 0 && msgs[i - 1].role !== "assistant") i--;
+	const news = msgs.slice(i).filter((m) => !/^\[tam\] (?!Message)/.test(text(m)));
+	const tool = news.find((m) => m.role === "user" && /TOOL:/.test(text(m)));
+	if (tool) {
+		const cmd = text(tool).match(/TOOL:(.*)/)[1].trim();
+		return fauxAssistantMessage([fauxText("running it"), fauxToolCall("bash", { command: cmd })], { stopReason: "toolUse" });
+	}
+	const last = news[news.length - 1];
+	if (last?.role === "toolResult") return fauxAssistantMessage("done: " + text(last).trim().slice(0, 40));
+	return fauxAssistantMessage("reply to: " + text(last).slice(0, 60));
+};
+
+export default function (pi) {
+	const faux = fauxProvider({ models: [{ id: "faux-1", contextWindow: 100000 }] });
+	faux.setResponses(Array(200).fill(reply));
+	pi.registerProvider(faux.provider);
+}
+"#;
+
+/// A permission gate as pi's example has it: a dialog before a dangerous
+/// bash command, refused unless the user picks "Yes".
+const GATE: &str = r#"
+export default function (pi) {
+	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName !== "bash") return undefined;
+		const command = event.input.command;
+		if (!/\brm\s+-rf\b|\bsudo\b/.test(command)) return undefined;
+		const choice = await ctx.ui.select(`Dangerous command:\n\n  ${command}\n\nAllow?`, ["Yes", "No"]);
+		return choice === "Yes" ? undefined : { block: true, reason: "Blocked by user" };
+	});
+}
+"#;
+
+/// pi's settings: the faux model, and no intro, changelog or login offer
+/// on its first start (keys typed meanwhile would go to them).
+const SETTINGS: &str = r#"{
+  "defaultProvider": "faux",
+  "defaultModel": "faux-1",
+  "quietStartup": true,
+  "radiusIntroShown": true,
+  "lastChangelogVersion": "1.9.1"
+}"#;
+
+/// A stored key for the fake model's provider (which needs none): pi
+/// 1.9.1 sometimes loses a provider an extension registers, keyless, when
+/// it starts or replaces a session (its model then "unknown").
+const AUTH: &str = r#"{ "faux": { "type": "api_key", "key": "unused" } }"#;
+
+/// Below pi's silence fallback (30s), which would hide a lost report.
+const DEADLINE: Duration = Duration::from_secs(20);
+
+struct Env {
+    root: PathBuf,
+    path: String,
+    sock: PathBuf,
+}
+
+impl Env {
+    fn tam(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tam"));
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_RUNTIME_DIR", self.root.join("rt"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("PI_CODING_AGENT_DIR", self.root.join("pi"))
+            .env("PI_OFFLINE", "1")
+            .env("PI_SKIP_VERSION_CHECK", "1")
+            .current_dir(self.root.join("repo"))
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.tam(args).output().unwrap()
+    }
+
+    /// `tam …`, which must succeed; its stdout.
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "tam {args:?}: {:?}\n{}{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn request(&self, request: &Request) -> Response {
+        let mut stream = UnixStream::connect(&self.sock).unwrap();
+        let mut json = serde_json::to_string(request).unwrap();
+        json.push('\n');
+        stream.write_all(json.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line).unwrap();
+            assert!(!line.is_empty(), "the daemon closed the connection");
+            match serde_json::from_slice::<ServerMessage>(&line).unwrap() {
+                ServerMessage::Response(resp) => return resp,
+                ServerMessage::Event(_) => continue,
+            }
+        }
+    }
+
+    fn agent(&self, id: &str) -> Option<AgentInfo> {
+        match self.request(&Request::List) {
+            Response::Agents { agents } => agents.into_iter().find(|a| a.id == id),
+            other => panic!("List: {other:?}"),
+        }
+    }
+
+    fn messages(&self) -> Vec<MessageInfo> {
+        match self.request(&Request::ListMessages { task: None }) {
+            Response::Messages { messages } => messages,
+            other => panic!("ListMessages: {other:?}"),
+        }
+    }
+
+    /// pi's screen as text.
+    fn screen(&self, id: &str) -> String {
+        let screen = match self.request(&Request::Screen {
+            id: id.into(),
+            from: None,
+        }) {
+            Response::Screen { screen } => screen,
+            other => panic!("Screen: {other:?}"),
+        };
+        let size = |n: u16| std::num::NonZeroU16::new(n).unwrap();
+        let mut parser = vt100::Parser::new(size(screen.rows), size(screen.cols), 0);
+        parser.process(screen.contents.as_bytes());
+        parser.screen().contents()
+    }
+
+    fn keys(&self, id: &str, data: &str) {
+        let resp = self.request(&Request::Keys {
+            id: id.into(),
+            data: data.into(),
+        });
+        assert!(matches!(resp, Response::Ok), "Keys: {resp:?}");
+    }
+
+    /// Wait for `found` to give something, or fail.
+    fn until<T>(&self, id: &str, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(it) = found() {
+                return it;
+            }
+            if start.elapsed() > DEADLINE {
+                self.fail(id, &format!("{what}: not within {DEADLINE:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Fail showing the agent, pi's screen and the daemon's log.
+    fn fail(&self, id: &str, why: &str) -> ! {
+        let mut log = String::new();
+        if let Ok(files) = std::fs::read_dir(self.root.join("data/tam/log")) {
+            for file in files.flatten() {
+                log += &std::fs::read_to_string(file.path()).unwrap_or_default();
+            }
+        }
+        panic!(
+            "{why}\nagent: {:#?}\nscreen:\n{}\nlog:\n{log}",
+            self.agent(id),
+            self.screen(id),
+        );
+    }
+
+    fn until_state(&self, id: &str, what: &str, pick: impl Fn(&AgentInfo) -> bool) -> AgentInfo {
+        self.until(id, what, || self.agent(id).filter(|a| pick(a)))
+    }
+
+    fn until_shown(&self, id: &str, text: &str) {
+        self.until(id, &format!("{text:?} on pi's screen"), || {
+            self.screen(id).contains(text).then_some(())
+        });
+    }
+
+    /// Type a prompt into pi's editor and submit it, once pi shows it.
+    fn prompt(&self, id: &str, text: &str) {
+        self.keys(id, text);
+        self.until_shown(id, text);
+        self.keys(id, "\r");
+    }
+
+    /// `tam wait` until the agent stops working (before pi's silence
+    /// fallback could say so); then its state.
+    fn settled(&self, id: &str) -> AgentInfo {
+        let out = self.run(&["wait", id, "--timeout", "20"]);
+        if !out.status.success() {
+            self.fail(id, &format!("tam wait: {:?}", out.status.code()));
+        }
+        self.agent(id).expect("the agent is gone")
+    }
+
+    fn result(&self, id: &str) -> Option<String> {
+        let out = self.run(&["result", id]);
+        match out.status.code() {
+            Some(0) => Some(String::from_utf8(out.stdout).unwrap()),
+            Some(1) => None,
+            other => panic!(
+                "tam result: {other:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Stop the daemon and its agents, also when the test failed.
+        if let Ok(mut stream) = UnixStream::connect(&self.sock) {
+            let _ = stream.write_all(b"{\"type\":\"shutdown\"}\n");
+            let _ = BufReader::new(stream).read_until(b'\n', &mut Vec::new());
+        }
+    }
+}
+
+fn on_path(program: &str, path: &str) -> bool {
+    std::env::split_paths(path).any(|dir| dir.join(program).is_file())
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = tam_worktree::git::command()
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+#[test]
+fn pi_under_tam() {
+    let path = std::env::var("PATH").unwrap_or_default();
+    if !on_path("pi", &path) {
+        assert!(
+            std::env::var("TAM_PI_E2E").as_deref() != Ok("1"),
+            "TAM_PI_E2E=1 but pi is not on the PATH"
+        );
+        eprintln!("pi is not on the PATH: skipped (TAM_PI_E2E=1 makes this a failure)");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["home", "rt", "data", "config/tam", "pi/extensions", "repo"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("pi/settings.json"), SETTINGS).unwrap();
+    std::fs::write(root.join("pi/auth.json"), AUTH).unwrap();
+    std::fs::write(root.join("pi/extensions/faux.js"), FAUX).unwrap();
+    std::fs::write(root.join("pi/extensions/gate.js"), GATE).unwrap();
+    std::fs::write(
+        root.join("config/tam/config.toml"),
+        format!(
+            "[agent]\nprogram = \"pi\"\n\n[worktree]\nroot = \"{}\"\n",
+            root.join("wt").display()
+        ),
+    )
+    .unwrap();
+    let repo = root.join("repo");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let env = Env {
+        sock: root.join("rt/tam/sock"),
+        root,
+        path,
+    };
+
+    // A prompt with a bash tool call: working until its turn ends (`tam
+    // wait` would return at once on an early ready), then ready with the
+    // response, and the context use the extension reported.
+    let receipt: Value = serde_json::from_str(&env.ok(&[
+        "new",
+        "feat",
+        "-p",
+        "TOOL:echo hello-from-bash",
+        "-d",
+        "--json",
+    ]))
+    .unwrap();
+    let id = receipt["members"][0]["id"].as_str().unwrap().to_string();
+    let dir = PathBuf::from(receipt["members"][0]["dir"].as_str().unwrap());
+    assert_eq!(receipt["members"][0]["agent"], "pi");
+    let agent = env.settled(&id);
+    assert_eq!(agent.state, AgentState::Ready, "{agent:#?}");
+    assert_eq!(env.result(&id).as_deref(), Some("done: hello-from-bash\n"));
+    assert!(agent.context_percent.is_some(), "{agent:#?}");
+    assert!(agent.detail.session_id.is_some(), "{agent:#?}");
+
+    // Started without a prompt: ready at it, long before the silence
+    // fallback could say so.
+    let idle: Value = serde_json::from_str(&env.ok(&["new", "idle", "-d", "--json"])).unwrap();
+    let idle = idle["members"][0]["id"].as_str().unwrap().to_string();
+    let out = env.run(&["wait", &idle, "--timeout", "20"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.agent(&idle).unwrap().state, AgentState::Ready);
+    env.ok(&["stop", &idle]);
+
+    // A message arriving while pi works is steered into the turn, and
+    // delivered there.
+    env.until_shown(&id, "faux-1");
+    env.prompt(
+        &id,
+        "TOOL:until [ -f go1 ]; do sleep 0.1; done; echo released",
+    );
+    env.until_state(&id, "working", |a| a.state == AgentState::Working);
+    env.ok(&["msg", &id, "hello while busy"]);
+    env.until_shown(&id, "Steering:");
+    std::fs::write(dir.join("go1"), "").unwrap();
+    let agent = env.settled(&id);
+    assert_eq!(agent.state, AgentState::Ready, "{agent:#?}");
+    let message = env
+        .messages()
+        .into_iter()
+        .find(|m| m.text == "hello while busy")
+        .unwrap();
+    assert!(message.delivered_at.is_some(), "{message:#?}");
+    let response = env.result(&id).unwrap();
+    assert!(response.contains("hello while busy"), "{response}");
+
+    // An interrupted turn: ready, with no response.
+    env.prompt(&id, "TOOL:sleep 30");
+    env.until_state(&id, "working", |a| a.state == AgentState::Working);
+    env.keys(&id, "\x1b");
+    let agent = env.settled(&id);
+    assert_eq!(agent.state, AgentState::Ready, "{agent:#?}");
+    assert_eq!(env.result(&id), None);
+
+    // A gate dialog during a tool call: blocked on its title, until it is
+    // answered by typing into pi.
+    env.prompt(&id, "TOOL:echo sudo yes");
+    let agent = env.until_state(&id, "blocked", |a| a.state == AgentState::Blocked);
+    let pending = agent.detail.pending.clone().unwrap();
+    assert_eq!(pending.tool.as_deref(), Some("bash"));
+    assert!(
+        pending
+            .summary
+            .contains("Dangerous command: echo sudo yes Allow?"),
+        "{pending:?}"
+    );
+    assert!(agent.detail.ask.is_none(), "tam answers nothing for pi");
+    env.until_shown(&id, "Allow?");
+    env.keys(&id, "\r");
+    env.until_state(&id, "the dialog answered", |a| {
+        a.state != AgentState::Blocked
+    });
+    let agent = env.settled(&id);
+    assert_eq!(agent.state, AgentState::Ready, "{agent:#?}");
+    assert!(agent.detail.pending.is_none(), "{agent:#?}");
+    assert_eq!(env.result(&id).as_deref(), Some("done: sudo yes\n"));
+
+    // Refused: the call the gate blocked, with its input and reason.
+    env.prompt(&id, "TOOL:echo rm -rf no");
+    env.until_state(&id, "blocked", |a| a.state == AgentState::Blocked);
+    env.until_shown(&id, "Allow?");
+    env.keys(&id, "\x1b[B\r");
+    env.until_state(&id, "the dialog answered", |a| {
+        a.state != AgentState::Blocked
+    });
+    let agent = env.settled(&id);
+    assert_eq!(agent.state, AgentState::Ready, "{agent:#?}");
+    let denied = agent.detail.denied.clone().unwrap();
+    assert_eq!(denied.tool, "bash");
+    assert_eq!(denied.summary.as_deref(), Some("echo rm -rf no"));
+    assert_eq!(denied.reason.as_deref(), Some("Blocked by user"));
+
+    // `/new`: a new session in the same pi, which messages still reach.
+    let session = agent.detail.session_id.clone();
+    let pid = agent.pid;
+    env.prompt(&id, "/new");
+    let agent = env.until_state(&id, "a new session", |a| {
+        a.detail.session_id != session && a.state == AgentState::Ready
+    });
+    assert_eq!(agent.pid, pid);
+    env.ok(&["msg", &id, "hello after new"]);
+    env.until(&id, "the message delivered", || {
+        env.messages()
+            .into_iter()
+            .find(|m| m.text == "hello after new" && m.delivered_at.is_some())
+    });
+    env.settled(&id);
+    let response = env.result(&id).unwrap();
+    assert!(response.contains("hello after new"), "{response}");
+    assert_eq!(env.agent(&id).unwrap().pid, pid);
+}

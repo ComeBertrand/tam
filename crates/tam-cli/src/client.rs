@@ -72,6 +72,15 @@ impl Client {
 
     /// Connect to the daemon, starting it if necessary.
     pub async fn connect() -> Result<Self> {
+        let mut client = Self::connect_any_version().await?;
+        client.handshake().await?;
+        Ok(client)
+    }
+
+    /// Like `connect`, to a daemon of any protocol version: for `tam
+    /// shutdown`, what a version mismatch says to run, whose request every
+    /// version reads the same.
+    pub async fn connect_any_version() -> Result<Self> {
         let socket_path = tam_proto::default_socket_path();
 
         let stream = match UnixStream::connect(&socket_path).await {
@@ -109,14 +118,12 @@ impl Client {
         };
 
         let (reader, writer) = stream.into_split();
-        let mut client = Self {
+        Ok(Self {
             reader: BufReader::new(reader),
             writer,
             pending_events: VecDeque::new(),
             line: Vec::new(),
-        };
-        client.handshake().await?;
-        Ok(client)
+        })
     }
 
     /// Perform protocol version handshake with the daemon.

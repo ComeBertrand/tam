@@ -10,6 +10,8 @@ program = "pi"
 
 `tam new`, `tam run`, `tam chat` and the dashboard start pi from then on. A running dashboard picks the change up at the next start; the agents and chats already running keep going. A chat keeps the agent it was made with: its session, its name and its history are that agent's (see [Chats](chats.md)).
 
+After upgrading from a tam without pi, the daemon the older tam started may still be running: tam refuses to talk to it and says so. `tam shutdown` stops it (and its agents), and the next command starts the new one.
+
 ## The extension
 
 pi has no hooks. tam writes an extension to `$XDG_DATA_HOME/tam/agents/pi-<hash>.js` (by default `~/.local/share/tam/agents/`) and loads it at every start with `pi --extension <file>`: nothing is added to your pi settings or extensions, and the file is tam's. It is named after what it holds, which includes the path of the `tam` that wrote it, so two tams (a release and a development build) never write the same file; an older tam's `pi.js` there is no longer used. It runs `tam hook-notify` for each of pi's events, which is how the daemon learns an agent's state, its session, its task and its peers, and it runs `tam inbox-wait` to hand it the messages waiting for it. Should tam fail to write the file (the daemon's log says so), that agent runs without it: nothing reports its state or session, nothing refuses its edits in the other members' worktrees, and messages to it wait for the member's next agent, as `tam msg` then says.

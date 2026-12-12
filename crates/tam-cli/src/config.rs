@@ -274,8 +274,9 @@ const RESERVED_KEYS: &[char] = &[
 
 /// The dashboard's keys a custom command may still bind: those that came
 /// after custom commands could have taken them (a config that binds one
-/// keeps working, every command reads it, agents' hooks too). Bound, the
-/// key runs the custom command, and the dashboard's action has no key.
+/// keeps working: every command reads it, but `hook-notify` and
+/// `inbox-wait`). Bound, the key runs the custom command, and the
+/// dashboard's action has no key.
 pub const YIELDING_KEYS: &[char] = &['c', 'p', 'N', 'v', 'x'];
 
 fn validate_custom_commands(commands: &[CustomCommand]) -> Result<()> {

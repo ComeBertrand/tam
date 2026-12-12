@@ -1460,9 +1460,9 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         ("TAM_SOCKET", socket_path.as_str()),
     ];
 
-    // A member's task directory is there for any agent; a Claude agent
-    // also reaches it and reads the other members' worktrees (see
-    // `brief::access`).
+    // A member's task directory is there for any agent; Claude and pi
+    // agents are also told what they may reach, the task directory and the
+    // other members' worktrees, read only (see `brief::access`).
     let access = member
         .as_deref()
         .and_then(|member| state.member_access(member))

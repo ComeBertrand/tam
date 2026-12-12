@@ -1,9 +1,10 @@
-//! A pi agent: tam writes the extension pi loads (`pi --extension <path>`)
-//! and pi's events, in the payload shape of Claude's hooks, drive the
-//! agent's state and session as Claude's do; pi's own (`Pi…`) add what
-//! Claude has hooks for: a run another extension started, an interrupt,
-//! another extension's dialog, and its context use. (The extension itself
-//! runs in a real pi in `tam-cli`'s `pi_e2e.rs`.)
+//! A pi agent: tam writes the extension pi loads (`pi --extension <path>`),
+//! names the other members' worktrees to it (read only), and pi's events,
+//! in the payload shape of Claude's hooks, drive the agent's state and
+//! session as Claude's do; pi's own (`Pi…`) add what Claude has hooks for:
+//! a run another extension started, an interrupt, another extension's
+//! dialog, and its context use. (The extension itself runs in a real pi in
+//! `tam-cli`'s `pi_e2e.rs`.)
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -148,17 +149,26 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
     fake_pi(&bin, &report);
     let work = root.join("app--feat");
     std::fs::create_dir_all(&work).unwrap();
+    let peer = root.join("web--feat");
+    std::fs::create_dir_all(&peer).unwrap();
 
     start_daemon(&sock, &ledger).await;
     let mut cmd = Conn::connect(&sock).await;
     let member = match cmd
         .request(&Request::CreateTask {
             name: "feat".into(),
-            members: vec![tam_proto::NewMember {
-                repo_root: PathBuf::from("/src/app"),
-                branch: "feat".into(),
-                dir: work.clone(),
-            }],
+            members: vec![
+                tam_proto::NewMember {
+                    repo_root: PathBuf::from("/src/app"),
+                    branch: "feat".into(),
+                    dir: work.clone(),
+                },
+                tam_proto::NewMember {
+                    repo_root: PathBuf::from("/src/web"),
+                    branch: "feat".into(),
+                    dir: peer.clone(),
+                },
+            ],
         })
         .await
     {
@@ -188,8 +198,9 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
         other => panic!("expected Running, got {other:?}"),
     }
 
-    // What the daemon wrote, and how pi was started: the extension first, a
-    // prompt that begins with `-` after `--`.
+    // What the daemon wrote, and how pi was started: the extension first,
+    // the peer's worktree it refuses edits in, a prompt that begins with `-`
+    // after `--`.
     let args = read_report(&report).await;
     let extension = PathBuf::from(&args[1]);
     assert_eq!(
@@ -204,6 +215,7 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
         [
             "--extension".to_string(),
             extension.display().to_string(),
+            format!("--tam-read-only=[\"{}\"]", peer.display()),
             "--model".to_string(),
             "x".to_string(),
             "--".to_string(),
@@ -227,6 +239,12 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
     {
         Response::HookContext { context } => {
             assert!(context.contains("feat"), "{context}");
+            assert!(
+                context.contains(&peer.display().to_string())
+                    && context
+                        .contains("You can read the other members' worktrees, not edit them."),
+                "{context}"
+            );
         }
         other => panic!("expected HookContext, got {other:?}"),
     }

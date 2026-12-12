@@ -8,7 +8,10 @@
 //! waiting at it, a message arriving while pi works (steered, delivered),
 //! an interrupted turn (no response), a gate dialog (blocked on its title,
 //! answered by typing into pi through the daemon; refused: the denied
-//! call), and `/new` (pi goes on, messages still reach it).
+//! call), `/new` (pi goes on, messages still reach it), and a task of two
+//! repositories (pi's `write` and `edit` refused in the other member's
+//! worktree, also through a link, from another tool and after `/new`,
+//! with tam's reason and no denial shown; its own worktree written).
 //!
 //! Skipped when pi is not on the PATH, unless `TAM_PI_E2E=1` (CI installs
 //! it). Everything runs with a cleared environment (no API key reaches pi),
@@ -24,10 +27,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tam_proto::{AgentInfo, AgentState, MessageInfo, Request, Response, ServerMessage};
 
-/// The fake model. `TOOL:<cmd>`: a bash tool call running `<cmd>`, then
-/// `done: <its output>`; otherwise `reply to: <the prompt>`.
+/// The fake model. `TOOL:<cmd>`: a bash tool call running `<cmd>`;
+/// `WRITE:<path>`, `EDIT:<path>` (`hi` to `bye`): pi's file tools on
+/// `<path>`; `RELAY:<path>`: a tool of its own writing `<path>` through
+/// pi's `write`; each then `done: <the tool's output>`. Otherwise `reply
+/// to: <the prompt>`.
 const FAUX: &str = r#"
 import { fauxProvider, fauxAssistantMessage, fauxToolCall, fauxText } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 
 function text(m) {
 	const c = m?.content;
@@ -36,6 +43,14 @@ function text(m) {
 	return c.filter((b) => b?.type === "text").map((b) => b.text).join("\n");
 }
 
+// The tool call each directive asks for.
+const calls = {
+	TOOL: (arg) => fauxToolCall("bash", { command: arg }),
+	WRITE: (arg) => fauxToolCall("write", { path: arg, content: "written by pi\n" }),
+	EDIT: (arg) => fauxToolCall("edit", { path: arg, edits: [{ oldText: "hi", newText: "bye" }] }),
+	RELAY: (arg) => fauxToolCall("relay", { path: arg }),
+};
+
 // What came after the model's last message, but for tam's notes (its
 // messages stay).
 const reply = (context) => {
@@ -43,13 +58,14 @@ const reply = (context) => {
 	let i = msgs.length;
 	while (i > 0 && msgs[i - 1].role !== "assistant") i--;
 	const news = msgs.slice(i).filter((m) => !/^\[tam\] (?!Message)/.test(text(m)));
-	const tool = news.find((m) => m.role === "user" && /TOOL:/.test(text(m)));
-	if (tool) {
-		const cmd = text(tool).match(/TOOL:(.*)/)[1].trim();
-		return fauxAssistantMessage([fauxText("running it"), fauxToolCall("bash", { command: cmd })], { stopReason: "toolUse" });
+	const directive = /(TOOL|WRITE|EDIT|RELAY):(.*)/;
+	const asked = news.find((m) => m.role === "user" && directive.test(text(m)));
+	if (asked) {
+		const [, kind, arg] = text(asked).match(directive);
+		return fauxAssistantMessage([fauxText("running it"), calls[kind](arg.trim())], { stopReason: "toolUse" });
 	}
 	const last = news[news.length - 1];
-	if (last?.role === "toolResult") return fauxAssistantMessage("done: " + text(last).trim().slice(0, 40));
+	if (last?.role === "toolResult") return fauxAssistantMessage("done: " + text(last).trim().slice(0, 400));
 	return fauxAssistantMessage("reply to: " + text(last).slice(0, 60));
 };
 
@@ -57,6 +73,17 @@ export default function (pi) {
 	const faux = fauxProvider({ models: [{ id: "faux-1", contextWindow: 100000 }] });
 	faux.setResponses(Array(200).fill(reply));
 	pi.registerProvider(faux.provider);
+	// A tool that calls another, as pi's codemode does.
+	pi.registerTool({
+		name: "relay",
+		label: "relay",
+		description: "Write a file through the write tool",
+		parameters: Type.Object({ path: Type.String() }),
+		async execute(_id, { path }, signal, _onUpdate, ctx) {
+			const call = await ctx.executeTool("write", { path, content: "relayed\n" }, { signal });
+			return { content: call.result.content, details: {} };
+		},
+	});
 }
 "#;
 
@@ -234,6 +261,16 @@ impl Env {
         self.keys(id, "\r");
     }
 
+    /// Type `text` as a prompt; the response of the turn it starts (one
+    /// other than the last turn's).
+    fn turn(&self, id: &str, text: &str) -> String {
+        let before = self.result(id);
+        self.prompt(id, text);
+        self.until(id, &format!("the response to {text:?}"), || {
+            self.result(id).filter(|r| Some(r) != before.as_ref())
+        })
+    }
+
     /// `tam wait` until the agent stops working (before pi's silence
     /// fallback could say so); then its state.
     fn settled(&self, id: &str) -> AgentInfo {
@@ -311,8 +348,12 @@ fn pi_under_tam() {
     )
     .unwrap();
     let repo = root.join("repo");
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let web = root.join("web");
+    for dir in [&repo, &web] {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    }
     let env = Env {
         sock: root.join("rt/tam/sock"),
         root,
@@ -435,4 +476,73 @@ fn pi_under_tam() {
     let response = env.result(&id).unwrap();
     assert!(response.contains("hello after new"), "{response}");
     assert_eq!(env.agent(&id).unwrap().pid, pid);
+
+    // A task of two repositories: pi's file tools write in the agent's own
+    // worktree, never in the other member's (tam's reason comes back as the
+    // tool's result), also through a link and from another tool. No denial
+    // is shown: as Claude's deny rule, tam's refusal is no permission
+    // asked.
+    let pair: Value = serde_json::from_str(&env.ok(&[
+        "new",
+        "pair",
+        "-r",
+        repo.to_str().unwrap(),
+        "-r",
+        web.to_str().unwrap(),
+        "-d",
+        "--json",
+    ]))
+    .unwrap();
+    let id = pair["members"][0]["id"].as_str().unwrap().to_string();
+    let own = PathBuf::from(pair["members"][0]["dir"].as_str().unwrap());
+    let peer = PathBuf::from(pair["members"][1]["dir"].as_str().unwrap());
+    assert!(own.ends_with("repo--pair") && peer.ends_with("web--pair"));
+    std::fs::write(peer.join("notes.txt"), "hi\n").unwrap();
+    std::os::unix::fs::symlink(&peer, own.join("peer-link")).unwrap();
+    env.settled(&id);
+    env.until_shown(&id, "faux-1");
+
+    let refused = |response: &str, tool: &str, path: &str| {
+        let reason = format!(
+            "done: tam refused this {tool}: {path} is in {}, another member's worktree, which \
+             you can read but not edit. Ask that member for the change instead (tam msg; tam \
+             peers says whose worktree it is).",
+            peer.display()
+        );
+        assert_eq!(response.trim_end(), reason);
+    };
+    let response = env.turn(&id, "WRITE:../web--pair/new.txt");
+    refused(&response, "write", "../web--pair/new.txt");
+    assert!(!peer.join("new.txt").exists());
+
+    let response = env.turn(&id, "EDIT:peer-link/notes.txt");
+    refused(&response, "edit", "peer-link/notes.txt");
+    assert_eq!(
+        std::fs::read_to_string(peer.join("notes.txt")).unwrap(),
+        "hi\n"
+    );
+
+    let response = env.turn(&id, "RELAY:../web--pair/relayed.txt");
+    refused(&response, "write", "../web--pair/relayed.txt");
+    assert!(!peer.join("relayed.txt").exists());
+
+    let response = env.turn(&id, "WRITE:own.txt");
+    assert_eq!(response.trim_end(), "done: Successfully wrote to own.txt");
+    assert_eq!(
+        std::fs::read_to_string(own.join("own.txt")).unwrap(),
+        "written by pi\n"
+    );
+    let agent = env.settled(&id);
+    assert_eq!(agent.state, AgentState::Ready, "{agent:#?}");
+    assert!(agent.detail.denied.is_none(), "{agent:#?}");
+
+    // Still refused in a new session of the same pi.
+    let session = agent.detail.session_id.clone();
+    env.prompt(&id, "/new");
+    env.until_state(&id, "a new session", |a| {
+        a.detail.session_id != session && a.state == AgentState::Ready
+    });
+    let response = env.turn(&id, "WRITE:../web--pair/after-new.txt");
+    refused(&response, "write", "../web--pair/after-new.txt");
+    assert!(!peer.join("after-new.txt").exists());
 }

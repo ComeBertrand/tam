@@ -249,7 +249,7 @@ adopt). `tam-cli` depends on all three.
   (`project_trust` with a UI, reported after 1s unless the session started:
   a question, cleared by the next `SessionStart`; the handler returns
   `undecided`, tam never answers trust), and `PermissionDenied` for a call
-  another extension blocked (tam's `tool_call` fired, no `tool_result`,
+  another extension blocked (past tam's `tool_call`, no `tool_result`,
   not aborted). Never `PermissionRequest`: the daemon holds no `WaitAnswer`
   for pi. `Stop`, `PostToolUse` and `SessionStart` carry pi's
   `getContextUsage()` (`context_tokens`, `context_window`):
@@ -277,8 +277,18 @@ adopt). `tam-cli` depends on all three.
   true; `session_exists(dir, id)` (the agent's directory: pi's sessions are
   per directory) and `build_command` ask `sessions::pi_sessions(dir)` (the
   one reader of pi's directories, see Chats) for the file.
-  No `TaskAccess` (`grants_access` is
-  Claude's: pi cannot deny edits), no answers (`answer.rs` is Claude's
+  `TaskAccess` (`grants_access`): only `read_only` (pi reaches any
+  directory), as `--tam-read-only=<JSON array>` after `--extension` (one
+  value: pi keeps the last of a repeated flag; only with the extension,
+  which registers it before it checks `TAM_AGENT_ID`: pi exits on a flag
+  nothing registered), read and resolved at each `session_start` (pi has
+  the value only after load). tam's `tool_call` handler, the first one,
+  blocks `edit`/`write`, nested calls too, whose `path` (resolved as pi's
+  `resolveToCwd` does, from `ctx.cwd`, then through links: the nearest
+  existing ancestor, a dangling link followed) is in one: `{ block, reason
+  }`, the reason naming the worktree and `tam msg`. Such a call is not
+  `gated`: no `PermissionDenied` (Claude's deny rule shows none either).
+  Bash still writes there. No answers (`answer.rs` is Claude's
   `PermissionRequest`: a pi agent waits on dialogs the user answers in pi,
   attached or typing in the pane). A pi agent silent for 30s while working
   falls back to ready (`PI_SILENT_WORKING_TIMEOUT`: pi reports its turns'
@@ -881,7 +891,9 @@ adopt). `tam-cli` depends on all three.
   task directory, the peers' existing worktrees) and `deny` of
   `Edit(//<peer>/**)`. Not `--add-dir`: variadic, it would take the prompt
   as a directory. Claude restores neither on `--resume`: every spawn passes
-  them (`provider::grants_access`: not to a test's plain program).
+  them (`provider::grants_access`: Claude and pi, not a test's plain
+  program). pi agents get the peers' worktrees in tam's extension's flag,
+  which refuses pi's `edit` and `write` there (see pi).
   CLI (`tam-cli/src/brief.rs`): `tam new --brief REF` (set after
   `CreateMembers`, before the agents start), `tam brief [NAME] [--set REF |
   --local] [--json]`, and `tam peers` shows it. `[[brief.patterns]]`
@@ -1245,7 +1257,8 @@ cargo test
 - Unit tests are inline in each module (~340 across all crates)
 - Integration tests in `crates/tam-daemon/tests/` (~60 async tests, real
   sockets/PTYs/git repos; `pi.rs`: a fake `pi` started with the extension tam
-  writes, and the events that extension forwards driving a member's state,
+  writes and the peer's worktree in its flag (the start note saying it can
+  read it), and the events that extension forwards driving a member's state,
   session and run: a gate dialog blocked then released, context use pushed
   as `ContextUpdate`, an aborted run without response; `merge.rs`: merge/split replies, events and what
   fake Claude agents are told at their next prompt or tool call; `answer.rs`:
@@ -1263,7 +1276,10 @@ cargo test
   `TAM_PI_E2E=1`, CI's `pi` job): a tool call to ready with its response
   and context use, ready at start without a prompt, a message steered
   into a run and delivered, an interrupt with no response, a gate dialog
-  blocked on its title and answered by `Keys`, a denied call, `/new`;
+  blocked on its title and answered by `Keys`, a denied call, `/new`, a
+  task of two repositories: `write`/`edit` refused in the peer's worktree
+  (a relative path, a link, a tool's own call) with tam's reason and no
+  denial, also after `/new`, a `write` in its own;
   `merge_split.rs`: `tam merge`/`tam split` text, `--json` and exit statuses;
   `merge_note.rs`: after a merge, the real `tam hook-notify` prints the note
   once, at the next tool call or prompt;

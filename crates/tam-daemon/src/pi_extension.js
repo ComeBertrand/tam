@@ -13,6 +13,10 @@
  * `TAM_AGENT_ID` (the daemon that spawned the agent sets it), so the
  * extension does nothing.
  *
+ * It also refuses pi's `edit` and `write` tools in the other members'
+ * worktrees, which tam names in the `--tam-read-only` flag, as Claude's
+ * settings deny edits there. pi's bash still writes anywhere.
+ *
  * pi awaits most handlers: a report holds pi up until the daemon answers,
  * 5 s at most. Nothing here may throw into pi (a `tool_call` handler that
  * throws blocks the call), and nothing may call pi once its session is
@@ -20,11 +24,21 @@
  * throws, and a throw in a child process's callback ends pi.
  */
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { readlinkSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** The tam that started this agent: `hook-notify`, `inbox-wait`. */
 const TAM = __TAM_PROGRAM__;
 const AGENT = process.env.TAM_AGENT_ID || "";
+
+/** The flag naming the directories the agent may read, not edit: a JSON
+ * array (pi keeps one value per flag). */
+const READ_ONLY_FLAG = "tam-read-only";
+
+/** The tools that write files, given their `path`. */
+const FILE_TOOLS = ["edit", "write"];
 
 /** How long a report may take: as long as Claude gives its hooks. */
 const REPORT_TIMEOUT_MS = 5000;
@@ -87,6 +101,56 @@ function report(name, payload) {
 	return sent;
 }
 
+/** The spaces pi reads as plain ones in a tool's path. */
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * The file a tool's `path` names, as pi's file tools resolve it
+ * (`resolveToCwd`): unicode spaces as spaces, one leading `@` dropped, `~`
+ * expanded, a `file://` URL as its path, relative to `cwd`.
+ */
+function toolPath(path, cwd) {
+	let p = path.replace(UNICODE_SPACES, " ");
+	if (p.startsWith("@")) p = p.slice(1);
+	if (p === "~") p = homedir();
+	else if (p.startsWith("~/")) p = join(homedir(), p.slice(2));
+	if (/^file:\/\//.test(p)) p = fileURLToPath(p);
+	return resolve(cwd, p);
+}
+
+/**
+ * `path` with its links resolved: for a file not there yet (one `write`
+ * creates), its nearest existing directory's, the rest appended, and a
+ * dangling link followed as writing through it would. `null` when nothing
+ * resolves.
+ */
+function real(path, links = 0) {
+	const rest = [];
+	let at = path;
+	for (;;) {
+		try {
+			at = realpathSync.native(at);
+			break;
+		} catch {}
+		const up = dirname(at);
+		if (up === at) return null;
+		rest.unshift(basename(at));
+		at = up;
+	}
+	if (!rest.length) return at;
+	let target = null;
+	try {
+		target = readlinkSync(join(at, rest[0]));
+	} catch {}
+	if (target === null || links >= 40) return join(at, ...rest);
+	return real(join(resolve(at, target), ...rest.slice(1)), links + 1);
+}
+
+/** Whether `path` is `dir` or below it (both resolved). */
+function within(path, dir) {
+	return path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+}
+
 /** The text of a message's content. */
 function textOf(message) {
 	const content = message?.content;
@@ -99,6 +163,11 @@ function textOf(message) {
 }
 
 export default function (pi) {
+	// Whatever the agent: pi refuses to start on a flag nothing registered.
+	pi.registerFlag(READ_ONLY_FLAG, {
+		type: "string",
+		description: "Directories the agent may read but not edit, as a JSON array (tam)",
+	});
 	if (!AGENT) return;
 
 	/** This runtime's session was torn down: `pi` and its contexts are stale. */
@@ -122,14 +191,55 @@ export default function (pi) {
 	const inbox = [];
 	/** A compaction runs: pi refuses prompts meanwhile. */
 	let compacting = false;
-	/** The tool calls in flight, not a tool's own calls: name, input, and
-	 * whether tam's `tool_call` and `tool_result` saw them. */
+	/** The tool calls in flight, not a tool's own calls: name, input,
+	 * whether they got past tam's `tool_call` (to the other extensions'),
+	 * and whether `tool_result` saw them. */
 	const calls = new Map();
+	/** The other members' worktrees, as tam named them and resolved: read
+	 * at each session start (pi has the flag's value only then). */
+	let readOnly = [];
 	/** The last call `tool_call` saw: another extension's dialog that
 	 * opens now is about it (tam's handlers run first). */
 	let gating = null;
 	/** A dialog was reported as what the agent waits on. */
 	let waiting = false;
+
+	/** The directories of the `--tam-read-only` flag, resolved (as given
+	 * when they cannot be). */
+	const readOnlyDirs = () => {
+		try {
+			const dirs = JSON.parse(pi.getFlag(READ_ONLY_FLAG) || "[]");
+			return dirs
+				.filter((dir) => typeof dir === "string")
+				.map((dir) => ({ dir, real: real(dir) ?? resolve(dir) }));
+		} catch {
+			return [];
+		}
+	};
+
+	/**
+	 * Why tam refuses a tool call: an `edit` or `write` of a file in another
+	 * member's worktree, as Claude's settings deny. `null` for any other,
+	 * and for a path pi cannot resolve either (its tool fails the call).
+	 */
+	const refusal = (event, ctx) => {
+		try {
+			const path = event.input?.path;
+			if (!readOnly.length || !FILE_TOOLS.includes(event.toolName) || typeof path !== "string") {
+				return null;
+			}
+			const file = real(toolPath(path, ctx.cwd));
+			const peer = file && readOnly.find((ro) => within(file, ro.real));
+			if (!peer) return null;
+			return (
+				`tam refused this ${event.toolName}: ${path} is in ${peer.dir}, another member's ` +
+				"worktree, which you can read but not edit. Ask that member for the change instead " +
+				"(tam msg; tam peers says whose worktree it is)."
+			);
+		} catch {
+			return null;
+		}
+	};
 
 	/** Call pi unless this runtime is gone; never throws. */
 	const live = (call) => {
@@ -245,6 +355,7 @@ export default function (pi) {
 	});
 
 	pi.on("session_start", async (event, ctx) => {
+		readOnly = readOnlyDirs();
 		started = true;
 		clearTimeout(trustTimer);
 		compacting = false;
@@ -351,14 +462,20 @@ export default function (pi) {
 		calls.set(event.toolCallId, { name: event.toolName, input: event.args ?? {} });
 	});
 
-	pi.on("tool_call", (event) => {
-		// A tool's own calls (`ctx.executeTool`) are part of it.
-		if (event.parentToolCallId) return;
-		const call = calls.get(event.toolCallId);
-		if (!call) return;
-		call.input = event.input ?? call.input;
-		call.gated = true;
-		gating = event.toolCallId;
+	pi.on("tool_call", (event, ctx) => {
+		// tam's handler runs first: a call it refuses reaches no other
+		// extension, and is no denial of theirs. A tool's own calls
+		// (`ctx.executeTool`) are refused alike, and are part of it.
+		const refused = refusal(event, ctx);
+		const call = event.parentToolCallId ? undefined : calls.get(event.toolCallId);
+		if (call) {
+			call.input = event.input ?? call.input;
+			if (!refused) {
+				call.gated = true;
+				gating = event.toolCallId;
+			}
+		}
+		if (refused) return { block: true, reason: refused };
 	});
 
 	pi.on("tool_result", (event) => {

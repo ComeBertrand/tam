@@ -698,6 +698,12 @@ fn find_last_usage(content: &str) -> Option<(ClaudeUsage, Option<String>)> {
 /// The extension tam writes for pi and loads with `--extension`.
 const PI_EXTENSION: &str = include_str!("pi_extension.js");
 
+/// The extension's flag naming the directories its agent may read but not
+/// edit: a JSON array, one value (pi keeps the last of a repeated flag).
+/// Only with the extension, which registers it: pi refuses to start on a
+/// flag nothing registered.
+const PI_READ_ONLY_FLAG: &str = "--tam-read-only";
+
 /// How long a working pi agent's PTY may stay silent before it is taken as
 /// back at the prompt: pi draws its spinner while a turn runs, nothing at
 /// the prompt. Only a backstop for a report that never came (the extension
@@ -720,6 +726,9 @@ const PI_TRUST_QUESTION: &str = "Trust project folder?";
 /// folder. Nothing of it is answered through tam (no `Ask`): the user
 /// types into the agent. The context use comes with the extension's
 /// reports (pi's session file has the tokens but not the model's limit).
+/// A member's agent gets its `TaskAccess` as the extension's flag: pi
+/// reaches any directory already, and the extension refuses its `edit` and
+/// `write` tools in the read-only ones (its bash still writes there).
 pub struct PiProvider {
     /// The executable the extension runs (`hook-notify`, `inbox-wait`).
     /// `None` (`current_exe` failed): no extension, so no hooks.
@@ -727,6 +736,8 @@ pub struct PiProvider {
     /// The directory the extension is written in
     /// (`$XDG_DATA_HOME/tam/agents`).
     agents: Option<PathBuf>,
+    /// The other members' worktrees (`TaskAccess::read_only`).
+    read_only: Vec<PathBuf>,
 }
 
 impl PiProvider {
@@ -736,6 +747,7 @@ impl PiProvider {
         Self {
             program: std::env::current_exe().ok(),
             agents: tam_worktree::xdg::data_home().map(|data| data.join("tam").join("agents")),
+            read_only: Vec::new(),
         }
     }
 
@@ -745,6 +757,7 @@ impl PiProvider {
         Self {
             program: Some(program),
             agents: Some(agents),
+            read_only: Vec::new(),
         }
     }
 
@@ -787,6 +800,14 @@ impl Provider for PiProvider {
         cmd.current_dir(dir);
         if let Some(extension) = self.write_extension() {
             cmd.arg("--extension").arg(extension);
+            if !self.read_only.is_empty() {
+                let dirs: Vec<String> = self
+                    .read_only
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect();
+                cmd.arg(format!("{PI_READ_ONLY_FLAG}={}", serde_json::json!(dirs)));
+            }
         }
         if let Some(id) = resume_session {
             // By its file, found here as the agent starts: pi opens it as it
@@ -1086,11 +1107,12 @@ pub struct TaskAccess {
     pub read_only: Vec<PathBuf>,
 }
 
-/// Whether the agent `name` is given a member's `TaskAccess` (Claude only:
-/// pi has no way to grant a directory or deny edits to one, so its agents
-/// get nothing more than their worktree).
+/// Whether the agent `name` is given a member's `TaskAccess`: Claude, in
+/// its settings (directories added, edits denied), and pi, to tam's
+/// extension (its `edit` and `write` tools refused in the read-only
+/// directories). Not a test's plain program.
 pub fn grants_access(name: &str) -> bool {
-    name == "claude"
+    matches!(name, "claude" | "pi")
 }
 
 /// Like [`resolve`], for the agent of a member that may reach `access`
@@ -1100,6 +1122,10 @@ pub fn resolve_with(name: &str, access: Option<TaskAccess>) -> Box<dyn Provider>
         "claude" => Box::new(ClaudeProvider {
             access,
             ..ClaudeProvider::with_current_exe()
+        }),
+        "pi" => Box::new(PiProvider {
+            read_only: access.map(|a| a.read_only).unwrap_or_default(),
+            ..PiProvider::with_current_exe()
         }),
         other => resolve(other),
     }
@@ -1226,8 +1252,10 @@ mod tests {
     fn resolve_pi() {
         let p = resolve("pi");
         assert_eq!(p.name(), "pi");
-        // A member's access is Claude's: pi cannot deny edits to a directory.
-        assert!(!grants_access("pi"));
+        // The read-only directories go to the extension (see
+        // `pi_refuses_edits_in_the_read_only_directories`; building the
+        // command here would write it into the data directory).
+        assert!(grants_access("pi"));
         assert_eq!(resolve_with("pi", Some(TaskAccess::default())).name(), "pi");
     }
 
@@ -1289,6 +1317,41 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.ends_with(&["--".to_string(), " @api look at this".to_string()]));
+    }
+
+    #[test]
+    fn pi_refuses_edits_in_the_read_only_directories() {
+        let (p, _dir) = pi_provider();
+        let p = PiProvider {
+            read_only: vec![PathBuf::from("/w/web--feat"), PathBuf::from("/w/a \"b")],
+            ..p
+        };
+        let cmd = p.build_command(Path::new("/tmp"), &["--model".into()], None, Some("go"));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        // One value, after the extension that registers it, before the rest.
+        assert_eq!(args[2], r#"--tam-read-only=["/w/web--feat","/w/a \"b"]"#);
+        assert_eq!(args[3..], ["--model", "--", "go"]);
+
+        // Nothing read only, or no extension to register the flag: no flag.
+        let (p, _dir) = pi_provider();
+        let cmd = p.build_command(Path::new("/tmp"), &[], None, None);
+        assert!(!cmd
+            .get_args()
+            .any(|a| a.to_string_lossy().starts_with("--tam-read-only")));
+        let p = PiProvider {
+            program: None,
+            read_only: vec![PathBuf::from("/w/web--feat")],
+            ..p
+        };
+        assert_eq!(
+            p.build_command(Path::new("/tmp"), &[], None, None)
+                .get_args()
+                .count(),
+            0
+        );
     }
 
     #[test]

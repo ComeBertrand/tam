@@ -13,7 +13,8 @@
 //! (pi's `write` and `edit` refused in the other member's worktree, also
 //! through a link, from another tool and after `/new`, with tam's reason
 //! and no denial shown; its own worktree written). After a message is
-//! delivered, no further turn starts.
+//! delivered, no further turn starts. pi draws on the main screen: what
+//! scrolled off its screen stays in the history.
 //!
 //! Skipped when pi is not on the PATH, unless `TAM_PI_E2E=1` (CI installs
 //! it). Everything runs with a cleared environment (no API key reaches pi),
@@ -541,6 +542,27 @@ fn pi_under_tam() {
     assert_eq!(denied.tool, "bash");
     assert_eq!(denied.summary.as_deref(), Some("echo rm -rf no"));
     assert_eq!(denied.reason.as_deref(), Some("Blocked by user"));
+
+    // pi draws on the main screen: its first prompt, long scrolled off its
+    // screen, is still in the history the pane scrolls and nvim reads (on
+    // pi's default alternate screen, there would be none).
+    let first = "TOOL:echo hello-from-bash";
+    let screen = env.screen(&id).unwrap();
+    assert!(!screen.contains(first), "still on the screen:\n{screen}");
+    let history = env.scrollback(&id);
+    assert!(history.contains(first), "not in the history:\n{history}");
+    // Resized, as the dashboard fits it to the pane: pi clears the screen
+    // and its history, then draws everything again at the new width; the
+    // history has it once.
+    let resp = env.request(&Request::Resize {
+        id: id.clone(),
+        cols: 100,
+        rows: 30,
+    });
+    assert!(matches!(resp, Response::Ok), "Resize: {resp:?}");
+    env.until_shown(&id, &"─".repeat(100));
+    let history = env.scrollback(&id);
+    assert_eq!(history.matches(first).count(), 1, "{history}");
 
     // `/new`: a new session in the same pi, which messages still reach.
     let session = agent.detail.session_id.clone();

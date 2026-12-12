@@ -199,8 +199,8 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
     }
 
     // What the daemon wrote, and how pi was started: the extension first,
-    // the peer's worktree it refuses edits in, a prompt that begins with `-`
-    // after `--`.
+    // the peer's worktree it refuses edits in, on the main screen, a prompt
+    // that begins with `-` after `--`.
     let args = read_report(&report).await;
     let extension = PathBuf::from(&args[1]);
     assert_eq!(
@@ -216,6 +216,8 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
             "--extension".to_string(),
             extension.display().to_string(),
             format!("--tam-read-only=[\"{}\"]", peer.display()),
+            "--tui-mode".to_string(),
+            "regular".to_string(),
             "--model".to_string(),
             "x".to_string(),
             "--".to_string(),

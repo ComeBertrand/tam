@@ -221,7 +221,9 @@ adopt). `tam-cli` depends on all three.
   with the `<exe> hook-notify` command in it) to
   `$XDG_DATA_HOME/tam/agents/pi-<hash>.js` (named after what it holds, so
   each daemon's program has its own file: `pi_extension_path`; written only
-  when the file does not hold it) and passes `pi --extension <file>`, then `--session <file>` (the
+  when the file does not hold it) and passes `pi --extension <file>`, `--tui-mode regular` (pi's
+  fullscreen default draws on the alternate screen, which keeps no history: the
+  pane would scroll, nvim read and an attach replay one screen), then `--session <file>` (the
   session's file, found where pi keeps it, else its id: given an id, pi
   looks in every project and asks on the terminal, before any extension
   loads, whether to fork one it finds in another), the client's `args` and
@@ -1304,7 +1306,8 @@ cargo test
   denial, also after `/new`, a `write` in its own, a
   delivered message's turn ending ready with no other after it (the
   scrollback), a new project's trust question answered in pi, not asked
-  again;
+  again, its first prompt in the history once off its screen, once after a
+  resize (pi drew everything again);
   `merge_split.rs`: `tam merge`/`tam split` text, `--json` and exit statuses;
   `merge_note.rs`: after a merge, the real `tam hook-notify` prints the note
   once, at the next tool call or prompt;

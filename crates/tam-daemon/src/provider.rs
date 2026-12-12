@@ -852,6 +852,11 @@ impl Provider for PiProvider {
                 cmd.arg(format!("{PI_READ_ONLY_FLAG}={}", serde_json::json!(dirs)));
             }
         }
+        // On the main screen, as Claude draws: pi's default, fullscreen,
+        // draws on the alternate screen, which keeps no history, so the
+        // pane would scroll, nvim read and an attach replay one screen.
+        // Before the client's arguments: pi keeps the last one given.
+        cmd.arg("--tui-mode").arg("regular");
         if let Some(id) = resume_session {
             // By its file, found as the agent was prepared: pi opens it as
             // it is. Given an id, pi looks in every project, and one it
@@ -1390,6 +1395,8 @@ mod tests {
             [
                 "--extension".to_string(),
                 extension.display().to_string(),
+                "--tui-mode".to_string(),
+                "regular".to_string(),
                 "--model".to_string()
             ]
         );
@@ -1439,7 +1446,7 @@ mod tests {
             .collect();
         // One value, after the extension that registers it, before the rest.
         assert_eq!(args[2], r#"--tam-read-only=["/w/web--feat","/w/a \"b"]"#);
-        assert_eq!(args[3..], ["--model", "--", "go"]);
+        assert_eq!(args[3..], ["--tui-mode", "regular", "--model", "--", "go"]);
 
         // Nothing read only, or no extension to register the flag: no flag.
         let (p, dir) = pi_provider();
@@ -1458,8 +1465,8 @@ mod tests {
         assert_eq!(
             p.build_command(Path::new("/tmp"), &[], None, None)
                 .get_args()
-                .count(),
-            0
+                .collect::<Vec<_>>(),
+            ["--tui-mode", "regular"]
         );
     }
 
@@ -1514,7 +1521,10 @@ mod tests {
         std::fs::write(&agents, "").unwrap();
         let p = PiProvider::at(PathBuf::from("/opt/tam"), agents).prepare(dir.path(), None);
         let cmd = p.build_command(dir.path(), &[], None, None);
-        assert_eq!(cmd.get_args().count(), 0);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["--tui-mode", "regular"]
+        );
         assert!(!p.inbox_hook());
         // Nor one never prepared (the provider of no agent).
         assert!(!pi_provider().0.inbox_hook());

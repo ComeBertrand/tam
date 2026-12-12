@@ -27,3 +27,5 @@ vt100 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Paused time: the screen updates' throttling, to the millisecond.
+tokio = { workspace = true, features = ["test-util"] }

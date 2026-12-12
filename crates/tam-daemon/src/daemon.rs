@@ -2904,12 +2904,10 @@ async fn handle_inbox_hook(
     payload: Option<&serde_json::Value>,
 ) {
     let mut state = state.lock().await;
-    let Some(member) = state
-        .agents
-        .get(agent_id)
-        .and_then(Agent::owner)
-        .map(str::to_string)
-    else {
+    let Some((member, pi)) = state.agents.get(agent_id).and_then(|agent| {
+        let member = agent.owner()?.to_string();
+        Some((member, agent.provider_name() == "pi"))
+    }) else {
         return;
     };
     let field = |key: &str| {
@@ -2937,6 +2935,12 @@ async fn handle_inbox_hook(
                 }
             }
         }
+        // pi's session is replaced (`/new`, `/resume`, `/fork`, `/reload`)
+        // or ends, its extension with it: as if the agent were gone. What
+        // it was handed and pi did not take is queued again, for the next
+        // session's waiter (registered after this: pi waits for this report
+        // before it starts the next session); its waiter, killed, is let go.
+        "SessionEnd" if pi => state.inbox.agent_gone(agent_id, Some(&member)),
         "Stop" => {
             let text = field("last_assistant_message").to_string();
             for id in state.inbox.turn_ended(&member) {

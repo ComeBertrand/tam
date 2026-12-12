@@ -362,6 +362,50 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
         other => panic!("expected Task, got {other:?}"),
     }
 
+    // A message handed to a session pi leaves without taking it (it came
+    // during a compaction, then `/new`) is handed to the next session.
+    let sent = cmd
+        .request(&Request::SendMessage {
+            to: member.clone(),
+            text: "hello across sessions".into(),
+            from: None,
+        })
+        .await;
+    assert!(matches!(sent, Response::Sent { .. }), "{sent:?}");
+    let handed = |resp: Response| match resp {
+        Response::Inbox { text, ids } => (text, ids),
+        other => panic!("expected Inbox, got {other:?}"),
+    };
+    let wait = |sock: PathBuf, member: String| async move {
+        let mut waiter = Conn::connect(&sock).await;
+        let resp = waiter
+            .request(&Request::WaitInbox { agent_id: member })
+            .await;
+        resp
+    };
+    let (_, first) = handed(
+        tokio::time::timeout(Duration::from_secs(10), wait(sock.clone(), member.clone()))
+            .await
+            .expect("nothing handed over"),
+    );
+    let end = serde_json::json!({"session_id": "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c"});
+    cmd.hook(&member, "SessionEnd", end).await;
+    let (text, again) = handed(
+        tokio::time::timeout(Duration::from_secs(10), wait(sock.clone(), member.clone()))
+            .await
+            .expect("not handed over again"),
+    );
+    assert_eq!(again, first);
+    let prompt = serde_json::json!({"session_id": "5e6f", "prompt": text});
+    cmd.hook(&member, "UserPromptSubmit", prompt).await;
+    match cmd.request(&Request::ListMessages { task: None }).await {
+        Response::Messages { messages } => {
+            let message = messages.iter().find(|m| m.id == first[0]).unwrap();
+            assert!(message.delivered_at.is_some(), "{message:?}");
+        }
+        other => panic!("expected Messages, got {other:?}"),
+    }
+
     cmd.request(&Request::Kill { id: member }).await;
     cmd.request(&Request::Shutdown).await;
 }

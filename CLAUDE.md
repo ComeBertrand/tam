@@ -237,7 +237,10 @@ adopt). `tam-cli` depends on all three.
   `tool_execution_start`/`tool_call`), `agent_settled` (`Stop` with this
   run's last assistant text, `StopFailure` when its `stopReason` is
   `error`), `session_shutdown` (`SessionEnd`; the runtime is dead after it:
-  the waiter killed, every callback a no-op). Pi-only events
+  the waiter killed, every callback a no-op; the daemon then lets the
+  waiter go and queues again what it handed over and pi did not take,
+  `Inbox::agent_gone`, for the next session's waiter: pi awaits the
+  handler before it starts that session). Pi-only events
   (`PiProvider` handles them, never `note_session`'s resumable): `PiRunStart`
   (a run no prompt started, another extension's: working), `PiAborted` (an
   aborted run: ready, no response; never `Stop`, whose empty text would
@@ -246,9 +249,11 @@ adopt). `tam-cli` depends on all three.
   `tool_call` the extension saw), blocked with `Pending { tool, summary: the title on one
   line, else tool_summary }`, a `custom` one only then; outside, a
   question; at its end ready or working as pi's `isIdle` says), `PiTrust`
-  (`project_trust` with a UI, reported after 1s unless the session started:
-  a question, cleared by the next `SessionStart`; the handler returns
-  `undecided`, tam never answers trust), and `PermissionDenied` for a call
+  (`project_trust` with a UI, when pi will ask: no decision in its
+  `ProjectTrustStore` and `defaultProjectTrust` `ask`, read through pi's
+  own package, imported by the extension; nothing when it cannot be
+  loaded: a question, cleared by the next `SessionStart`; the handler
+  returns `undecided`, tam never answers trust), and `PermissionDenied` for a call
   another extension blocked (past tam's `tool_call`, no `tool_result`,
   not aborted). Never `PermissionRequest`: the daemon holds no `WaitAnswer`
   for pi. `Stop`, `PostToolUse` and `SessionStart` carry pi's
@@ -269,7 +274,9 @@ adopt). `tam-cli` depends on all three.
   run otherwise; its prompt shows the message ids to the daemon as
   Claude's does. Held while pi compacts (`sendUserMessage` would fail),
   sent again after `session_compact`/`session_compact_failed` and at
-  `agent_settled` unless pi's `input` event showed it taken. The
+  `agent_settled` unless pi's `input` event showed it taken (its text
+  matched trimmed), each at most twice (`MAX_SENDS`: another extension may
+  change or swallow the text; one given up on stays the daemon's). The
   `SessionStart` note is held for the next run's first message, with what
   the daemon answers `UserPromptSubmit` (a merge note), in one hidden
   message; a session start while a run goes (a prompt on the command line)
@@ -1260,7 +1267,8 @@ cargo test
   writes and the peer's worktree in its flag (the start note saying it can
   read it), and the events that extension forwards driving a member's state,
   session and run: a gate dialog blocked then released, context use pushed
-  as `ContextUpdate`, an aborted run without response; `merge.rs`: merge/split replies, events and what
+  as `ContextUpdate`, an aborted run without response, a message handed over then
+  queued again at `SessionEnd`; `merge.rs`: merge/split replies, events and what
   fake Claude agents are told at their next prompt or tool call; `answer.rs`:
   a fake Claude's waiting permission hook answered, refused when stale,
   released when the request ends otherwise) and `crates/tam-cli/tests/` (`tam hook-notify`
@@ -1279,7 +1287,10 @@ cargo test
   blocked on its title and answered by `Keys`, a denied call, `/new`, a
   task of two repositories: `write`/`edit` refused in the peer's worktree
   (a relative path, a link, a tool's own call) with tam's reason and no
-  denial, also after `/new`, a `write` in its own;
+  denial, also after `/new`, a `write` in its own, a
+  delivered message's turn ending ready with no other after it (the
+  scrollback), a new project's trust question answered in pi, not asked
+  again;
   `merge_split.rs`: `tam merge`/`tam split` text, `--json` and exit statuses;
   `merge_note.rs`: after a merge, the real `tam hook-notify` prints the note
   once, at the next tool call or prompt;

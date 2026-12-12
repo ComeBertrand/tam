@@ -6,12 +6,14 @@
 //! directory. Covered: a prompt with a bash tool call (working, then ready
 //! with its response, the context use), an agent started without a prompt
 //! waiting at it, a message arriving while pi works (steered, delivered),
-//! an interrupted turn (no response), a gate dialog (blocked on its title,
-//! answered by typing into pi through the daemon; refused: the denied
-//! call), `/new` (pi goes on, messages still reach it), and a task of two
-//! repositories (pi's `write` and `edit` refused in the other member's
-//! worktree, also through a link, from another tool and after `/new`,
-//! with tam's reason and no denial shown; its own worktree written).
+//! pi's trust question (asked, answered, not asked again), an interrupted
+//! turn (no response), a gate dialog (blocked on its title, answered by
+//! typing into pi through the daemon; refused: the denied call), `/new`
+//! (pi goes on, messages still reach it), and a task of two repositories
+//! (pi's `write` and `edit` refused in the other member's worktree, also
+//! through a link, from another tool and after `/new`, with tam's reason
+//! and no denial shown; its own worktree written). After a message is
+//! delivered, no further turn starts.
 //!
 //! Skipped when pi is not on the PATH, unless `TAM_PI_E2E=1` (CI installs
 //! it). Everything runs with a cleared environment (no API key reaches pi),
@@ -161,18 +163,30 @@ impl Env {
     }
 
     fn request(&self, request: &Request) -> Response {
-        let mut stream = UnixStream::connect(&self.sock).unwrap();
+        self.try_request(request)
+            .unwrap_or_else(|why| panic!("{request:?}: {why}"))
+    }
+
+    /// The daemon's response, or why there is none (it is gone).
+    fn try_request(&self, request: &Request) -> Result<Response, String> {
+        let mut stream = UnixStream::connect(&self.sock).map_err(|e| e.to_string())?;
         let mut json = serde_json::to_string(request).unwrap();
         json.push('\n');
-        stream.write_all(json.as_bytes()).unwrap();
+        stream
+            .write_all(json.as_bytes())
+            .map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
         loop {
             line.clear();
-            reader.read_until(b'\n', &mut line).unwrap();
-            assert!(!line.is_empty(), "the daemon closed the connection");
+            reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| e.to_string())?;
+            if line.is_empty() {
+                return Err("the daemon closed the connection".into());
+            }
             match serde_json::from_slice::<ServerMessage>(&line).unwrap() {
-                ServerMessage::Response(resp) => return resp,
+                ServerMessage::Response(resp) => return Ok(resp),
                 ServerMessage::Event(_) => continue,
             }
         }
@@ -192,19 +206,19 @@ impl Env {
         }
     }
 
-    /// pi's screen as text.
-    fn screen(&self, id: &str) -> String {
-        let screen = match self.request(&Request::Screen {
+    /// pi's screen as text, or why there is none (the agent exited).
+    fn screen(&self, id: &str) -> Result<String, String> {
+        let screen = match self.try_request(&Request::Screen {
             id: id.into(),
             from: None,
-        }) {
+        })? {
             Response::Screen { screen } => screen,
-            other => panic!("Screen: {other:?}"),
+            other => return Err(format!("{other:?}")),
         };
         let size = |n: u16| std::num::NonZeroU16::new(n).unwrap();
         let mut parser = vt100::Parser::new(size(screen.rows), size(screen.cols), 0);
         parser.process(screen.contents.as_bytes());
-        parser.screen().contents()
+        Ok(parser.screen().contents())
     }
 
     fn keys(&self, id: &str, data: &str) {
@@ -229,7 +243,8 @@ impl Env {
         }
     }
 
-    /// Fail showing the agent, pi's screen and the daemon's log.
+    /// Fail showing the agent, pi's screen and the daemon's log, whatever
+    /// is left of them.
     fn fail(&self, id: &str, why: &str) -> ! {
         let mut log = String::new();
         if let Ok(files) = std::fs::read_dir(self.root.join("data/tam/log")) {
@@ -237,11 +252,14 @@ impl Env {
                 log += &std::fs::read_to_string(file.path()).unwrap_or_default();
             }
         }
-        panic!(
-            "{why}\nagent: {:#?}\nscreen:\n{}\nlog:\n{log}",
-            self.agent(id),
-            self.screen(id),
-        );
+        let agent = match self.try_request(&Request::List) {
+            Ok(Response::Agents { agents }) => {
+                format!("{:#?}", agents.into_iter().find(|a| a.id == id))
+            }
+            other => format!("{other:?}"),
+        };
+        let screen = self.screen(id).unwrap_or_else(|why| format!("none: {why}"));
+        panic!("{why}\nagent: {agent}\nscreen:\n{screen}\nlog:\n{log}");
     }
 
     fn until_state(&self, id: &str, what: &str, pick: impl Fn(&AgentInfo) -> bool) -> AgentInfo {
@@ -250,7 +268,7 @@ impl Env {
 
     fn until_shown(&self, id: &str, text: &str) {
         self.until(id, &format!("{text:?} on pi's screen"), || {
-            self.screen(id).contains(text).then_some(())
+            self.screen(id).ok()?.contains(text).then_some(())
         });
     }
 
@@ -278,7 +296,38 @@ impl Env {
         if !out.status.success() {
             self.fail(id, &format!("tam wait: {:?}", out.status.code()));
         }
-        self.agent(id).expect("the agent is gone")
+        self.agent(id)
+            .unwrap_or_else(|| self.fail(id, "the agent is gone"))
+    }
+
+    /// Everything pi wrote, as text.
+    fn scrollback(&self, id: &str) -> String {
+        match self.request(&Request::Scrollback {
+            id: id.into(),
+            formatted: false,
+        }) {
+            Response::Scrollback { data, .. } => data,
+            other => panic!("Scrollback: {other:?}"),
+        }
+    }
+
+    /// The agent stays at its prompt, message `message` shown no more (a
+    /// message given to pi again at each settle would start a turn at once,
+    /// too short for states to show).
+    fn stays_ready(&self, id: &str, message: &str) {
+        let shown = self.scrollback(id).matches(message).count();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let now = self.scrollback(id).matches(message).count();
+            let state = self.agent(id).map(|agent| agent.state);
+            if now != shown || state != Some(AgentState::Ready) {
+                self.fail(
+                    id,
+                    &format!("another turn: {message} shown {shown} times, then {now}, {state:?}"),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn result(&self, id: &str) -> Option<String> {
@@ -390,6 +439,40 @@ fn pi_under_tam() {
     assert_eq!(env.agent(&idle).unwrap().state, AgentState::Ready);
     env.ok(&["stop", &idle]);
 
+    // A repository with project settings: pi asks whether to trust its
+    // worktree, a question until answered (typed into pi); asked once.
+    let project = env.root.join("project");
+    std::fs::create_dir_all(project.join(".pi")).unwrap();
+    std::fs::write(project.join(".pi/settings.json"), "{}\n").unwrap();
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-q", "-m", "init"]);
+    let trusting: Value = serde_json::from_str(&env.ok(&[
+        "new",
+        "trusting",
+        "-r",
+        project.to_str().unwrap(),
+        "-d",
+        "--json",
+    ]))
+    .unwrap();
+    let trusting = trusting["members"][0]["id"].as_str().unwrap().to_string();
+    let agent = env.until_state(&trusting, "the trust question", |a| {
+        a.state == AgentState::Question
+    });
+    assert_eq!(
+        agent.detail.pending.map(|p| p.summary).as_deref(),
+        Some("Trust project folder?")
+    );
+    env.until_shown(&trusting, "Trust project folder?");
+    env.keys(&trusting, "\r");
+    env.until_state(&trusting, "trusted", |a| a.state == AgentState::Ready);
+    env.ok(&["stop", &trusting]);
+    env.ok(&["run", &trusting, "-d"]);
+    let agent = env.settled(&trusting);
+    assert_eq!(agent.state, AgentState::Ready, "asked again: {agent:#?}");
+    env.ok(&["stop", &trusting]);
+
     // A message arriving while pi works is steered into the turn, and
     // delivered there.
     env.until_shown(&id, "faux-1");
@@ -411,6 +494,7 @@ fn pi_under_tam() {
     assert!(message.delivered_at.is_some(), "{message:#?}");
     let response = env.result(&id).unwrap();
     assert!(response.contains("hello while busy"), "{response}");
+    env.stays_ready(&id, &message.id);
 
     // An interrupted turn: ready, with no response.
     env.prompt(&id, "TOOL:sleep 30");
@@ -467,7 +551,7 @@ fn pi_under_tam() {
     });
     assert_eq!(agent.pid, pid);
     env.ok(&["msg", &id, "hello after new"]);
-    env.until(&id, "the message delivered", || {
+    let message = env.until(&id, "the message delivered", || {
         env.messages()
             .into_iter()
             .find(|m| m.text == "hello after new" && m.delivered_at.is_some())
@@ -475,6 +559,7 @@ fn pi_under_tam() {
     env.settled(&id);
     let response = env.result(&id).unwrap();
     assert!(response.contains("hello after new"), "{response}");
+    env.stays_ready(&id, &message.id);
     assert_eq!(env.agent(&id).unwrap().pid, pid);
 
     // A task of two repositories: pi's file tools write in the agent's own

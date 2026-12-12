@@ -43,10 +43,30 @@ const FILE_TOOLS = ["edit", "write"];
 /** How long a report may take: as long as Claude gives its hooks. */
 const REPORT_TIMEOUT_MS = 5000;
 
-/** How long pi may take from asking about trust to starting its session
- * before the question is reported: pi asks every extension before it
- * reads a decision already taken, so most of these never show a dialog. */
-const TRUST_DELAY_MS = 1000;
+/** How many times a message handed over is given to pi at most. */
+const MAX_SENDS = 2;
+
+/**
+ * Whether pi will ask on its terminal whether to trust `cwd`, as pi decides
+ * once every extension left it undecided: no decision saved for the folder
+ * or one above it, and `defaultProjectTrust` (pi's own settings only) is
+ * `ask`. A decision taken earlier in this process is never asked about
+ * again (pi does not tell extensions then). `false` when pi's API cannot
+ * say: no question rather than a false one.
+ */
+async function asksTrust(cwd) {
+	try {
+		const { ProjectTrustStore, SettingsManager, getAgentDir } = await import(
+			"@earendil-works/pi-coding-agent"
+		);
+		const agentDir = getAgentDir();
+		if (new ProjectTrustStore(agentDir).get(cwd) !== null) return false;
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		return settings.getDefaultProjectTrust() === "ask";
+	} catch {
+		return false;
+	}
+}
 
 /** Run `tam` with `input` on stdin; its stdout, or "" (never rejects). */
 function tam(args, input) {
@@ -172,10 +192,6 @@ export default function (pi) {
 
 	/** This runtime's session was torn down: `pi` and its contexts are stale. */
 	let dead = false;
-	/** The session started (the trust question, if any, is over). */
-	let started = false;
-	/** Reports the trust question unless the session starts first. */
-	let trustTimer = null;
 	/** The daemon's `SessionStart` note, injected into the next run. */
 	let note = null;
 	/** This run's prompt was reported at `before_agent_start`: its message
@@ -187,7 +203,7 @@ export default function (pi) {
 	/** The running `tam inbox-wait`, if any (the newest waiter wins). */
 	let waiter = null;
 	/** Messages handed over that pi has not taken yet (`sent`: given to pi
-	 * since the last retry). */
+	 * since the last retry; `sends`: how many times in all). */
 	const inbox = [];
 	/** A compaction runs: pi refuses prompts meanwhile. */
 	let compacting = false;
@@ -274,6 +290,24 @@ export default function (pi) {
 		}
 	};
 
+	/** Whether pi waits at its prompt (`fallback` if it cannot say). */
+	const idle = (ctx, fallback) => {
+		try {
+			return ctx.isIdle();
+		} catch {
+			return fallback;
+		}
+	};
+
+	/** Whether the session has a conversation (a resumed one). */
+	const conversation = (ctx) => {
+		try {
+			return ctx.sessionManager.getBranch().some((entry) => entry.type === "message");
+		} catch {
+			return false;
+		}
+	};
+
 	/** Give the agent `text` as hidden context, read at its next step. */
 	const inject = (text) => {
 		if (!text) return;
@@ -287,7 +321,7 @@ export default function (pi) {
 	 * it to a run already going.
 	 */
 	const keep = (text, ctx) => {
-		if (ctx.isIdle()) note = text;
+		if (idle(ctx, true)) note = text;
 		else inject(text);
 	};
 
@@ -296,18 +330,26 @@ export default function (pi) {
 	 * when idle and is read at the next step of a busy one ("steer"). pi
 	 * reports a refusal elsewhere (during a compaction), so a message stays
 	 * until the `input` event shows pi took it, and is given again after a
-	 * compaction and when a run settles.
+	 * compaction and when a run settles: once. Another extension may change
+	 * or swallow its text before tam sees it, and a message given at every
+	 * settle would start a run that settles and gives it again, for ever.
+	 * One given up on is still the daemon's: queued again when the session
+	 * ends.
 	 */
 	const deliver = () => {
 		if (compacting) return;
 		for (const message of inbox) {
 			if (message.sent) continue;
 			message.sent = true;
+			message.sends += 1;
 			live(() => pi.sendUserMessage(message.text, { deliverAs: "steer" }));
 		}
 	};
 	const redeliver = () => {
-		for (const message of inbox) message.sent = false;
+		for (let at = inbox.length - 1; at >= 0; at--) {
+			if (inbox[at].sends >= MAX_SENDS) inbox.splice(at, 1);
+			else inbox[at].sent = false;
+		}
 		deliver();
 	};
 
@@ -337,40 +379,33 @@ export default function (pi) {
 		child.on("close", (code) => {
 			if (waiter === child) waiter = null;
 			if (dead || code !== 2 || !out.trim()) return;
-			inbox.push({ text: out, sent: false });
+			inbox.push({ text: out, sent: false, sends: 0 });
 			deliver();
 		});
 	};
 
-	pi.on("project_trust", (event, ctx) => {
+	pi.on("project_trust", async (event, ctx) => {
 		// tam never decides trust. pi asks only with a terminal, and only
-		// when no decision was taken: reported if the session does not
-		// start soon, the next `SessionStart` ends it.
-		if (ctx.hasUI && !trustTimer) {
-			trustTimer = setTimeout(() => {
-				if (!started && !dead) report("PiTrust", { cwd: event.cwd });
-			}, TRUST_DELAY_MS);
+		// when no decision was taken; the next `SessionStart` ends it.
+		if (!dead && ctx.hasUI && (await asksTrust(event.cwd))) {
+			report("PiTrust", { cwd: event.cwd });
 		}
 		return { trusted: "undecided" };
 	});
 
 	pi.on("session_start", async (event, ctx) => {
 		readOnly = readOnlyDirs();
-		started = true;
-		clearTimeout(trustTimer);
 		compacting = false;
 		// Claude's sources: `--session` and `--continue` start pi with
 		// reason `startup`, in a session that already has a conversation.
 		let source = "clear";
-		if (event.reason !== "new") {
-			const resumed = ctx.sessionManager.getBranch().some((entry) => entry.type === "message");
-			source = resumed ? "resume" : "startup";
-		}
+		if (event.reason !== "new") source = conversation(ctx) ? "resume" : "startup";
 		const context = await report("SessionStart", {
 			...session(ctx),
 			source,
-			// At its prompt, unless a prompt from the command line follows.
-			idle: ctx.isIdle(),
+			// At its prompt, unless a prompt from the command line follows
+			// (unknown: the silence fallback says so).
+			idle: idle(ctx, false),
 			...usage(ctx),
 		});
 		if (dead) return;
@@ -404,7 +439,6 @@ export default function (pi) {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const payload = session(ctx);
 		dead = true;
-		clearTimeout(trustTimer);
 		// Its messages go to the next session's waiter (or back to the
 		// queue): this one could only hand them to a stale `pi`.
 		if (waiter) {
@@ -416,7 +450,8 @@ export default function (pi) {
 
 	pi.on("input", (event) => {
 		if (event.source !== "extension") return;
-		const at = inbox.findIndex((message) => message.text === event.text);
+		const text = String(event.text ?? "").trim();
+		const at = inbox.findIndex((message) => message.text.trim() === text);
 		if (at >= 0) inbox.splice(at, 1);
 	});
 
@@ -526,11 +561,7 @@ export default function (pi) {
 	pi.on("ui_prompt_end", (_event, ctx) => {
 		if (!waiting || dead) return;
 		waiting = false;
-		let idle = false;
-		try {
-			idle = ctx.isIdle();
-		} catch {}
-		report("PiDialogEnd", { ...session(ctx), idle });
+		report("PiDialogEnd", { ...session(ctx), idle: idle(ctx, false) });
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {

@@ -87,6 +87,26 @@ pub fn ids_in(text: &str, ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `text` is messages tam handed an agent, as [`format_message`]
+/// writes them (one or a [`batch`], maybe after [`REWAKE_PREFIX`]), rather
+/// than a prompt its user typed: an agent's session file holds both as the
+/// user's messages.
+pub fn is_delivery(text: &str) -> bool {
+    let text = text.trim_start();
+    let text = text
+        .strip_prefix(REWAKE_PREFIX)
+        .unwrap_or(text)
+        .trim_start();
+    let Some(rest) = text.strip_prefix("Message msg-") else {
+        return false;
+    };
+    // `<id> from <sender>:`, then the text on the lines after.
+    rest.split_once('\n').is_some_and(|(head, _)| {
+        head.split_once(" from ")
+            .is_some_and(|(id, sender)| !id.contains(' ') && sender.ends_with(':'))
+    })
+}
+
 /// Whether a prompt the agent got was typed by its user, as opposed to a
 /// background notification (a tam delivery, a finished background task…).
 pub fn is_user_prompt(prompt: &str) -> bool {
@@ -343,6 +363,24 @@ mod tests {
             format_message(&msg("msg-2", None, "stop")),
             "Message msg-2 from the user:\nstop"
         );
+    }
+
+    #[test]
+    fn deliveries_are_told_from_prompts() {
+        let one = format_message(&msg("msg-1a2b3c4d", Some("m-1"), "tests pass"));
+        let (two, _) = batch(&[msg("msg-1", None, "a"), msg("msg-2", Some("m-1"), "b")]);
+        for text in [one.clone(), two, format!("{REWAKE_PREFIX} {one}")] {
+            assert!(is_delivery(&text), "{text}");
+        }
+        for prompt in [
+            "fix the tests",
+            "Message msg-1 from me",
+            "Message msg-1 from the user: no line after",
+            "Message the team about msg-1 from here:\nplease",
+            "",
+        ] {
+            assert!(!is_delivery(prompt), "{prompt}");
+        }
     }
 
     #[test]

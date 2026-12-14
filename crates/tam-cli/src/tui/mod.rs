@@ -89,7 +89,7 @@ enum Action {
         label: String,
         keep: bool,
     },
-    /// Name a chat (`None`: Claude's title again).
+    /// Name a chat (`None`: its session's title again).
     RenameChat {
         id: String,
         label: String,
@@ -2198,14 +2198,10 @@ async fn attach(
     // The dashboard reads nothing while attached.
     unwatch_screen(client, app).await;
     input.pause().await;
-    // An agent just started may not be in the list yet: it is Claude. A
-    // shell has none.
-    let provider = match app.shells.iter().any(|s| s.id == id) {
-        true => String::new(),
-        false => app
-            .find_agent(id)
-            .map_or_else(|| "claude".to_string(), |a| a.provider.clone()),
-    };
+    let provider = attached_provider(app, id, || {
+        // Read as `Client::run_agent` read it to start the agent.
+        config::load_config().map_or_else(|_| tam_proto::default_provider(), |c| c.agent)
+    });
     let attached = attach_agent(terminal, app, id, label, &provider).await;
     mouse_capture(true);
     bracketed_paste(true);
@@ -2217,12 +2213,30 @@ async fn attach(
     Ok(())
 }
 
+/// The agent named in the status bar of an attach to `id`. One just started
+/// may not be in the list yet: a chat's own agent, else the agent the
+/// config names (`configured`), which a member's start ran. A shell has
+/// none.
+fn attached_provider(app: &App, id: &str, configured: impl FnOnce() -> String) -> String {
+    if app.shells.iter().any(|s| s.id == id) {
+        return String::new();
+    }
+    app.find_agent(id)
+        .map(|agent| agent.provider.clone())
+        .or_else(|| app.find_chat(id).map(|chat| chat.info.provider.clone()))
+        .unwrap_or_else(configured)
+}
+
 /// Start a chat's agent in its session. `false` when it did not start: a
 /// notice says why (with the way out when its session is gone), and the
 /// pane gives the keyboard back.
 async fn resume_chat(client: &mut Client, app: &mut App, id: &str, label: &str) -> bool {
+    // Its own agent (`ChatInfo::provider`): the one it was made with.
+    let Some(chat) = app.find_chat(id).map(|chat| chat.info.clone()) else {
+        return false;
+    };
     match client
-        .run_agent(id, SessionChoice::Current, None, vec![])
+        .run_chat_agent(&chat, SessionChoice::Current, None, vec![])
         .await
     {
         Ok((_, Some(_))) => {
@@ -2286,7 +2300,7 @@ async fn create_chat(client: &mut Client, app: &mut App, dir: &Path, session: Op
         Err(e) => return failed(app, e),
     };
     let id = chat.id.clone();
-    app.upsert_chat(chat);
+    app.upsert_chat(chat.clone());
     let pick = Pick::Chat(id.clone());
     if !app.visible_entries().iter().any(|e| e.pick() == pick) {
         app.filter.clear();
@@ -2294,7 +2308,7 @@ async fn create_chat(client: &mut Client, app: &mut App, dir: &Path, session: Op
     }
     app.select(&pick);
     match client
-        .run_agent(&id, SessionChoice::Current, None, vec![])
+        .run_chat_agent(&chat, SessionChoice::Current, None, vec![])
         .await
     {
         Ok(_) => {
@@ -3956,6 +3970,7 @@ mod tests {
 
     fn chat_info(id: &str, title: &str) -> tam_proto::ChatInfo {
         tam_proto::ChatInfo {
+            provider: "claude".into(),
             id: id.into(),
             name: None,
             repo: "api".into(),
@@ -4197,7 +4212,7 @@ mod tests {
             Action::KeepChat { keep: false, .. }
         ));
 
-        // Name it; empty, Claude's title again.
+        // Name it; empty, its session's title again.
         handle_key_event(press('N'), &mut app, &config);
         let Mode::RenameChat { name, title, .. } = &app.mode else {
             panic!("no rename");
@@ -4887,6 +4902,21 @@ mod tests {
             shell("sh-w1", Some("m-2"), 1),
         ]);
         app
+    }
+
+    #[test]
+    fn an_attach_names_the_agent_started_before_the_list_has_it() {
+        let mut app = shell_app();
+        app.chats[1].info.provider = "pi".into();
+        let configured = || "pi".to_string();
+        // Listed: the agent's own.
+        let listed = app.find_agent("m-1").unwrap().provider.clone();
+        assert_eq!(attached_provider(&app, "m-1", configured), listed);
+        // Not yet: a member's is the configured agent, a chat's its own.
+        assert_eq!(attached_provider(&app, "m-2", configured), "pi");
+        assert_eq!(attached_provider(&app, "c-2", || "claude".into()), "pi");
+        // A shell has none.
+        assert_eq!(attached_provider(&app, "sh-a1", configured), "");
     }
 
     fn shell_pick(id: &str) -> Pick {

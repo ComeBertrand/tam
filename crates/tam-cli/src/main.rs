@@ -71,9 +71,25 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // What running agents' hooks run reads no config: one tam refuses (a
+    // typo) never freezes their states or stops their messages.
+    let command = match cli.command {
+        Some(Commands::HookNotify {
+            agent,
+            socket,
+            event,
+        }) => {
+            hook::notify(agent, socket, event).await;
+            return Ok(());
+        }
+        Some(Commands::InboxWait { agent, socket }) => {
+            std::process::exit(msg::inbox_wait(agent, socket).await)
+        }
+        command => command,
+    };
     let config = config::load_config()?;
 
-    let command = match cli.command {
+    let command = match command {
         Some(cmd) => cmd,
         None => {
             anyhow::ensure!(
@@ -508,7 +524,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Shutdown => {
-            let mut client = client::Client::connect().await?;
+            // Whatever its version: a mismatch says to run this.
+            let mut client = client::Client::connect_any_version().await?;
             let resp = client.send(tam_proto::Request::Shutdown).await?;
             match resp {
                 tam_proto::Response::Ok => println!("Daemon shutting down."),
@@ -557,11 +574,9 @@ async fn run(cli: Cli) -> Result<()> {
             return d.run().await;
         }
 
-        Commands::HookNotify {
-            agent,
-            socket,
-            event,
-        } => hook::notify(agent, socket, event).await,
+        Commands::HookNotify { .. } | Commands::InboxWait { .. } => {
+            unreachable!("run before the config is read")
+        }
 
         Commands::Msg {
             target,
@@ -572,10 +587,6 @@ async fn run(cli: Cli) -> Result<()> {
         } => msg::send(&target, text, wait.then_some(timeout), from).await?,
 
         Commands::History { task, json } => msg::history(task, json).await?,
-
-        Commands::InboxWait { agent, socket } => {
-            std::process::exit(msg::inbox_wait(agent, socket).await)
-        }
 
         Commands::Peers { all, json, from } => peers::peers(all, json, from).await?,
 

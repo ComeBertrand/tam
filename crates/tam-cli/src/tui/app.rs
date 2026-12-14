@@ -104,7 +104,7 @@ pub enum Mode {
         id: String,
         label: String,
     },
-    /// A chat's name; empty: Claude's title (`title`) again.
+    /// A chat's name; empty: its session's title (`title`) again.
     RenameChat {
         id: String,
         label: String,
@@ -167,7 +167,14 @@ impl SessionPicker {
     /// Between a session's title and its last prompt in an item's display.
     pub const TITLE_GAP: &str = "  ";
 
-    pub fn new(dir: PathBuf, sessions: Vec<SessionInfo>) -> Self {
+    pub fn new(dir: PathBuf, mut sessions: Vec<SessionInfo>) -> Self {
+        // pi's title is the first prompt: a session of one prompt says it
+        // once, in the display and as drawn (`ui::render_session_popup`).
+        for session in &mut sessions {
+            if session.last_prompt.is_some() && session.last_prompt == session.title {
+                session.last_prompt = None;
+            }
+        }
         let repo = dir.file_name().map_or_else(
             || dir.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -364,7 +371,8 @@ impl<'a> Focused<'a> {
                 chat.info.label(),
                 &chat.info.id,
                 chat.info.dir.as_path(),
-                provider(chat.agent.as_ref()).unwrap_or_default(),
+                // Its own agent, running or not.
+                chat.info.provider.clone(),
             ),
             Focused::Shell(_, Some((task, member))) => {
                 Focused::Member(task, member).command_values()
@@ -1178,15 +1186,16 @@ impl App {
         self.tasks.iter().find_map(|t| t.member(id).map(|m| (t, m)))
     }
 
+    /// A chat, by id.
+    pub fn find_chat(&self, id: &str) -> Option<&Chat> {
+        self.chats.iter().find(|c| c.info.id == id)
+    }
+
     /// A running agent, by id (a member's or a chat's).
     pub fn find_agent(&self, id: &str) -> Option<&AgentInfo> {
         match self.find_member(id) {
             Some((_, member)) => member.agent_info.as_ref(),
-            None => self
-                .chats
-                .iter()
-                .find(|c| c.info.id == id)
-                .and_then(|c| c.agent.as_ref()),
+            None => self.find_chat(id).and_then(|c| c.agent.as_ref()),
         }
     }
 

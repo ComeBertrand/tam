@@ -425,7 +425,7 @@ fn chat_cell(col: Col, chat: &Chat, app: &App, now: u64) -> Line<'static> {
             .map(context_display)
             .unwrap_or_default(),
         // Without an agent: what it was last asked.
-        Col::Note => match (agent, &chat.info.last_prompt) {
+        Col::Note => match (agent, chat.last_prompt()) {
             (Some(agent), _) => agent_note(agent),
             (None, Some(prompt)) => Line::styled(one_line(prompt), dim),
             (None, None) => Line::default(),

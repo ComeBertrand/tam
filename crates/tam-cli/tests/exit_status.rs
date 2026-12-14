@@ -303,3 +303,82 @@ async fn an_unreachable_daemon_exits_with_status_5() {
         "{doc}"
     );
 }
+
+/// A daemon of another protocol version, where `tam(root)` finds it: it
+/// refuses `Hello` as every daemon does on a mismatch, answers `Shutdown`,
+/// and refuses anything else. Returns what it was sent, one request a line.
+async fn daemon_of_another_version(root: &Path) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let sock = root.join("rt").join("tam").join("sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let kind = request["type"].as_str().unwrap_or_default().to_string();
+                    let response = match kind.as_str() {
+                        "shutdown" => Response::Ok,
+                        "hello" => Response::Error {
+                            message: "protocol version mismatch: client=6, daemon=1. Run \
+                                      'tam shutdown' to restart the daemon."
+                                .into(),
+                        },
+                        _ => Response::Error {
+                            message: "unknown request".into(),
+                        },
+                    };
+                    let _ = sent.send(kind);
+                    let mut json =
+                        serde_json::to_string(&ServerMessage::Response(response)).unwrap();
+                    json.push('\n');
+                    writer.write_all(json.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    received
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_of_another_version_is_refused_and_can_be_shut_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut sent = daemon_of_another_version(root).await;
+
+    // Any other command stops at the handshake, and says what to do.
+    let mut cmd = tam(root);
+    cmd.args(["ps", "--json"]);
+    let out = output(cmd).await;
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(doc["error"]["kind"], "daemon", "{doc}");
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(message.contains("tam shutdown"), "{doc}");
+    assert_eq!(sent.recv().await.unwrap(), "hello");
+
+    // What it says to do works: the daemon is asked to shut down.
+    let mut cmd = tam(root);
+    cmd.arg("shutdown");
+    let out = output(cmd).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Daemon shutting down."),
+        "{}",
+        stdout(&out)
+    );
+    let mut kinds = Vec::new();
+    while let Ok(kind) = sent.try_recv() {
+        kinds.push(kind);
+    }
+    assert_eq!(
+        kinds.last().map(String::as_str),
+        Some("shutdown"),
+        "{kinds:?}"
+    );
+}

@@ -10,7 +10,7 @@ User documentation: `README.md` is for a first-time user only (what tam is,
 install, quick start, the dashboard's main keys, concepts, a command table,
 links); keep it short. The reference is `docs/`, one page per topic
 (`tasks`, `dashboard`, `chats`, `shells`, `collaboration`, `scripting`,
-`configuration`, `claude-code`, indexed by `docs/README.md`): a feature's
+`configuration`, `claude-code`, `pi`, indexed by `docs/README.md`): a feature's
 documentation goes there, and the README at most links to it. The `--help`
 strings' "see README, Scripting" lands on the README's short Scripting
 section, which links to `docs/scripting.md`. Screenshots, recordings and the
@@ -159,7 +159,10 @@ adopt). `tam-cli` depends on all three.
   daemon exits after 30s (`IDLE_TIMEOUT`, `Daemon::idle_timeout` in tests)
   with no agents, no shells and no clients. `run` checks the shutdown flag
   100 ms after its last accepted connection: a client connecting more often
-  keeps it up (a test watches the socket file instead).
+  keeps it up (a test watches the socket file instead). Every client sends
+  `Hello` first and stops at a `PROTOCOL_VERSION` mismatch (exit 5, "run
+  `tam shutdown`"), but `tam shutdown`, which connects without it
+  (`Client::connect_any_version`): an upgrade leaves the old daemon running.
 - **Agents run in their caller's environment (#50)** — not the daemon's
   (inherited from whichever shell started it, maybe days ago).
   `RunAgent.env` (`tam_proto::AgentEnv`: its `Debug` shows a count only) is
@@ -169,8 +172,10 @@ adopt). `tam-cli` depends on all three.
   the variables a Claude session sets for its commands, by name, since its
   settings such as `CLAUDE_CONFIG_DIR` must pass: a session started with
   them counts as nested and writes no transcript, and the messaging token
-  is a secret; the caller's pane or window, `TMUX`, `ZELLIJ*`, …;
-  `COLUMNS`/`LINES`; `PWD`/`OLDPWD`). `Agent::spawn` applies it
+  is a secret; a calling pi session's `PI_SESSION_ID`/`PI_SESSION_FILE`/
+  `PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` (its settings,
+  `PI_CODING_AGENT_DIR`/`PI_CODING_AGENT_SESSION_DIR`, pass); the caller's
+  pane or window, `TMUX`, `ZELLIJ*`, …; `COLUMNS`/`LINES`; `PWD`/`OLDPWD`). `Agent::spawn` applies it
   (`pty::Launch`, in `Pty::spawn`; shells too): `env_clear`, the client's variables (the program is
   looked up on its `PATH`), `TERM=xterm-256color` if it has none or `dumb`,
   `PWD` the worktree, then `TAM_AGENT_ID`/`TAM_SOCKET`, whatever the client
@@ -190,26 +195,134 @@ adopt). `tam-cli` depends on all three.
   worktree, on top of the caller's environment (direnv unloads an `.envrc`
   loaded elsewhere through `DIRENV_DIFF`, which is kept); its output and
   errors are on the agent's screen. A spawn error names it. Not recorded.
-- **The agent is Claude** — the only agent a client starts: no `-a`, no
-  `default_agent` (an old config's is ignored), no AGENT column.
+- **The agents are Claude Code and pi** — the only two a client starts; no
+  `-a`, no `default_agent` (an old config's is ignored), no AGENT column.
+  `[agent] program` in the config (`tam-cli/src/config.rs`, `claude` when
+  unset, and only `claude` or `pi`: another program would get no hooks, no
+  sessions and no messages, so it is a config error) is what
+  `Client::run_agent` sends as `provider`, read at each start;
+  `handle_run_agent` falls back to `claude` for a member, and to the chat's
+  own provider (`ChatInfo::provider`) for a chat.
   `tam-daemon/src/provider.rs` keeps the `Provider` trait for what tests
-  run in Claude's place: `Spawn`/`RunAgent` with `provider` set to a
+  run in their place: `Spawn`/`RunAgent` with `provider` set to a
   program (`sleep`, `sh`) give a `GenericProvider`: state guessed from PTY
   silence (5s), no hooks, so no note, no access, no session, and messages
   wait for the member's next agent (nothing is typed into a PTY for them).
   Old ledgers' runs of other programs still load; `handle_run_agent`
-  starts Claude whatever the member last ran, in Claude's own current
-  session. Claude's state comes from hooks, which
+  starts the configured agent whatever the member last ran, in that
+  agent's own current session. Claude's state comes from hooks, which
   are injected per spawn (`claude --settings`) and run `tam hook-notify`, which
   forwards the hook's JSON input to the daemon (`$TAM_SOCKET`, never starting
   one); `ClaudeProvider::handle_hook` maps it to a state and per-agent
   `AgentDetail`. A working Claude agent silent for 10s falls back to ready
   (interrupted turns fire no hook).
+- **pi** — the same daemon, one provider down. pi has no hooks: tam writes
+  `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
+  with the `<exe> hook-notify` command in it) to
+  `$XDG_DATA_HOME/tam/agents/pi-<hash>.js` (named after what it holds, so
+  each daemon's program has its own file: `pi_extension_path`; written only
+  when the file does not hold it) and passes `pi --extension <file>`, `--tui-mode regular` (pi's
+  fullscreen default draws on the alternate screen, which keeps no history: the
+  pane would scroll, nvim read and an attach replay one screen), then `--session <file>` (the
+  session's file, found where pi keeps it, else its id: given an id, pi
+  looks in every project and asks on the terminal, before any extension
+  loads, whether to fork one it finds in another), the client's `args` and
+  `-- <prompt>` (a prompt may begin with `-`; one that begins with `@`, which
+  pi takes as a file to attach even there, gets a space before it). The extension runs `tam
+  hook-notify` with Claude's payload shapes where pi has the event, so
+  `PiProvider::handle_hook` falls through to `claude_handle_hook`:
+  `session_start` (`SessionStart`: `source` `clear` for `/new`, `resume`
+  when the session has messages, else `startup`; `idle`, so a pi started
+  without a prompt is ready at once: `HookData::prompt_pending`, set at
+  spawn, keeps one started with a prompt working), `before_agent_start`
+  with `messageType "user"` (`UserPromptSubmit`), a user message steered or
+  queued into a run (`message_end`, role user, not the run's own prompt:
+  `UserPromptSubmit` too), `tool_execution_end` (not a `parentToolCallId`:
+  `PostToolUse`, the input remembered by `toolCallId` from
+  `tool_execution_start`/`tool_call`), `agent_settled` (`Stop` with this
+  run's last assistant text, `StopFailure` when its `stopReason` is
+  `error`), `session_shutdown` (`SessionEnd`; the runtime is dead after it:
+  the waiter killed, every callback a no-op; the daemon then lets the
+  waiter go and queues again what it handed over and pi did not take,
+  `Inbox::agent_gone`, for the next session's waiter: pi awaits the
+  handler before it starts that session). Pi-only events
+  (`PiProvider` handles them, never `note_session`'s resumable): `PiRunStart`
+  (a run no prompt started, another extension's: working), `PiAborted` (an
+  aborted run: ready, no response; never `Stop`, whose empty text would
+  answer `--wait`ers), `PiDialogStart`/`PiDialogEnd` (`ui_prompt_start`/
+  `end`: another extension's dialog; during a tool call (one whose
+  `tool_call` the extension saw), blocked with `Pending { tool, summary: the title on one
+  line, else tool_summary }`, a `custom` one only then; outside, a
+  question; at its end ready or working as pi's `isIdle` says), `PiTrust`
+  (`project_trust` with a UI, when pi will ask: no decision in its
+  `ProjectTrustStore` and `defaultProjectTrust` `ask`, read through pi's
+  own package, imported by the extension; nothing when it cannot be
+  loaded: a question, cleared by the next `SessionStart`; the handler
+  returns `undecided`, tam never answers trust), and `PermissionDenied` for a call
+  another extension blocked (past tam's `tool_call`, no `tool_result`,
+  not aborted). Never `PermissionRequest`: the daemon holds no `WaitAnswer`
+  for pi. `Stop`, `PostToolUse` and `SessionStart` carry pi's
+  `getContextUsage()` (`context_tokens`, `context_window`):
+  `HookData::context_percent`, which the agent keeps and the daemon pushes
+  as `ContextUpdate` when it changes (`context_usage` stays `None`, so the
+  10s monitor leaves it). Reports go out one at a time in event order (one
+  promise chain), each `tam hook-notify` killed after 5s. The
+  `HookContext` a `SessionStart` answers is injected as a hidden custom
+  message from the next `before_agent_start`; one answered during a run (a
+  merge note on `PostToolUse` or a steered prompt) goes through
+  `pi.sendMessage(..., { deliverAs: "steer" })`; `session_compact` reports
+  `SessionStart` again. Messages: the extension holds `tam inbox-wait` as a
+  child of pi (stdin ignored, stderr captured), armed at `session_start` and
+  `agent_settled`, one at a time (the daemon makes the newest waiter win);
+  on exit 2 its stderr becomes `pi.sendUserMessage(..., { deliverAs:
+  "steer" })`, which starts a turn when pi is idle and is steered into the
+  run otherwise; its prompt shows the message ids to the daemon as
+  Claude's does. Held while pi compacts (`sendUserMessage` would fail),
+  sent again after `session_compact`/`session_compact_failed` and at
+  `agent_settled` unless pi's `input` event showed it taken (its text
+  matched trimmed), each at most twice (`MAX_SENDS`: another extension may
+  change or swallow the text; one given up on stays the daemon's). The
+  `SessionStart` note is held for the next run's first message, with what
+  the daemon answers `UserPromptSubmit` (a merge note), in one hidden
+  message; a session start while a run goes (a prompt on the command line)
+  injects it instead. Sessions: `reports_sessions` and `can_resume` are
+  true; `session_exists(dir, id)` (the agent's directory: pi's sessions are
+  per directory) and the file `build_command` passes come from
+  `sessions::pi_sessions(dir)` (the one reader of pi's directories, see
+  Chats). Both the extension and the file are found before the state lock
+  is taken (`provider::Prepared`: `handle_run_agent`, which also answers its
+  resume check from it, else `handle_spawn` before its lock; kept in that
+  agent's `PiProvider`, so `build_command` reads no file); the member's
+  access is added under the lock (`Prepared::provider`: Claude's settings,
+  pi's `read_only`).
+  `TaskAccess` (`grants_access`): only `read_only` (pi reaches any
+  directory), as `--tam-read-only=<JSON array>` after `--extension` (one
+  value: pi keeps the last of a repeated flag; only with the extension,
+  which registers it before it checks `TAM_AGENT_ID`: pi exits on a flag
+  nothing registered), read and resolved at each `session_start` (pi has
+  the value only after load). tam's `tool_call` handler, the first one,
+  blocks `edit`/`write`, nested calls too, whose `path` (resolved as pi's
+  `resolveToCwd` does, from `ctx.cwd`, then through links: the nearest
+  existing ancestor, a dangling link followed) is in one: `{ block, reason
+  }`, the reason naming the worktree and `tam msg`. Such a call is not
+  `gated`: no `PermissionDenied` (Claude's deny rule shows none either).
+  Bash still writes there. No answers (`answer.rs` is Claude's
+  `PermissionRequest`: a pi agent waits on dialogs the user answers in pi,
+  attached or typing in the pane). A pi agent silent for 30s while working
+  falls back to ready (`PI_SILENT_WORKING_TIMEOUT`: pi reports its turns'
+  ends, so this is only for a lost report). Chats run pi
+  too, when it is the configured agent: their sessions, names and history
+  are pi's files (`sessions::pi_*`), and the chat keeps its provider. The
+  extension does nothing without `TAM_AGENT_ID`. It is written atomically,
+  through a temporary file of the writer's own (another spawn's `pi` may
+  load it meanwhile), and a write that fails is logged: that agent then
+  runs without hooks, and without messages (`inbox_hook` is whether its
+  extension was passed: they wait for the member's next agent).
 - **One session per member, resumed by default** — clients start a member's
   agent with `RunAgent { session: current | new | id }` (`handle_run_agent`):
   the daemon picks the session, then spawns as usual. The current session
-  of a member is derived, not stored: the session of its latest
-  Claude run that has one (`Ledger::current_session`). A run's session
+  of a member is derived, not stored: the session of its latest run of
+  that agent that has one (`Ledger::current_session`). A run's session
   is the one it resumed, or the last one the agent's hooks showed a turn in
   (`HookData::resumable_session` → `Ledger::session_reported`:
   `AgentSessionIdentified`, then `AgentSessionChanged` on e.g. `/clear`). A
@@ -308,7 +421,11 @@ adopt). `tam-cli` depends on all three.
 - **Testing hooks by hand** — run the dev daemon with temp `XDG_RUNTIME_DIR`
   (short path: Unix socket limit), `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and
   `TAM_AGENT_ID`/`TAM_SOCKET` unset. From inside a Claude session also unset the
-  `CLAUDE*` variables, or nested Claude sessions write no transcript.
+  `CLAUDE*` variables, or nested Claude sessions write no transcript; from
+  inside pi unset `PI_SESSION_ID`/`PI_SESSION_FILE` (a pi agent started nested
+  is fine: the daemon strips what it sets). A pi agent needs
+  `[agent] program = "pi"` in that config, and a fake `pi` on the daemon's or
+  the client's `PATH` works the same way (`crates/tam-daemon/tests/pi.rs`).
 - **Config** — `$XDG_CONFIG_HOME/tam/config.toml`, else `~/.config/tam/config.toml`
   (global), `.tam.toml` (per-repo init). The same on every platform (#73):
   `tam_worktree::config::config_path` is the one place that says where, for
@@ -586,7 +703,9 @@ adopt). `tam-cli` depends on all three.
   else idle; time in state, else since its last turn (`Chat::last`); its
   label (dimmed when neither named nor titled: its id); its repository
   (dim) where a task has its branch, `chat` there attention first (the
-  repository in REPO); context; what it waits on, else its last prompt.
+  repository in REPO); context; what it waits on, else its last prompt
+  (`Chat::last_prompt`: none when its label is that text, an unnamed pi
+  session's title being its first prompt; the pane's triage too).
   After the name, one cell: `◔` (warn, the name dimmed) in its last day
   (`chat::Closes::last_day`: less than a day before autoclean, or due), `∞`
   (dim) when kept; `table::chat_name` cuts the name before it, never the
@@ -628,7 +747,8 @@ adopt). `tam-cli` depends on all three.
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
   the main checkout, `{provider}`. `c`, `p`, `N`, `v` and `x` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
-  one still loads (every command reads it, hooks too), the key runs the
+  one still loads (every command reads it but the agents' hooks and
+  inbox, run before it), the key runs the
   custom command (`App::key_taken`, checked first in `handle_normal_key`),
   the footer leaves the dashboard's action out and the help marks it
   taken. The other reserved keys still refuse the config
@@ -791,7 +911,9 @@ adopt). `tam-cli` depends on all three.
   task directory, the peers' existing worktrees) and `deny` of
   `Edit(//<peer>/**)`. Not `--add-dir`: variadic, it would take the prompt
   as a directory. Claude restores neither on `--resume`: every spawn passes
-  them (`provider::grants_access`: not to a test's plain program).
+  them (`provider::grants_access`: Claude and pi, not a test's plain
+  program). pi agents get the peers' worktrees in tam's extension's flag,
+  which refuses pi's `edit` and `write` there (see pi).
   CLI (`tam-cli/src/brief.rs`): `tam new --brief REF` (set after
   `CreateMembers`, before the agents start), `tam brief [NAME] [--set REF |
   --local] [--json]`, and `tam peers` shows it. `[[brief.patterns]]`
@@ -837,10 +959,19 @@ adopt). `tam-cli` depends on all three.
   on, so the note says which peers it can read) until its next start. A drop
   of one member checks under its claim that the member is still in the task it
   claimed.
-- **Chats (#63, tracking #70)** — a Claude session on a repository's main
+- **Chats (#63, tracking #70)** — an agent session on a repository's main
   checkout, started from tam: it owns nothing on disk (no worktree, no
   branch), several run on one repository at once. Its own kind of object,
-  not a task with a flag. Ledger: `ChatCreated { chat, dir, name, session }`,
+  not a task with a flag, and it keeps the agent it was made with: the
+  client sends `CreateChat.provider` from `[agent] program` (Claude when it
+  names none, and for chats from before pi) and `ChatInfo.provider` is what
+  `RunAgent` sends for it, so its sessions, title and history stay one
+  agent's (`sessions::read/history/session_file` take the agent). Protocol
+  6 (`provider` in `CreateChat`, `ChatHistory` and `ChatInfo`, and `pi` in
+  `RunAgent`: an older daemon would run pi as a plain program and record
+  its chats as Claude's). Ledger:
+  `ChatCreated { chat, dir, name, session, provider }` (`serde(default)`:
+  Claude's),
   `ChatRenamed`, `ChatKept`, `ChatTurn`, `ChatClosed`; the id (`c-xxxxxxxx`) is
   its agent's id and `$TAM_AGENT_ID`. Its agent's runs, sessions and messages
   are the member events with the chat id in `member`/`to`/`from`:
@@ -851,13 +982,15 @@ adopt). `tam-cli` depends on all three.
   member)` or `Chat`) whose `updated()` is `TaskUpdated` or `ChatUpdated`.
   Compaction drops a closed chat's events, keeps only the latest rename, keep
   and turn. Listed in creation order (`ChatRecord::order`). Requests (handlers
-  at the end of `daemon.rs`): `CreateChat { dir, name, session }` records only
-  (`worktrees::check_main_checkout`, the same check as `check_new`; the dir
-  resolved; a session is refused unless Claude's files have it in that
-  checkout's project (`claude_session_of`), and when another chat holds it;
-  checked again at the first start); `RunAgent { member: <chat id> }`
-  starts its agent in the checkout, `Current` being the latest session it
-  had a turn in, else the one it was made from (`ChatInfo::session`); `ListChats`, `GetChat`,
+  at the end of `daemon.rs`): `CreateChat { dir, name, session, provider }`
+  records only (`worktrees::check_main_checkout`, the same check as
+  `check_new`; the dir resolved; a session is refused unless the files of
+  that agent have it run in that checkout (`session_of`: the error names
+  where it looked; not looked for when that is unknown, no `HOME`), and when another
+  chat holds it; checked again at the first start); `RunAgent { member:
+  <chat id> }` starts its agent in the checkout, that chat's provider when
+  the request names none, `Current` being the latest session it had a turn
+  in, else the one it was made from (`ChatInfo::session`); `ListChats`, `GetChat`,
   `RenameChat`, `KeepChat`, `CloseChat` (agent taken out, `ChatClosed`, then
   killed and waited for outside the lock; replies the chat as it was, with
   its session, to make it again; never touches the checkout, its branch or
@@ -882,27 +1015,57 @@ adopt). `tam-cli` depends on all three.
   main checkout find no task, `tam peers` says "not in a task". Notify:
   `{task}` is a chat's label, `{id}` its id; custom commands give the same, `{dir}`
   being the main checkout (see Chats in the dashboard). Titles and history (#64): the daemon's
-  `sessions.rs` is the only reader of Claude's session files
-  (`<claude dir>/projects/<project>/<session>.jsonl`; `project_name` is Claude's
-  encoding: every UTF-16 unit but ASCII letters and digits a `-`, past 200
-  cut and hashed), an undocumented format: a file it cannot read gives
-  nothing. From the last 64 KiB, then the first (`WINDOW`: what Claude reads
-  for its own list, and Claude writes these lines again every 32 KiB): the
-  latest `custom-title` (the user's `/rename`; an empty one takes it back),
-  else the latest `ai-title`; the latest `last-prompt`; the file's mtime.
-  `ChatInfo::title`/`last_prompt` are those of the session the chat is in
-  (`DaemonState::chat_transcript`: its agent's hooks' transcript, else the
-  session its agent resumed, else its current session's file; none for a new
-  session nobody typed in), kept in the ledger's memory
+  `sessions.rs` is the only reader of the agents' session files, both
+  undocumented formats: a file it cannot read gives nothing. Claude's are
+  `<claude dir>/projects/<project>/<session>.jsonl` (`project_name`: every
+  UTF-16 unit but ASCII letters and digits a `-`, past 200 cut and hashed);
+  from the last 64 KiB, then the first (`WINDOW`: what Claude reads for its
+  own list, and Claude writes these lines again every 32 KiB): the latest
+  `custom-title` (the user's `/rename`; an empty one takes it back), else
+  the latest `ai-title`; the latest `last-prompt`; the file's mtime. pi's
+  are `<timestamp>_<id>.jsonl` where pi decides at its start for the
+  directory it runs in, resolved (`process.cwd()`): `PiEnv::sessions`
+  (`sessions::pi_sessions` with the daemon's environment) takes
+  `$PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in
+  `<dir>/.pi/settings.json`, else in `<agent dir>/settings.json`, else
+  `<agent dir>/sessions/<project>` (`pi_project_name`: one leading separator
+  dropped, `/`, `\` and `:` a `-`, between `--`); the agent dir is
+  `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`; `~` expanded, a relative path
+  joined to the directory, `..` lexically, as pi does. A custom directory
+  is every project's: a session is one whose header (the first line: `id`,
+  `cwd`) says it ran in that directory, wherever it is
+  (`PiSessions::file`, `history`). The lines read the
+  latest `{"type":"session_info","name":…}` (the user's `/name`) and the
+  first and last user `message` (a string or text blocks joined) but tam's
+  deliveries (`inbox::is_delivery`, the shape `format_message` writes), in
+  the same `WINDOW` from the end, then the start, the first further
+  (`FIRST_PROMPT_SCAN`); the title is pi's own label, the name else the
+  first prompt (pi generates no title). `read`,
+  `history`, `session_file`, `sessions_dir` (where it looks, for errors)
+  take the agent; `claude_session`, `claude_history`,
+  `claude_session_file` and `pi_session`, `PiSessions` are the readers.
+  `ChatInfo::title`/`last_prompt` are those of the session the chat is in:
+  `DaemonState::chat_in_session` says which, from memory (its agent's hooks'
+  transcript, and its open run's session, its hooks' session, else the
+  chat's), and the file is found off the state lock
+  (`chat_session_file`, `sessions::session_file` for the chat's provider);
+  none for a new session nobody typed in. They are kept in the ledger's
+  memory
   (`Ledger::set_chat_session`, never written), read off the lock on start
   before the socket is bound, then every 10s (`CHAT_SESSION_INTERVAL`,
-  `Daemon::chat_sessions_every` in tests), `ChatUpdated` when they change.
-  `ChatHistory { dir }` (a main checkout) replies `Sessions` (`SessionInfo`:
-  id, title, last prompt, `modified_at`), newest first, without the sessions
-  with neither title nor prompt and those a chat holds (its `session`, and
-  the one its agent is in). Context use reads a chat's transcript from
-  `chat_transcript`, never guesses it (several sessions share its
-  directory). Known limit: under the daemon's `HOME`/`CLAUDE_CONFIG_DIR`.
+  `Daemon::chat_sessions_every` in tests), `ChatUpdated` when they change;
+  a file whose mtime and size are those of the last pass is not read
+  again (`sessions::Reads`, the loop's own: a pass keeps the files it
+  read).
+  `ChatHistory { dir, provider }` (a main checkout; the configured agent's
+  sessions, Claude's when a client names none) replies `Sessions`
+  (`SessionInfo`: id, title, last prompt, `modified_at`), newest first,
+  without the sessions with neither title nor prompt and those a chat holds
+  (its `session`, and the one its agent is in). Context use reads the
+  transcript of the session a chat is in (`chat_in_session`, then
+  `chat_session_file`: the chat's provider's files), never guesses it
+  (several sessions share its directory). Known limit: under the
+  daemon's `HOME`/`CLAUDE_CONFIG_DIR`/`PI_CODING_AGENT_DIR`.
   The dashboard: see Chats in the dashboard.
   CLI (#66, `tam-cli/src/chat.rs`): `tam chat [REPO]` (`repos::resolve`,
   as `new -r`: from a worktree, its main checkout) is `CreateChat`, then
@@ -910,7 +1073,8 @@ adopt). `tam-cli` depends on all three.
   the create closes the chat again (never ran, and it would hold
   `--session`). `tam close CHAT [-y]` (confirms on a terminal: refused,
   exit 1, without one and without `-y`; "n" keeps it; prints the `tam chat
-  REPO --session S` that makes it again), `tam rename CHAT [NAME]` (a
+  REPO --session S` that makes it again, with the agent to configure first
+  when the config names another one), `tam rename CHAT [NAME]` (a
   shell's id too: `shell::rename`), `tam keep CHAT [--off]` take chats only (`GetChat` first: 3 not found, then 1
   refused); a task's name gets a hint. The commands that take a member
   take a chat through `ResolveTarget` (`Client::resolve_target`,
@@ -927,14 +1091,15 @@ adopt). `tam-cli` depends on all three.
   `drop` and `merge` say a name is a chat's (`chat::not_a_task`; the
   others through `Ledger::resolve`, which says so for a chat's id or
   name). `tam history TASK/MEMBER` (or a member id) shows its task's.
-  Shown by `ChatInfo::label()` (name, else Claude's title, else id), named
-  by id in every hint (`chat::describe`, `tam attach c-…`): a title does
-  not resolve. `tam ps`: a chats table above the tasks (`ps::chat_lines`,
+  Shown by `ChatInfo::label()` (name, else its session's title, else id),
+  named by id in every hint (`chat::describe`, `tam attach c-…`): a title
+  does not resolve. `tam ps`: a chats table above the tasks (`ps::chat_lines`,
   an ID column, its own header), status the agent's else idle, LAST the
   last turn else creation, CLOSES `closes_at` as time left rounded up
   (`ps::closes`: `in 3d`, `due`, `kept`, `-` off); `ps --json` a new
   `chats` key (`schema::PsChat`: `id`, `name`, `label`, `title`,
-  `last_prompt`, `keep`, `closes_at`, …, then a member's agent keys).
+  `last_prompt`, `provider`, `keep`, `closes_at`, …, then a member's agent
+  keys).
   Documents for a chat (`schema::Subject`, flattened): `chat` where a
   task's have `task`, the chat the one entry of `members` (`name` null when
   unnamed, no `branch`); `close`/`rename`/`keep --json` print
@@ -1114,7 +1279,12 @@ cargo test
 
 - Unit tests are inline in each module (~340 across all crates)
 - Integration tests in `crates/tam-daemon/tests/` (~60 async tests, real
-  sockets/PTYs/git repos; `merge.rs`: merge/split replies, events and what
+  sockets/PTYs/git repos; `pi.rs`: a fake `pi` started with the extension tam
+  writes and the peer's worktree in its flag (the start note saying it can
+  read it), and the events that extension forwards driving a member's state,
+  session and run: a gate dialog blocked then released, context use pushed
+  as `ContextUpdate`, an aborted run without response, a message handed over then
+  queued again at `SessionEnd`; `merge.rs`: merge/split replies, events and what
   fake Claude agents are told at their next prompt or tool call; `answer.rs`:
   a fake Claude's waiting permission hook answered, refused when stale,
   released when the request ends otherwise) and `crates/tam-cli/tests/` (`tam hook-notify`
@@ -1124,12 +1294,28 @@ cargo test
   daemon, child processes with temp XDG dirs and no
   `TAM_AGENT_ID`/`TAM_SOCKET`; `tam peers` and the start note on real git
   worktrees, with a fake `claude` and an `sh` agent running `tam peers`;
+  `pi_e2e.rs`: the real `tam`, its daemon and a real pi 1.9.1 with tam's
+  extension, a fake model and a permission gate in a temporary
+  `PI_CODING_AGENT_DIR` (skipped without `pi` on the `PATH` unless
+  `TAM_PI_E2E=1`, CI's `pi` job): a tool call to ready with its response
+  and context use, ready at start without a prompt, a message steered
+  into a run and delivered, an interrupt with no response, a gate dialog
+  blocked on its title and answered by `Keys`, a denied call, `/new`, a
+  task of two repositories: `write`/`edit` refused in the peer's worktree
+  (a relative path, a link, a tool's own call) with tam's reason and no
+  denial, also after `/new`, a `write` in its own, a
+  delivered message's turn ending ready with no other after it (the
+  scrollback), a new project's trust question answered in pi, not asked
+  again, its first prompt in the history once off its screen, once after a
+  resize (pi drew everything again);
   `merge_split.rs`: `tam merge`/`tam split` text, `--json` and exit statuses;
   `merge_note.rs`: after a merge, the real `tam hook-notify` prints the note
   once, at the next tool call or prompt;
   `noninteractive.rs`:
   new/wait/result/ps --json with no terminal and a fake `claude`;
-  `exit_status.rs`: exit statuses and a closed stdout; `brief.rs`: `tam new
+  `exit_status.rs`: exit statuses and a closed stdout, a daemon of another
+  protocol shut down; `hooks_without_config.rs`: with a config tam refuses,
+  `tam hook-notify` and `tam inbox-wait` still reach a pi agent's daemon; `brief.rs`: `tam new
   --brief` with a pattern, `tam brief`, a written brief kept on drop;
   `chat_cli.rs`: `tam msg` from a chat's agent and the reply back, `tam
   result` from it, `tam attach`/`run`/`peers` in a main checkout). The
@@ -1146,8 +1332,19 @@ cargo test
   (one test, `CLAUDE_CONFIG_DIR` set, session files written by hand: the
   history, a chat made from a session of its repository only, its title
   read again as Claude rewrites it, gone while its agent runs a new
-  session, there at once after a restart); `sessions.rs` unit tests write
-  fixture lines by hand (never copied from real files).
+  session, there at once after a restart) and `chat_pi.rs` (one test,
+  `PI_CODING_AGENT_DIR` set and `CLAUDE_CONFIG_DIR` empty, pi's session
+  files written by hand: the history of one agent or the other, a chat made
+  from a pi session with its name and last prompt, pi resuming it by its
+  file,
+  closed and made again, neither agent taking the other's sessions) and
+  `pi_sessions.rs` (one test, the same environment: a member's worktree
+  through a symlink resumed by its file, by id or current, an id not found
+  passed on, a current session whose file is gone refused; a repository
+  whose project settings name a relative `sessionDir`: its history, a
+  chat's title from its first prompt, its resume);
+  `sessions.rs` unit tests write fixture lines by hand (never copied from
+  real files), window and all, for Claude and pi.
   The CLI's `chat_commands.rs` (one test, the real `tam` with a fake
   `claude` on its `PATH`, hooks played by the test, the process's
   HOME/XDG/`CLAUDE_CONFIG_DIR` temporary): `tam chat -d --json`, `ps` and

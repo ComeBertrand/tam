@@ -102,3 +102,5 @@ Per-repo worktree initialization is configured via `.tam.toml` at the project ro
 include = [".env", ".claude/**"]
 commands = ["npm install"]
 ```
+
+From the command line, what init does and the commands' output go to stderr. In the dashboard (`n`, or repairing a worktree), nothing is printed over it: the commands run without its terminal (no input, nothing to prompt on: a command that asks fails instead), and when one fails, a notice shows its last lines of output (a new task's agents start anyway).

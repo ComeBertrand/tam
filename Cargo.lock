@@ -1773,6 +1773,7 @@ dependencies = [
  "colored",
  "dirs",
  "globset",
+ "nix 0.29.0",
  "serde",
  "tempfile",
  "toml",

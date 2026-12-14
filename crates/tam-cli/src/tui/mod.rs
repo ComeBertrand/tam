@@ -2760,22 +2760,30 @@ async fn repair_task(client: &mut Client, app: &mut App, name: &str) {
         .collect();
     let auto_init = tam_worktree::config::load_config().is_ok_and(|c| c.auto_init);
     let mut failures = Vec::new();
-    for (id, label) in &members {
-        match client.repair_member(id).await {
-            Ok((_, member)) => {
-                if auto_init {
-                    let _ = tam_worktree::init::run(&member.dir);
-                }
-            }
+    let mut recreated = Vec::new();
+    for (id, label) in members {
+        match client.repair_member(&id).await {
+            Ok((_, member)) => recreated.push((label, member.dir)),
             Err(e) => failures.push(format!("{label}: {e:#}")),
         }
     }
-    if failures.is_empty() {
+    // Printing nothing: the dashboard is on the terminal.
+    let init = match auto_init {
+        true => create::init_quietly(recreated),
+        false => vec![],
+    };
+    if failures.is_empty() && init.is_empty() {
         app.set_status(
             format!("Recreated the worktree of '{name}'"),
             Duration::from_secs(3),
         );
+    } else if failures.is_empty() {
+        app.mode = Mode::Notice {
+            title: "Init Failed".into(),
+            lines: init,
+        };
     } else {
+        failures.extend(init);
         app.mode = Mode::Notice {
             title: "Repair Failed".into(),
             lines: failures,

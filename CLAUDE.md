@@ -657,7 +657,10 @@ adopt). `tam-cli` depends on all three.
   `new_members`, the receipt lists them). `tam run`/`attach` of a
   multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `n`
   flow does the same off the event loop (`tui/create.rs`: create, init,
-  start on a connection of its own; `App::creating` while it runs,
+  start on a connection of its own; init is `init::run_quiet`, as
+  repair's: nothing on the dashboard's terminal, the commands in a session
+  of their own without stdin, a failure's output tail in an `Init Failed`
+  notice; `App::creating` while it runs,
   which the status line says in the list's mode when it has nothing else to
   (`App::progress`, `status_line`: a dialog's or the pane's footer keeps its
   keys); a name being made is not made again, and `r`/`R` on its members

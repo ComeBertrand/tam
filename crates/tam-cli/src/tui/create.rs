@@ -30,8 +30,14 @@ pub struct Created {
 }
 
 pub enum Ended {
-    /// Created; its agents started, but `failed` of them.
-    Done { status: String, failed: usize },
+    /// Created; its agents started, but `failed` of them. `init`: the
+    /// lines of a notice saying how `.tam.toml` init failed (empty: it did
+    /// not).
+    Done {
+        status: String,
+        failed: usize,
+        init: Vec<String>,
+    },
     /// A notice says why (and what is left behind, if anything).
     Failed { title: String, lines: Vec<String> },
 }
@@ -113,14 +119,15 @@ async fn run(
     let task = task?;
     // The new members joined last.
     let new = &task.members[task.members.len().saturating_sub(count)..];
+    let mut init = Vec::new();
     if auto_init {
-        let worktrees: Vec<PathBuf> = new.iter().map(|m| m.dir.clone()).collect();
-        off_thread(move || {
-            for dir in worktrees {
-                let _ = tam_worktree::init::run(&dir);
-            }
-        })
-        .await;
+        let worktrees: Vec<(String, PathBuf)> = new
+            .iter()
+            .map(|m| (task.member_label(m), m.dir.clone()))
+            .collect();
+        init = off_thread(move || init_quietly(worktrees))
+            .await
+            .unwrap_or_default();
         steps.mark("init");
     }
 
@@ -143,11 +150,35 @@ async fn run(
         }
     };
     let failed = spawn_errors.len();
-    let status = match failed {
+    let mut status = match failed {
         0 => what,
         _ => format!("{what}; spawn error: {}", spawn_errors.join("; ")),
     };
-    Ok(Ended::Done { status, failed })
+    if !init.is_empty() {
+        status.push_str("; init failed");
+    }
+    Ok(Ended::Done {
+        status,
+        failed,
+        init,
+    })
+}
+
+/// `.tam.toml` init in each of `worktrees` (labelled), printing nothing:
+/// the dashboard is on the terminal. The lines of a notice for those it
+/// failed in, each failure's first line after its member's label (a
+/// command's output follows it).
+pub fn init_quietly(worktrees: Vec<(String, PathBuf)>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (label, dir) in worktrees {
+        if let Err(e) = tam_worktree::init::run_quiet(&dir) {
+            let message = format!("{e:#}");
+            let mut failure = message.lines();
+            lines.push(format!("{label}: {}", failure.next().unwrap_or_default()));
+            lines.extend(failure.map(str::to_string));
+        }
+    }
+    lines
 }
 
 /// `f` on a thread of its own (init commands): quitting the dashboard
@@ -163,20 +194,29 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
 
 impl App {
     /// A creation ended (see [`start`]): the status line says so, or a
-    /// notice says why it failed, once the list has the keys (not over what
-    /// is being typed or answered: see `show_deferred_notice`). A failure
-    /// cancels a quit waiting for it (see [`App::quit`]): its notice is to
-    /// be read.
+    /// notice says why it failed (or how its init did), once the list has
+    /// the keys (not over what is being typed or answered: see
+    /// `show_deferred_notice`). A notice cancels a quit waiting for it (see
+    /// [`App::quit`]): it is to be read.
     pub fn task_created(&mut self, created: Created) {
         if let Some(i) = self.creating.iter().position(|(n, _)| *n == created.task) {
             self.creating.remove(i);
         }
         match created.ended {
             // A quit waiting for the others keeps saying so.
-            Ended::Done { .. } if self.quitting => {}
-            Ended::Done { status, failed } => {
-                let shown = if failed == 0 { 3 } else { 5 };
+            Ended::Done { ref init, .. } if self.quitting && init.is_empty() => {}
+            Ended::Done {
+                status,
+                failed,
+                init,
+            } => {
+                let shown = if failed == 0 && init.is_empty() { 3 } else { 5 };
                 self.set_status(status, Duration::from_secs(shown));
+                if !init.is_empty() {
+                    self.quitting = false;
+                    self.deferred_notices
+                        .push_back(("Init Failed".into(), init));
+                }
             }
             Ended::Failed { title, lines } => {
                 self.quitting = false;
@@ -290,6 +330,7 @@ mod tests {
             ended: Ended::Done {
                 status: format!("Created+started '{task}'"),
                 failed: 0,
+                init: vec![],
             },
             ..failed()
         }
@@ -475,5 +516,65 @@ mod tests {
         app.task_created(failed());
         assert!(!app.quit_due());
         assert!(app.quit(), "nothing being made any more");
+
+        // So is an init's.
+        let mut app = App::new();
+        app.creating.push(("fix-api".into(), false));
+        assert!(!app.quit());
+        app.task_created(init_failed());
+        assert!(!app.quit_due());
+    }
+
+    fn init_failed() -> Created {
+        Created {
+            ended: Ended::Done {
+                status: "Created+started 'fix-api'; init failed".into(),
+                failed: 0,
+                init: vec!["fix-api: command failed (exit 1): npm ci".into()],
+            },
+            ..done("fix-api")
+        }
+    }
+
+    #[test]
+    fn an_init_that_failed_shows_its_notice() {
+        let mut app = App::new();
+        app.creating.push(("fix-api".into(), false));
+        app.task_created(init_failed());
+        let status = app.status_message().unwrap();
+        assert_eq!(status, "Created+started 'fix-api'; init failed");
+        app.show_deferred_notice();
+        let (title, lines) = notice(&app).expect("a notice");
+        assert_eq!(title, "Init Failed");
+        assert_eq!(lines, ["fix-api: command failed (exit 1): npm ci"]);
+        assert!(app.creating.is_empty());
+    }
+
+    #[test]
+    fn init_quietly_labels_each_failure() {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let ok = tam_worktree::git::command()
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut worktrees = Vec::new();
+        for (repo, commands) in [("api", "['echo ok']"), ("web", "['echo why; exit 2']")] {
+            let dir = tmp.path().join(repo);
+            std::fs::create_dir(&dir).unwrap();
+            git(&dir, &["init", "-q"]);
+            let config = format!("[init]\ncommands = {commands}\n");
+            std::fs::write(dir.join(".tam.toml"), config).unwrap();
+            worktrees.push((format!("x/{repo}"), dir));
+        }
+        assert_eq!(
+            init_quietly(worktrees),
+            ["x/web: command failed (exit 2): echo why; exit 2", "  why"]
+        );
     }
 }

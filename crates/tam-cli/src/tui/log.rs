@@ -135,9 +135,9 @@ impl Recorder {
     /// A creation ended: the input that started it said `new_task` (its
     /// `ms` the time to start it), this says how long it took, by step.
     pub fn created(&self, created: &Created) {
-        let (ok, notice, failed) = match &created.ended {
-            Ended::Done { failed, .. } => (true, None, *failed),
-            Ended::Failed { title, .. } => (false, Some(title.as_str()), 0),
+        let (ok, notice, failed, init_failed) = match &created.ended {
+            Ended::Done { failed, init, .. } => (true, None, *failed, !init.is_empty()),
+            Ended::Failed { title, .. } => (false, Some(title.as_str()), 0, false),
         };
         self.log.record(
             "tui.create",
@@ -148,6 +148,7 @@ impl Recorder {
                 "ok": ok,
                 "notice": notice,
                 "spawn_errors": failed,
+                "init_failed": init_failed,
                 "ms": created.steps.total_ms(),
                 "steps_ms": created.steps.steps(),
             }),

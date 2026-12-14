@@ -652,7 +652,16 @@ adopt). `tam-cli` depends on all three.
   `script::start_detached` gets the new members only (`--json`: no text from
   `new_members`, the receipt lists them). `tam run`/`attach` of a
   multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `n`
-  flow does the same (`do_new_task`): `tab` picks several projects
+  flow does the same off the event loop (`tui/create.rs`: create, init,
+  start on a connection of its own; `App::creating` while it runs,
+  which the status line says in the list's mode when it has nothing else to
+  (`App::progress`, `status_line`: a dialog's or the pane's footer keeps its
+  keys); a name being made is not made again, and `r`/`R` on its members
+  say it is being made (`App::being_made`: the creation starts their
+  agents); the outcome comes back on a channel, `App::task_created`, a
+  failure's notice shown once the list has the keys, one after another
+  (`show_deferred_notice`); `q` meanwhile quits once the tasks are made,
+  `App::quit`, `quit_due`, `q` again at once; `tui.create` logs its steps): `tab` picks several projects
   (`PickerState::marked`, in order), and the name of an existing task adds
   them to it (the name popup says so). `CreateTask` (record worktrees made
   otherwise) is only for tests now. Tests: `crates/tam-daemon/tests/create.rs`,
@@ -1398,12 +1407,17 @@ cargo test
   shell closing while selected and while typed in, custom commands and the
   keys they took. Opening, typing into and closing one against a live
   daemon: by hand in a sandbox (see Testing hooks by hand).
-- Speed: the daemon's `daemon::tests` (paused time: the throttle, then
-  the typing rate after `hurry`, then the throttle) and
-  `watched_screen_updates_are_throttled` (more updates after the
-  watcher's `Resize`). Timings by hand: the demo world (`scripts/demo`),
-  the dashboard driven in a PTY, the activity log's `tui.input` and
-  `request` lines.
+- Speed: `tui/create.rs` (a task made off the event loop: the status
+  line while it runs, in the list's mode only, a failure's notice in the
+  list, deferred while the pane or the filter has the keys, several one
+  after another, a name being made not made again, `q` waiting for it),
+  `mod.rs` (`r`/`R` on a task being made), `ui.rs` (a dialog's footer
+  keeping its keys meanwhile), the daemon's
+  `daemon::tests` (paused time: the throttle, then the typing rate after
+  `hurry`, then the throttle) and `watched_screen_updates_are_throttled`
+  (more updates after the watcher's `Resize`).
+  Timings by hand: the demo world (`scripts/demo`), the dashboard driven
+  in a PTY, the activity log's `tui.input`, `tui.create` and `request` lines.
 - The leave key: `keys.rs` (parsed, named, refused, matched as the kitty
   protocol and the legacy bytes report it), `config.rs`, `client.rs`
   (`until_leave`), `mod.rs` (`ctrl-x` leaving the pane and scrolling,

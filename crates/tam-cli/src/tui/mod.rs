@@ -1,6 +1,7 @@
 mod answer;
 mod app;
 mod branch;
+mod create;
 mod editor;
 mod fuzzy;
 mod input;
@@ -386,6 +387,8 @@ async fn run_loop(
     let (branch_tx, mut branch_rx) = tokio::sync::mpsc::unbounded_channel();
     // The projects found under $HOME (looked for off this thread).
     let (projects_tx, mut projects_rx) = tokio::sync::mpsc::unbounded_channel();
+    // New tasks, made off this loop (see `create`).
+    let (created_tx, mut created_rx) = tokio::sync::mpsc::unbounded_channel();
     // The agent's screen changed, or the pane scrolled: fetch it again.
     let mut screen_moved = true;
     // What the editor open in the pane tells (its screen, the clipboard).
@@ -398,6 +401,8 @@ async fn run_loop(
         app.sync_focus();
         // The pane keeps the keyboard only for the agent it took it for.
         app.check_typing();
+        // A creation that failed while the keys were elsewhere.
+        app.show_deferred_notice();
         // nvim gone (`:q`, `enter`): the pane, live again, is fetched.
         let scrolled = app.peek.from;
         app.check_editor();
@@ -464,6 +469,15 @@ async fn run_loop(
             }
             Some(projects) = projects_rx.recv() => {
                 app.set_projects(projects);
+                Vec::new()
+            }
+            Some(created) = created_rx.recv() => {
+                rec.created(&created);
+                app.task_created(created);
+                // `q` came meanwhile: the last one is made.
+                if app.quit_due() {
+                    return Ok(());
+                }
                 Vec::new()
             }
             Some(event) = editor_rx.recv() => {
@@ -544,7 +558,12 @@ async fn run_loop(
             let focused = typing.is_none() && matches!(app.mode, Mode::Terminal { .. });
             let flow = 'act: {
                 match action {
-                    Action::Quit => break 'act Flow::Quit,
+                    // Unless tasks are still being made: once they are.
+                    Action::Quit => {
+                        if app.quit() {
+                            break 'act Flow::Quit;
+                        }
+                    }
                     Action::SelectNext => app.select_next(),
                     Action::SelectPrev => app.select_prev(),
                     Action::Copy { text, cut } => copy(app, &text, cut),
@@ -628,7 +647,7 @@ async fn run_loop(
                         break 'act Flow::Break;
                     }
                     Action::DoNewTask { name, dirs } => {
-                        do_new_task(client, app, &name, &dirs).await?;
+                        create::start(app, name, dirs, &created_tx);
                     }
                     Action::CustomCommand {
                         name,
@@ -900,6 +919,10 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         .map(|c| (c.info.clone(), c.agent.is_some()));
     // On a shell, `x` and `d` ask to close it.
     let close_shell = app.selected_shell().map(|s| close_shell_dialog(app, s));
+    // A member with no agent in a task being made: the creation starts it.
+    let being_made = selected_member(app)
+        .filter(|(task, member)| member.agent_info.is_none() && app.being_made(&task.name))
+        .map(|(task, _)| task.name.clone());
     match (key.code, key.modifiers) {
         (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
         // They scrolled the pane by pages once (ctrl-b/ctrl-f do in scroll
@@ -966,6 +989,16 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
                 "A chat resumes when you type in it: enter".into(),
                 Duration::from_secs(3),
             );
+            Action::None
+        }
+        (KeyCode::Char('r' | 'R'), _) if being_made.is_some() => {
+            let name = being_made.unwrap_or_default();
+            // Its older members' agents are not the creation's to start.
+            let status = match app.being_joined(&name) {
+                true => format!("Members are being added to '{name}': try again once they are"),
+                false => format!("'{name}' is being made: its agents start once it is"),
+            };
+            app.set_status(status, Duration::from_secs(3));
             Action::None
         }
         (KeyCode::Char('r'), _) => match selected_member(app) {
@@ -2115,69 +2148,6 @@ async fn unwatch_screen(client: &mut Client, app: &mut App) {
 // ---------------------------------------------------------------------------
 // Task actions
 // ---------------------------------------------------------------------------
-
-/// Create worktrees on branch `name` in the repositories `dirs` (main
-/// checkouts; the daemon does it, all or nothing): a new task, or more members of the task
-/// `name` if it exists. Then start an agent in each new member.
-async fn do_new_task(
-    client: &mut Client,
-    app: &mut App,
-    name: &str,
-    dirs: &[PathBuf],
-) -> Result<()> {
-    let join = app.tasks.iter().any(|t| t.name == name);
-    // The picker gave main checkouts, each once.
-    let roots = dirs;
-
-    // The task shows up (or changes) through the daemon's events.
-    let wt_config = tam_worktree::config::load_config()?;
-    let members = repos::new_members(roots, name, &wt_config);
-    let created = client.create_members(name, members, None, join).await;
-    let task = match created {
-        Ok(task) => task,
-        // E.g. what a failed worktree left behind: the whole message.
-        Err(e) => {
-            app.mode = Mode::Notice {
-                title: if join { "Add Failed" } else { "Create Failed" }.into(),
-                lines: format!("{e:#}").lines().map(str::to_string).collect(),
-            };
-            return Ok(());
-        }
-    };
-    let new = &task.members[task.members.len().saturating_sub(roots.len())..];
-    if wt_config.auto_init {
-        for member in new {
-            let _ = tam_worktree::init::run(&member.dir);
-        }
-    }
-
-    let mut failed = Vec::new();
-    for member in new {
-        let started = client
-            .run_agent(&member.id, SessionChoice::New, None, vec![])
-            .await;
-        if let Err(e) = started {
-            failed.push(format!("{}: {e:#}", task.member_label(member)));
-        }
-    }
-    let what = match (join, new) {
-        (false, [_]) => format!("Created+started '{name}'"),
-        (false, _) => format!("Created+started '{name}' in {} repositories", new.len()),
-        (true, _) => {
-            let labels: Vec<String> = new.iter().map(|m| task.member_label(m)).collect();
-            format!("Added+started {}", labels.join(", "))
-        }
-    };
-    if failed.is_empty() {
-        app.set_status(what, Duration::from_secs(3));
-    } else {
-        app.set_status(
-            format!("{what}; spawn error: {}", failed.join("; ")),
-            Duration::from_secs(5),
-        );
-    }
-    Ok(())
-}
 
 /// Attach to the agent `id` on the whole screen (named `label` in its status
 /// bar), the dashboard reading nothing meanwhile.
@@ -3657,6 +3627,30 @@ mod tests {
             Task::from_info(task("other", vec![member("m-3", "lib")]), &agents),
         ]);
         app
+    }
+
+    #[test]
+    fn a_task_being_made_starts_its_agents_itself() {
+        let mut app = two_member_app(&[]);
+        app.creating.push(("feat".into(), false));
+        let config = Config::default();
+        for c in ['r', 'R'] {
+            let action = handle_normal_key(press(c), &mut app, &config);
+            assert!(matches!(action, Action::None), "{c}");
+            let status = app.status_message().unwrap();
+            assert!(status.starts_with("'feat' is being made"), "{status}");
+        }
+        // Members added to it: no promise about the ones it had.
+        app.creating[0].1 = true;
+        handle_normal_key(press('r'), &mut app, &config);
+        let status = app.status_message().unwrap();
+        assert!(
+            status.starts_with("Members are being added to 'feat'"),
+            "{status}"
+        );
+        app.creating.clear();
+        let action = handle_normal_key(press('r'), &mut app, &config);
+        assert!(matches!(action, Action::RunAgent { .. }));
     }
 
     /// The member `f` (and so every member key) acts on.

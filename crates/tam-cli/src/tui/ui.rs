@@ -267,7 +267,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     let t = theme::get();
     frame.render_widget(Block::new().style(t.bar()), area);
     let key = Style::new().fg(t.accent).add_modifier(Modifier::BOLD);
-    if let Some(msg) = app.status_message() {
+    if let Some(msg) = app.status_line() {
         let line = Line::from(format!(" {msg}")).fg(theme::get().warn);
         frame.render_widget(line, area);
     } else {
@@ -1794,6 +1794,24 @@ mod tests {
             .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_task_being_made_is_said_in_the_list_s_footer_only() {
+        let mut app = dashboard();
+        app.creating.push(("fix-api".into(), false));
+        let s = screen(&mut app, 160, 30);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("Creating 'fix-api'…"), "{footer}");
+        // A dialog's keys are in the footer: they stay.
+        app.mode = Mode::ConfirmDropTask {
+            name: "feat".into(),
+            member: None,
+        };
+        let s = screen(&mut app, 160, 30);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("y/enter:drop"), "{footer}");
+        assert!(!footer.contains("Creating"), "{footer}");
     }
 
     #[test]

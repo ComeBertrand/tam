@@ -638,7 +638,10 @@ adopt). `tam-cli` depends on all three.
   (`CreateMembers.env` from `repos::git_env`, without `git::LOCAL_ENV_VARS`;
   `git::with_env` scopes it to the thread running that git, so
   hooks and filters such as git-lfs see the caller's `PATH`; `RepairMember`
-  too). Never recorded or logged. The daemon never fetches: the client does first. `tam new NAME [-r REPO]...
+  too). Never recorded or logged. Nothing fetches: a new member starts
+  from what git already knows (`repos::new_members`; a branch pushed
+  elsewhere needs a `git fetch` first, else it is a new branch from the
+  local default one). `tam new NAME [-r REPO]...
   [--join]` resolves each REPO in `tam-cli/src/repos.rs`: an existing path
   (any directory in the repository), else a project name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree

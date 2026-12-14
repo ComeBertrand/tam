@@ -147,13 +147,6 @@ pub fn repo_root(dir: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Run `git fetch --quiet`.
-pub fn fetch(dir: &Path) -> Result<()> {
-    // fetch may fail if there's no remote, that's ok
-    let _ = git(dir, &["fetch", "--quiet"]);
-    Ok(())
-}
-
 /// Check if a local branch exists.
 pub fn local_branch_exists(dir: &Path, name: &str) -> Result<bool> {
     let result = git(
@@ -622,15 +615,5 @@ mod tests {
         assert!(!entries[3].prunable);
         // Asked from a linked worktree, the list is the same.
         assert_eq!(worktree_entries(&path("feat-x")).unwrap(), entries);
-    }
-
-    #[test]
-    fn test_fetch_no_remote() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        init_repo(&repo);
-
-        // Should not error even without a remote
-        fetch(&repo).unwrap();
     }
 }

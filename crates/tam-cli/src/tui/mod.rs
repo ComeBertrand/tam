@@ -2131,10 +2131,8 @@ async fn do_new_task(
 
     // The task shows up (or changes) through the daemon's events.
     let wt_config = tam_worktree::config::load_config()?;
-    let created = match repos::new_members(roots, name, &wt_config) {
-        Ok(members) => client.create_members(name, members, None, join).await,
-        Err(e) => Err(e),
-    };
+    let members = repos::new_members(roots, name, &wt_config);
+    let created = client.create_members(name, members, None, join).await;
     let task = match created {
         Ok(task) => task,
         // E.g. what a failed worktree left behind: the whole message.

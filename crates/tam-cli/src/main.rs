@@ -785,7 +785,7 @@ async fn new_members(
 ) -> Result<(TaskInfo, Vec<MemberInfo>)> {
     use anyhow::Context;
 
-    // Before fetching anything (the daemon checks again).
+    // Before looking for the repositories (the daemon checks again).
     let exists = client.list_tasks().await?.iter().any(|t| t.name == name);
     if exists && !join {
         anyhow::bail!("task '{name}' already exists (add repositories to it with --join)");
@@ -797,7 +797,7 @@ async fn new_members(
     let cwd = std::fs::canonicalize(".")?;
     let wt_config = tam_worktree::config::load_config()?;
     let roots = repos::resolve(repos, &cwd, || repos::discover(&wt_config))?;
-    let members = repos::new_members(&roots, name, &wt_config)?;
+    let members = repos::new_members(&roots, name, &wt_config);
     let task = client.create_members(name, members, source, join).await?;
     // They joined last, in order.
     let new = task.members[task.members.len().saturating_sub(roots.len())..].to_vec();

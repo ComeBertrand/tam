@@ -156,24 +156,22 @@ fn without_local_git_vars(
 
 /// The members to create for task `name` (`CreateMembers`): a worktree on
 /// branch `name` in each repository (main checkouts), where the worktree
-/// config puts it. Each repository is fetched first: the daemon does not
-/// fetch.
+/// config puts it. Nothing is fetched: each starts from what git already
+/// knows (`worktree::add`: the local branch, else `origin/<branch>` as last
+/// fetched, else a new branch from the local default one).
 pub fn new_members(
     roots: &[PathBuf],
     name: &str,
     config: &tam_worktree::config::Config,
-) -> Result<Vec<tam_proto::NewMember>> {
-    for root in roots {
-        tam_worktree::git::fetch(root)?;
-    }
-    Ok(roots
+) -> Vec<tam_proto::NewMember> {
+    roots
         .iter()
         .map(|root| tam_proto::NewMember {
             repo_root: root.clone(),
             branch: name.to_string(),
             dir: tam_worktree::worktree::target_dir(config, root, name),
         })
-        .collect())
+        .collect()
 }
 
 /// The main checkout of the repository containing `dir`, resolved.

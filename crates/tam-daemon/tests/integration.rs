@@ -2298,6 +2298,20 @@ async fn watched_screen_updates_are_throttled() {
     // Only the watching connection gets them.
     assert_eq!(unwatched, 0);
 
+    // The watcher resizes the screen: the program's redraw shows at once,
+    // and for a while its changes come as fast as typing (a busy agent
+    // changes every 10ms or so: more than the throttle lets by).
+    let resp = watcher
+        .request(&Request::Resize {
+            id: "busy".into(),
+            cols: 100,
+            rows: 30,
+        })
+        .await;
+    assert!(matches!(resp, Response::Ok), "{resp:?}");
+    let hurried = count_screen_updates(&mut watcher, "busy", 1000).await;
+    assert!(hurried > 11, "{hurried} updates in 1s after a resize");
+
     let resp = watcher
         .request(&Request::WatchScreen {
             id: None,

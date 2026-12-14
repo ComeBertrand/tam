@@ -1743,6 +1743,7 @@ version = "0.7.4"
 dependencies = [
  "anyhow",
  "libc",
+ "memchr",
  "nix 0.29.0",
  "serde",
  "serde_json",
@@ -1772,6 +1773,7 @@ dependencies = [
  "colored",
  "dirs",
  "globset",
+ "nix 0.29.0",
  "serde",
  "tempfile",
  "toml",

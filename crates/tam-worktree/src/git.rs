@@ -147,13 +147,6 @@ pub fn repo_root(dir: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Run `git fetch --quiet`.
-pub fn fetch(dir: &Path) -> Result<()> {
-    // fetch may fail if there's no remote, that's ok
-    let _ = git(dir, &["fetch", "--quiet"]);
-    Ok(())
-}
-
 /// Check if a local branch exists.
 pub fn local_branch_exists(dir: &Path, name: &str) -> Result<bool> {
     let result = git(
@@ -161,6 +154,36 @@ pub fn local_branch_exists(dir: &Path, name: &str) -> Result<bool> {
         &["show-ref", "--verify", &format!("refs/heads/{}", name)],
     );
     Ok(result.is_ok())
+}
+
+/// The names of the branches `dir`'s repository has: its own and its
+/// remotes' (`origin/x` as `x`), each once, in no particular order.
+pub fn branch_names(dir: &Path) -> Result<Vec<String>> {
+    let refs = git_lines(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let mut names: Vec<String> = refs
+        .iter()
+        .filter_map(|r| match r.strip_prefix("refs/heads/") {
+            Some(name) => Some(name),
+            // `refs/remotes/<remote>/<name>`; `<remote>/HEAD` names none.
+            None => r
+                .strip_prefix("refs/remotes/")?
+                .split_once('/')
+                .map(|(_, name)| name)
+                .filter(|name| *name != "HEAD"),
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// Check if a remote tracking branch exists (origin/<name>).
@@ -467,6 +490,33 @@ mod tests {
     }
 
     #[test]
+    fn test_branch_names_are_local_and_remote_ones() {
+        let tmp = TempDir::new().unwrap();
+        let (here, upstream) = (tmp.path().join("here"), tmp.path().join("up"));
+        init_repo(&upstream);
+        git(&upstream, &["branch", "pushed"]).unwrap();
+        git(&upstream, &["branch", "feat/both"]).unwrap();
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().unwrap(),
+                here.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        git(&here, &["branch", "mine"]).unwrap();
+        git(&here, &["branch", "feat/both", "origin/feat/both"]).unwrap();
+
+        let names = branch_names(&here).unwrap();
+        let default = current_branch(&here).unwrap().unwrap();
+        let mut want = vec![default.as_str(), "feat/both", "mine", "pushed"];
+        want.sort();
+        assert_eq!(names, want, "origin/HEAD names no branch");
+    }
+
+    #[test]
     fn test_repo_root_regular_repo() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("myrepo");
@@ -622,15 +672,5 @@ mod tests {
         assert!(!entries[3].prunable);
         // Asked from a linked worktree, the list is the same.
         assert_eq!(worktree_entries(&path("feat-x")).unwrap(), entries);
-    }
-
-    #[test]
-    fn test_fetch_no_remote() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        init_repo(&repo);
-
-        // Should not error even without a remote
-        fetch(&repo).unwrap();
     }
 }

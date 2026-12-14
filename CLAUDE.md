@@ -142,7 +142,10 @@ adopt). `tam-cli` depends on all three.
   number (lines keep their number as they scroll into history, so a
   scrolled-back viewer stays put). `WatchScreen { id }` makes one connection
   receive `ScreenUpdated` for one agent, at most one per 100 ms (throttled in
-  the connection loop, last change always sent). The TUI preview
+  the connection loop, last change always sent); every 15 ms for 2s after
+  that connection typed into it or resized it (`ScreenWatch::hurry`: a new
+  shell's or agent's first change is the viewer's resize, its prompt or
+  first screen right behind it). The TUI preview
   (`tui/peek.rs`) draws the cells itself (tui-term pins vt100 0.16), follows
   `ScreenUpdated`, and unwatches while attached (it reads nothing then).
   Attach replays from it (`Terminal::replay`, taken with the output
@@ -458,7 +461,7 @@ adopt). `tam-cli` depends on all three.
   without the config (`log::key_name`: ctrl-4..7 as `\ ] ^ _`).
   The daemon writes it to the PTY and, for 2s after, reports the screen
   that connection watches every 15 ms instead of 100 (`ScreenWatch::
-  typing_until`): the daemon stays the only terminal emulator, and typing
+  hurry`, a `Resize` too): the daemon stays the only terminal emulator, and typing
   echoes at once. The agent's cursor is shown, the border is
   thick. Typing counts as viewing (`WatchScreen.viewing`, a `Viewer` in the
   daemon's `ScreenWatch`): no notification about that agent meanwhile.
@@ -635,8 +638,15 @@ adopt). `tam-cli` depends on all three.
   (`CreateMembers.env` from `repos::git_env`, without `git::LOCAL_ENV_VARS`;
   `git::with_env` scopes it to the thread running that git, so
   hooks and filters such as git-lfs see the caller's `PATH`; `RepairMember`
-  too). Never recorded or logged. The daemon never fetches: the client does first. `tam new NAME [-r REPO]...
-  [--join]` resolves each REPO in `tam-cli/src/repos.rs`: an existing path
+  too). Never recorded or logged. Nothing fetches: a new member starts
+  from what git already knows (`repos::new_members`; a branch pushed
+  elsewhere needs a `git fetch` first, else it is a new branch from the
+  local default one). `tam new [NAME] [-r REPO]...
+  [--join]` (no NAME: one is generated, `names::for_task`, an adjective and
+  a pioneer's surname, `bold-ritchie`, as Claude Code names its branches,
+  that no task, branch of the repositories or of their remotes, or worktree
+  directory has; `--join` needs a NAME) resolves each REPO in
+  `tam-cli/src/repos.rs`: an existing path
   (any directory in the repository), else a project name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree
   directories come from `worktree::target_dir` (`<root>/<repo>--<name>`);
@@ -646,11 +656,26 @@ adopt). `tam-cli` depends on all three.
   `script::start_detached` gets the new members only (`--json`: no text from
   `new_members`, the receipt lists them). `tam run`/`attach` of a
   multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `n`
-  flow does the same (`do_new_task`): `tab` picks several projects
-  (`PickerState::marked`, in order), and the name of an existing task adds
-  them to it (the name popup says so). `CreateTask` (record worktrees made
+  flow does the same off the event loop (`tui/create.rs`: create, init,
+  start on a connection of its own; init is `init::run_quiet`, as
+  repair's: nothing on the dashboard's terminal, the commands in a session
+  of their own without stdin, a failure's output tail in an `Init Failed`
+  notice; `App::creating` while it runs,
+  which the status line says in the list's mode when it has nothing else to
+  (`App::progress`, `status_line`: a dialog's or the pane's footer keeps its
+  keys); a name being made is not made again, and `r`/`R` on its members
+  say it is being made (`App::being_made`: the creation starts their
+  agents); the outcome comes back on a channel, `App::task_created`, a
+  failure's notice shown once the list has the keys, one after another
+  (`show_deferred_notice`); `q` meanwhile quits once the tasks are made,
+  `App::quit`, `quit_due`, `q` again at once; `tui.create` logs its steps): `tab` picks several projects
+  (`PickerState::marked`, in order), the name of an existing task adds
+  them to it (the name popup says so), and an empty one is generated
+  (`create::generated_name`: not one being made either), once the popup
+  was drawn (`NewTaskEnterName::shown`: the picker's enter pressed twice in
+  one batch makes nothing). `CreateTask` (record worktrees made
   otherwise) is only for tests now. Tests: `crates/tam-daemon/tests/create.rs`,
-  `crates/tam-cli/tests/new_task.rs`.
+  `crates/tam-cli/tests/new_task.rs` (a generated name too), `names.rs`.
 - **Dropping one member** — `DropTask` of `<task>/<member>` or a member id
   (`handle_drop` routes; plain `Ledger::resolve`, never a peer's short name)
   drops that member alone as a task drop does for all (`handle_drop_member`,
@@ -1392,6 +1417,17 @@ cargo test
   shell closing while selected and while typed in, custom commands and the
   keys they took. Opening, typing into and closing one against a live
   daemon: by hand in a sandbox (see Testing hooks by hand).
+- Speed: `tui/create.rs` (a task made off the event loop: the status
+  line while it runs, in the list's mode only, a failure's notice in the
+  list, deferred while the pane or the filter has the keys, several one
+  after another, a name being made not made again, `q` waiting for it),
+  `mod.rs` (`r`/`R` on a task being made), `ui.rs` (a dialog's footer
+  keeping its keys meanwhile), the daemon's
+  `daemon::tests` (paused time: the throttle, then the typing rate after
+  `hurry`, then the throttle) and `watched_screen_updates_are_throttled`
+  (more updates after the watcher's `Resize`).
+  Timings by hand: the demo world (`scripts/demo`), the dashboard driven
+  in a PTY, the activity log's `tui.input`, `tui.create` and `request` lines.
 - The leave key: `keys.rs` (parsed, named, refused, matched as the kitty
   protocol and the legacy bytes report it), `config.rs`, `client.rs`
   (`until_leave`), `mod.rs` (`ctrl-x` leaving the pane and scrolling,

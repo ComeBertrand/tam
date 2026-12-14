@@ -14,6 +14,8 @@
 //! - `tui.mode`: a mode left without an input (the agent typed into
 //!   exited, a dialog closed by an event).
 //! - `tui.slow`: a redraw that took long, by step.
+//! - `tui.create`: a new task (or members of one) made off the event loop
+//!   (`n`, see `super::create`): how it ended and its steps' times.
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,7 @@ use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity, Phases};
 
 use super::app::{App, Mode, Purpose};
+use super::create::{Created, Ended};
 use super::Action;
 
 /// A redraw that took this long is logged (`tui.slow`).
@@ -129,11 +132,34 @@ impl Recorder {
         }
     }
 
+    /// A creation ended: the input that started it said `new_task` (its
+    /// `ms` the time to start it), this says how long it took, by step.
+    pub fn created(&self, created: &Created) {
+        let (ok, notice, failed, init_failed) = match &created.ended {
+            Ended::Done { failed, init, .. } => (true, None, *failed, !init.is_empty()),
+            Ended::Failed { title, .. } => (false, Some(title.as_str()), 0, false),
+        };
+        self.log.record(
+            "tui.create",
+            json!({
+                "task": created.task,
+                "join": created.join,
+                "repos": created.repos,
+                "ok": ok,
+                "notice": notice,
+                "spawn_errors": failed,
+                "init_failed": init_failed,
+                "ms": created.steps.total_ms(),
+                "steps_ms": created.steps.steps(),
+            }),
+        );
+    }
+
     /// Before an input is handled.
     pub fn before(&self, app: &mut App) -> Before {
         Before {
             mode: mode_name(app),
-            status: app.status_message().map(str::to_string),
+            status: app.status_line(),
             notice: matches!(app.mode, Mode::Notice { .. }),
             // What `handle_key_event` asks `drops_key`, read only.
             dropping: !matches!(app.mode, Mode::Terminal { .. } | Mode::Editor { .. })
@@ -233,8 +259,8 @@ impl Recorder {
         if let Mode::Notice { title, .. } = &app.mode {
             fields.insert("notice".into(), activity::cut(title, 200).into());
         }
-        if let Some(status) = app.status_message() {
-            fields.insert("status".into(), activity::cut(status, 200).into());
+        if let Some(status) = app.status_line() {
+            fields.insert("status".into(), activity::cut(&status, 200).into());
         }
         self.log.record("tui.mode", Value::Object(fields));
     }
@@ -271,7 +297,7 @@ impl Recorder {
                 fields.insert("notice".into(), activity::cut(title, 200).into());
             }
         }
-        let status = app.status_message().map(str::to_string);
+        let status = app.status_line();
         if status.is_some() && status != before.status {
             fields.insert(
                 "status".into(),

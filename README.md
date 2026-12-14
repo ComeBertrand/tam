@@ -214,7 +214,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | Command | |
 |---|---|
 | `tam` | Open the dashboard |
-| `tam new NAME [-r REPO]... [-p TEXT] [-d]` | Create a task and start its agents |
+| `tam new [NAME] [-r REPO]... [-p TEXT] [-d]` | Create a task and start its agents (no NAME: one is generated) |
 | `tam run [NAME] [--new-session]` | Start a task's agent, resuming its session |
 | `tam attach [NAME]` | Attach to a running agent or shell (`ctrl-]` detaches) |
 | `tam stop [NAME]` | Stop a task's agents (the task stays) |

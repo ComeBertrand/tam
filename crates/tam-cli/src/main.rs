@@ -33,6 +33,7 @@ mod health;
 mod hook;
 mod moves;
 mod msg;
+mod names;
 mod peers;
 mod repos;
 mod shell;
@@ -121,7 +122,7 @@ async fn run(cli: Cli) -> Result<()> {
             let mut client = client::Client::connect().await?;
             // A task owns its worktrees: branch NAME of each repository.
             let (task, members) =
-                new_members(&mut client, &name, source.as_deref(), &repo, join, json).await?;
+                new_members(&mut client, name, source.as_deref(), &repo, join, json).await?;
             // Before the agents start: they are told it.
             if let Some(brief) = &brief {
                 brief::set_new(&mut client, &task.name, &brief.reference).await?;
@@ -773,11 +774,12 @@ fn shorten_home(path: &str) -> String {
 
 /// `tam new`: have the daemon create worktrees on branch `name` in the
 /// repositories `repos` name (default: the current one), as a new task or
-/// with `join` as new members of the existing task. All or nothing. Returns
+/// with `join` as new members of the existing task. All or nothing. Without
+/// a name, one no task, branch or worktree directory has (`names`). Returns
 /// the task and its new members.
 async fn new_members(
     client: &mut client::Client,
-    name: &str,
+    name: Option<String>,
     source: Option<&str>,
     repos: &[String],
     join: bool,
@@ -785,19 +787,30 @@ async fn new_members(
 ) -> Result<(TaskInfo, Vec<MemberInfo>)> {
     use anyhow::Context;
 
-    // Before fetching anything (the daemon checks again).
-    let exists = client.list_tasks().await?.iter().any(|t| t.name == name);
-    if exists && !join {
-        anyhow::bail!("task '{name}' already exists (add repositories to it with --join)");
-    }
-    if join && !exists {
-        anyhow::bail!("task '{name}' not found");
+    let tasks: Vec<String> = client
+        .list_tasks()
+        .await?
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    // Before looking for the repositories (the daemon checks again).
+    if let Some(name) = &name {
+        let exists = tasks.contains(name);
+        if exists && !join {
+            anyhow::bail!("task '{name}' already exists (add repositories to it with --join)");
+        }
+        if join && !exists {
+            anyhow::bail!("task '{name}' not found");
+        }
     }
 
     let cwd = std::fs::canonicalize(".")?;
     let wt_config = tam_worktree::config::load_config()?;
     let roots = repos::resolve(repos, &cwd, || repos::discover(&wt_config))?;
-    let members = repos::new_members(&roots, name, &wt_config)?;
+    let name = name
+        .unwrap_or_else(|| names::for_task(&roots, &wt_config, |n| tasks.iter().any(|t| t == n)));
+    let name = name.as_str();
+    let members = repos::new_members(&roots, name, &wt_config);
     let task = client.create_members(name, members, source, join).await?;
     // They joined last, in order.
     let new = task.members[task.members.len().saturating_sub(roots.len())..].to_vec();

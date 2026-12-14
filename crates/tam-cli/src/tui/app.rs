@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -28,10 +28,14 @@ pub enum Mode {
     /// new chat, or where a new shell opens.
     PickProject(PickerState, Purpose),
     /// The task's name, for worktrees in these repositories (main
-    /// checkouts). The name of an existing task adds them to it.
+    /// checkouts). The name of an existing task adds them to it; none, a
+    /// generated one.
     NewTaskEnterName {
         project_dirs: Vec<PathBuf>,
         name: TextInput,
+        /// Drawn once (`ui::render`): until then, enter with no name does
+        /// nothing (the picker's enter, pressed twice in one input batch).
+        shown: bool,
     },
     /// A repository's path, for a new task or chat.
     SpawnEnterPath(TextInput, Purpose),
@@ -653,6 +657,14 @@ pub struct App {
     /// the pane keeps the keyboard until it shows up (see
     /// [`App::check_typing`]).
     pub starting: Option<String>,
+    /// Notices that came while something else had the keys (see
+    /// `App::task_created`): shown once back in the list, one after another.
+    pub deferred_notices: VecDeque<(String, Vec<String>)>,
+    /// The tasks being made off the event loop (see `create`), and
+    /// whether each is new members of an existing one.
+    pub creating: Vec<(String, bool)>,
+    /// `q` came while some were: the dashboard quits once they are.
+    pub quitting: bool,
 }
 
 impl App {
@@ -683,6 +695,9 @@ impl App {
             discovering: false,
             hits: Hits::default(),
             starting: None,
+            deferred_notices: VecDeque::new(),
+            creating: Vec::new(),
+            quitting: false,
         }
     }
 
@@ -1264,6 +1279,18 @@ impl App {
             }
         }
         self.status.as_ref().map(|(msg, _)| msg.as_str())
+    }
+
+    /// What the status line says: a status set, else, in the list's mode,
+    /// what is being made (see `App::progress`; the footer of a dialog, a
+    /// prompt or the pane has its keys).
+    pub fn status_line(&mut self) -> Option<String> {
+        if let Some(status) = self.status_message() {
+            return Some(status.to_string());
+        }
+        matches!(self.mode, Mode::Normal)
+            .then(|| self.progress())
+            .flatten()
     }
 
     /// The terminal the preview pane should show: the focused member's or

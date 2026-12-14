@@ -82,6 +82,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let Mode::Answer(dialog) = &mut app.mode {
         answer::render(frame, dialog, stale);
     }
+    if let Mode::NewTaskEnterName { shown, .. } = &mut app.mode {
+        *shown = true;
+    }
     match &app.mode {
         Mode::Normal
         | Mode::Terminal { .. }
@@ -109,7 +112,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             let hint = format!("{label}; empty: Shell #{number}");
             render_rename_popup(frame, " Rename Shell ", name, &hint);
         }
-        Mode::NewTaskEnterName { name, project_dirs } => {
+        Mode::NewTaskEnterName {
+            name, project_dirs, ..
+        } => {
             let joins = app.tasks.iter().any(|t| t.name == name.value());
             render_new_task_popup(frame, name, project_dirs, joins);
         }
@@ -267,7 +272,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     let t = theme::get();
     frame.render_widget(Block::new().style(t.bar()), area);
     let key = Style::new().fg(t.accent).add_modifier(Modifier::BOLD);
-    if let Some(msg) = app.status_message() {
+    if let Some(msg) = app.status_line() {
         let line = Line::from(format!(" {msg}")).fg(theme::get().warn);
         frame.render_widget(line, area);
     } else {
@@ -1118,7 +1123,11 @@ fn render_new_task_popup(
             Span::styled(" to this existing task", Style::new().fg(theme::get().warn)),
         ])
     } else {
-        Line::from(vec![Span::raw("in "), Span::raw(repos)]).fg(theme::get().muted)
+        let mut line = vec![Span::raw("in "), Span::raw(repos)];
+        if name.value().is_empty() {
+            line.push(Span::raw("; empty: a generated name"));
+        }
+        Line::from(line).fg(theme::get().muted)
     };
     frame.render_widget(where_line, where_row);
 }
@@ -1794,6 +1803,24 @@ mod tests {
             .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_task_being_made_is_said_in_the_list_s_footer_only() {
+        let mut app = dashboard();
+        app.creating.push(("fix-api".into(), false));
+        let s = screen(&mut app, 160, 30);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("Creating 'fix-api'…"), "{footer}");
+        // A dialog's keys are in the footer: they stay.
+        app.mode = Mode::ConfirmDropTask {
+            name: "feat".into(),
+            member: None,
+        };
+        let s = screen(&mut app, 160, 30);
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("y/enter:drop"), "{footer}");
+        assert!(!footer.contains("Creating"), "{footer}");
     }
 
     #[test]
@@ -2564,15 +2591,31 @@ mod tests {
         app.mode = Mode::NewTaskEnterName {
             project_dirs: dirs.clone(),
             name: "other".into(),
+            shown: false,
         };
         let s = screen(&mut app, 100, 30);
         assert!(s.contains("Task name: other"), "{s}");
         assert!(s.contains("in web, docs"), "{s}");
+        assert!(!s.contains("generated"), "{s}");
+        // None typed: enter generates one.
+        app.mode = Mode::NewTaskEnterName {
+            project_dirs: dirs.clone(),
+            name: "".into(),
+            shown: false,
+        };
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("in web, docs; empty: a generated name"), "{s}");
+        // Drawn: enter may generate it now.
+        assert!(matches!(
+            app.mode,
+            Mode::NewTaskEnterName { shown: true, .. }
+        ));
 
         // An existing task's name: they join it.
         app.mode = Mode::NewTaskEnterName {
             project_dirs: dirs,
             name: "feat".into(),
+            shown: false,
         };
         let s = screen(&mut app, 100, 30);
         assert!(s.contains("adds web, docs to this existing task"), "{s}");
@@ -4279,6 +4322,7 @@ mod tests {
         app.mode = Mode::NewTaskEnterName {
             project_dirs: vec!["/src/api".into()],
             name,
+            shown: false,
         };
         let (s, cursor) = screen_and_cursor(&mut app, 80, 24);
         let row = s
@@ -4358,6 +4402,7 @@ mod tests {
                 Mode::NewTaskEnterName {
                     project_dirs: vec!["/src/api".into()],
                     name: TextInput::from("a-rather-long-task-name-for-a-narrow-popup"),
+                    shown: false,
                 },
                 Mode::SpawnEnterPath(TextInput::from("~/src"), Purpose::Task),
                 Mode::PickSession(SessionPicker::new(

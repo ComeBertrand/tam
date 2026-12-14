@@ -150,7 +150,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam new, tam run, tam chat
 
-`tam new --json` and `tam run --json`: the task's members (`new`) or the one started (`run`). `agent` is `null` when none started, `resumed_session` is `null` for a new session. For a chat (`tam chat --json`, `tam run CHAT --json`, and `tam wait`/`tam result` of a chat), the document has `chat` (its id) where a task's has `task`, and the chat as the one entry of `members`: `name` is `null` when unnamed, and there is no `branch`.
+`tam new --json` and `tam run --json`: the task's members (`new`) or the one started (`run`). `tam new` without a NAME names the task itself (`bold-ritchie`): `task` says which. `agent` is `null` when none started, `resumed_session` is `null` for a new session. For a chat (`tam chat --json`, `tam run CHAT --json`, and `tam wait`/`tam result` of a chat), the document has `chat` (its id) where a task's has `task`, and the chat as the one entry of `members`: `name` is `null` when unnamed, and there is no `branch`.
 
 ```json
 {

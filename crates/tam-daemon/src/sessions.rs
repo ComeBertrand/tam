@@ -383,7 +383,7 @@ fn pi_header(bytes: &[u8]) -> Option<(String, Option<PathBuf>)> {
         id: Option<String>,
         cwd: Option<String>,
     }
-    let line = bytes.split(|&b| b == b'\n').next()?;
+    let line = lines(bytes).next()?;
     let header: Header = serde_json::from_slice(line).ok()?;
     if header.kind != "session" {
         return None;
@@ -526,7 +526,7 @@ impl PiFound {
             content: Option<serde_json::Value>,
         }
 
-        let mut lines = bytes.split(|&b| b == b'\n');
+        let mut lines = lines(bytes);
         if mid_line {
             lines.next();
         }
@@ -747,7 +747,7 @@ impl Found {
     /// starts inside a line, which is skipped. A line cut at the end does
     /// not parse, and is skipped too.
     fn scan(&mut self, bytes: &[u8], mid_line: bool, id: &str) {
-        let mut lines = bytes.split(|&b| b == b'\n');
+        let mut lines = lines(bytes);
         if mid_line {
             lines.next();
         }
@@ -793,8 +793,22 @@ impl Found {
     }
 }
 
+/// Whether `needle` is in `haystack` (SIMD, as [`lines`]).
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(haystack, needle).is_some()
+}
+
+/// The lines of `bytes`, as `split` on `\n` gives them, found with SIMD:
+/// a repository's history reads two 64 KiB windows of every session.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', bytes)
+        .chain(std::iter::once(bytes.len()))
+        .map(move |end| {
+            let line = &bytes[start..end];
+            start = end + 1;
+            line
+        })
 }
 
 /// `text` fit to show on one line: control characters made spaces, runs
@@ -822,6 +836,14 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     const S1: &str = "0b7a8f9e-0000-4000-8000-000000000001";
+
+    #[test]
+    fn lines_split_as_split_does() {
+        for bytes in [&b""[..], b"\n", b"a", b"a\n", b"a\nb", b"\n\na\n\nbc\n"] {
+            let split: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+            assert_eq!(lines(bytes).collect::<Vec<_>>(), split, "{bytes:?}");
+        }
+    }
 
     fn ai(session: &str, title: &str) -> String {
         serde_json::json!({"type": "ai-title", "aiTitle": title, "sessionId": session}).to_string()

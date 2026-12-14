@@ -17,7 +17,6 @@ pub fn create(name: &str, source: Option<&str>, config: &Config, cwd: &Path) -> 
         bail!("worktree directory already exists: {}", target.display());
     }
 
-    git::fetch(cwd)?;
     add(cwd, &target, name, source).map_err(|e| e.error)?;
     Ok(target)
 }
@@ -102,8 +101,8 @@ fn plan_add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Resu
 /// or any of its worktrees) at `dir`, which must not exist, on `branch`:
 /// the local branch if it exists, else one tracking `origin/<branch>`, else
 /// a new branch from `source` (default: the repository's default branch).
-/// Refused when the branch is checked out elsewhere. Does not fetch: run
-/// [`git::fetch`] first to see the latest remote branches.
+/// Refused when the branch is checked out elsewhere. Does not fetch: a
+/// branch pushed since git last fetched is not seen.
 pub fn add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Result<Added, AddError> {
     let failed = |error| AddError {
         error,

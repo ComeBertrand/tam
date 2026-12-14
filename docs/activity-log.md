@@ -13,6 +13,7 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `tui.input` | the dashboard | a key (`key`: `j`, `enter`, `ctrl-]`), click or paste that did something: the `mode` it came in (`normal`, `terminal` while typing into the pane, `scroll`, `editor` while nvim reads it, a dialog's or a prompt's), the mode it left for (`to`, with `mode_ms` spent in the one left), the `action` it ran with its target and `ms`, the entry focused then (`id`, `on`), the `status` line or `notice` shown |
 | `tui.mode` | the dashboard | a mode left without an input (the agent typed into exited, nvim quit with `:q`), with what was counted in it (`typed_bytes`, `writes`, `pastes`, `chars`, `dropped_keys`) |
 | `tui.slow` | the dashboard | a redraw that took 200 ms or more, by step |
+| `tui.create` | the dashboard | a task (or members of one) made with `n` ended, in the background: `ok`, the `notice` that said why not, `spawn_errors`, `init_failed` (`.tam.toml` init), `ms`, and by step (`create`, `init`, `start`). Its `tui.input` (action `new_task`) only started it |
 | `daemon.start`, `daemon.stop` | the daemon | version, start time, tasks, chats; why it stopped (`idle`, `requested`) |
 | `request` | the daemon | a request that does something: `req`, its targets, `ms`, `reply` (`error` with its message) |
 | `conn.stats` | the daemon | the reads and terminal traffic of a connection that lasted (a dashboard): by request, how many, `ms` in all and at most, errors. Such a request taking 100 ms or more is a `request` too (`slow`) |

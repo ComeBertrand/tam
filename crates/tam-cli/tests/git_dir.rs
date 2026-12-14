@@ -190,7 +190,8 @@ async fn git_never_follows_an_inherited_git_dir() {
     assert!(config.contains("bare = false"), "{config}");
 
     // `tam new`, the repository named as `tam ls` shows it: the client
-    // finds and fetches it, the daemon creates the worktree and branch.
+    // finds it (and fetches nothing), the daemon creates the worktree and
+    // branch.
     let out = output(tam(
         &root,
         &home,
@@ -201,10 +202,13 @@ async fn git_never_follows_an_inherited_git_dir() {
     let worktree = home.join("worktrees/api--feat");
     assert!(worktree.join(".git").is_file(), "{}", text(&out.stdout));
     assert_eq!(git(&worktree, &["branch", "--show-current"]), "feat");
-    git(
-        &api,
-        &["show-ref", "--verify", "refs/remotes/origin/upstream-only"],
-    );
+    let fetched = tam_worktree::git::command()
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg("refs/remotes/origin/upstream-only")
+        .current_dir(&api)
+        .status()
+        .unwrap();
+    assert!(!fetched.success(), "tam fetched the remote");
 
     // `tam ps` has the daemon check the worktree against git.
     let out = output(tam(&root, &home, &["ps", "--json"])).await;

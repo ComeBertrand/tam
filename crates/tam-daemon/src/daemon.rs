@@ -100,11 +100,13 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 /// agent redraws far more often than a viewer needs.
 const SCREEN_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The same on a connection someone types on (`Request::Keys`): what they
-/// type shows at once.
+/// The same on a connection someone types on (`Request::Keys`), or that
+/// resized the screen it watches (`Request::Resize`): what they type, and
+/// what the program draws in answer (a new shell's prompt, an agent's
+/// first screen, its redraw at the new size), shows at once.
 const TYPING_UPDATE_INTERVAL: Duration = Duration::from_millis(15);
 
-/// How long after its last keys a connection counts as typed on.
+/// How long after its last keys (or resize) a connection counts as typed on.
 const TYPING_FOR: Duration = Duration::from_secs(2);
 
 impl Daemon {
@@ -730,10 +732,32 @@ struct ScreenWatch {
     changes: watch::Receiver<()>,
     /// No update before this instant (throttling).
     quiet_until: Option<tokio::time::Instant>,
-    /// Keys came on this connection: updates come sooner until then.
-    typing_until: Option<tokio::time::Instant>,
+    /// Updates come sooner until then: keys came on this connection, or it
+    /// resized the screen (see [`ScreenWatch::hurry`]).
+    fast_until: Option<tokio::time::Instant>,
     /// The watch counts as a viewer of the agent (`WatchScreen.viewing`).
     _viewer: Option<Viewer>,
+}
+
+impl ScreenWatch {
+    fn new(id: String, changes: watch::Receiver<()>, viewer: Option<Viewer>) -> Self {
+        Self {
+            id,
+            changes,
+            quiet_until: None,
+            fast_until: None,
+            _viewer: viewer,
+        }
+    }
+
+    /// The viewer acted on the program (typed, resized its screen): the
+    /// next change shows at once, and those after it soon after, until
+    /// `TYPING_FOR` has passed. A resize is the first change a new shell or
+    /// agent makes, its first output right behind it.
+    fn hurry(&mut self) {
+        self.fast_until = Some(tokio::time::Instant::now() + TYPING_FOR);
+        self.quiet_until = None;
+    }
 }
 
 /// One viewer of an agent, for as long as this lives.
@@ -766,7 +790,7 @@ async fn next_screen_update(watch: &mut Option<ScreenWatch>) -> Option<String> {
     }
     watch.changes.changed().await.ok()?;
     let now = tokio::time::Instant::now();
-    let interval = match watch.typing_until {
+    let interval = match watch.fast_until {
         Some(until) if now < until => TYPING_UPDATE_INTERVAL,
         _ => SCREEN_UPDATE_INTERVAL,
     };
@@ -939,13 +963,11 @@ async fn handle_connection(
                         }
                         Some(id) => match state.lock().await.pty(&id) {
                             Some(pty) => {
-                                screen_watch = Some(ScreenWatch {
-                                    changes: pty.screen_changes(),
+                                screen_watch = Some(ScreenWatch::new(
                                     id,
-                                    quiet_until: None,
-                                    typing_until: None,
-                                    _viewer: viewing.then(|| Viewer::of(pty.viewers())),
-                                });
+                                    pty.screen_changes(),
+                                    viewing.then(|| Viewer::of(pty.viewers())),
+                                ));
                                 Response::Ok
                             }
                             None => Response::Error {
@@ -966,9 +988,7 @@ async fn handle_connection(
                             // What was typed shows at once, and the next
                             // changes soon after.
                             if let Some(watch) = screen_watch.as_mut().filter(|w| w.id == id) {
-                                let now = tokio::time::Instant::now();
-                                watch.typing_until = Some(now + TYPING_FOR);
-                                watch.quiet_until = None;
+                                watch.hurry();
                             }
                             if written {
                                 Response::Ok
@@ -991,6 +1011,12 @@ async fn handle_connection(
                     // (the log has the request: `ask.open`, `ask.end`).
                     return handle_wait_answer(buf_reader, writer, &state, &agent_id, &payload).await;
                 } else {
+                    // The program redraws at its new size: as for keys.
+                    if let Request::Resize { id, .. } = &request {
+                        if let Some(watch) = screen_watch.as_mut().filter(|w| w.id == *id) {
+                            watch.hurry();
+                        }
+                    }
                     dispatch(request, &state).await
                 };
                 // Before the reply: a client gone meanwhile (a `tam wait`
@@ -4612,5 +4638,45 @@ async fn handle_close_shell(state: &Arc<Mutex<DaemonState>>, id: &str) -> Respon
     let _ = tokio::task::spawn_blocking(move || shell.close()).await;
     Response::Shell {
         shell: Box::new(info),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The time of the next update of `watch`, after `changes` changed.
+    async fn update_after_change(
+        watch: &mut Option<ScreenWatch>,
+        changes: &watch::Sender<()>,
+    ) -> tokio::time::Instant {
+        changes.send_replace(());
+        assert_eq!(next_screen_update(watch).await.as_deref(), Some("a"));
+        tokio::time::Instant::now()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn updates_come_as_fast_as_typing_after_the_viewer_acts() {
+        let (changes, rx) = watch::channel(());
+        let mut watch = Some(ScreenWatch::new("a".into(), rx, None));
+        let start = tokio::time::Instant::now();
+        // The first change goes out at once, the next one once the
+        // interval is over.
+        assert_eq!(update_after_change(&mut watch, &changes).await, start);
+        let throttled = update_after_change(&mut watch, &changes).await;
+        assert_eq!(throttled - start, SCREEN_UPDATE_INTERVAL);
+
+        // The viewer types, or resizes the screen: the program's answer at
+        // once, what it draws right after soon after.
+        watch.as_mut().unwrap().hurry();
+        assert_eq!(update_after_change(&mut watch, &changes).await, throttled);
+        let next = update_after_change(&mut watch, &changes).await;
+        assert_eq!(next - throttled, TYPING_UPDATE_INTERVAL);
+
+        // Then the throttle again.
+        tokio::time::sleep_until(throttled + TYPING_FOR).await;
+        let first = update_after_change(&mut watch, &changes).await;
+        let next = update_after_change(&mut watch, &changes).await;
+        assert_eq!(next - first, SCREEN_UPDATE_INTERVAL);
     }
 }

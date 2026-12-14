@@ -228,4 +228,21 @@ async fn new_task_across_repositories() {
     let out = output(tam(&root, &src, &["drop", "feat"])).await;
     assert_eq!(text(&out.stdout), "Dropped task 'feat'\n");
     assert!(tasks(&mut stream).await.is_empty());
+
+    // No name: a generated one, of two words. --join needs a name.
+    let out = output(tam(&root, &api, &["new", "--no-start", "--json"])).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let name = receipt["task"].as_str().unwrap().to_string();
+    let (adjective, surname) = name.split_once('-').expect("two words");
+    assert!(
+        [adjective, surname]
+            .iter()
+            .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase())),
+        "{name}"
+    );
+    assert!(wt.join(format!("api--{name}/.git")).is_file());
+    assert_eq!(tasks(&mut stream).await[0].name, name);
+    let out = output(tam(&root, &api, &["new", "--join", "--no-start"])).await;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
 }

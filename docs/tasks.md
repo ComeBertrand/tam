@@ -24,6 +24,7 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 ```
 tam new NAME                   Create task: branch NAME and its worktree, in the current repo,
                                and start its agent, attached
+tam new                        ... named for you: an adjective and a pioneer's name (bold-ritchie)
 tam new NAME --no-start        ... without starting an agent
 tam new NAME -s REF            Branch from a specific ref
 tam new NAME -p TEXT           Start its agent on a prompt
@@ -61,7 +62,7 @@ NAME is a task name, or TASK/MEMBER for one member of the task.
 
 ## Creating a task
 
-`tam new` names a repository by a path to it (or to any directory in it), or by its project name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two projects share a name). It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
+`tam new` names a repository by a path to it (or to any directory in it), or by its project name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two projects share a name). It fetches nothing: the branch is the local one of that name, else `origin/NAME` as git last fetched it, else a new branch from the local default branch (or `-s REF`). To start from a branch pushed elsewhere, `git fetch` first. It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
 
 ## Dropping a task
 

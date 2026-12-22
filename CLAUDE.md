@@ -494,6 +494,18 @@ adopt). `tam-cli` depends on all three.
   (`Ledger::last_response`): it outlives the agent and the daemon, and a new run
   starts with none (never a stale one). `.tam.toml` init commands print to
   stderr (stdout is the caller's).
+- **`.tam.toml` init in the dashboard** — the terminal is the dashboard's:
+  `init::run_quietly` prints nothing, gives the commands no input and keeps
+  their output in a file (not a pipe: a process left in the background would
+  hold it open); the error of one that fails ends with its last lines, as
+  plain text. It runs on a thread (`tui/mod.rs`: `set_up`, for `n` and a
+  repair), the header saying `setting up NAME…` (`App::setting_up`);
+  `finish_setup` then starts the new members' agents, also where it failed,
+  leaving out members dropped and agents started meanwhile. A failure is a
+  notice, kept until the list has the keyboard (`App::notices`,
+  `show_notice`), keys dropped until typing pauses so that a held one does
+  not close it. `q` meanwhile asks for a second one (`App::may_quit`): the
+  commands still to run and the agents' start go with the dashboard.
 - **Printing** — every `tam-cli` module prints through `println!`/`eprintln!`
   redefined at the crate root (`output.rs`, #38): a closed stdout (`tam ps |
   head -1`) exits 0 quietly instead of panicking. Not `SIGPIPE`'s default: it
@@ -1211,6 +1223,13 @@ cargo test
   The bytes: in the sandbox (Testing hooks by hand), the dashboard
   spawned through `script -qfc tam LOG`, SGR drag reports typed with
   `Keys`, then `]52;c;` in the log; what the terminal does: by hand.
+- `.tam.toml` init in the dashboard: `init.rs` (the quiet run: a failed
+  command's output, no input, a process left in the background not waited
+  for), `mod.rs` (`set_up` off the thread, the notice waiting for the list,
+  `q` asked twice). That nothing reaches the terminal, a drop during the
+  set-up and a repair: by hand in the sandbox, the dashboard under `script
+  -qfc`, commands echoing a marker on both streams, the marker not in the
+  log.
 - Scrolling and nvim (#98): `peek.rs` (pages: the pane less two lines,
   stopping at the oldest line and live), `config.rs` (`scroll_mode`,
   `nvim-plain`), `editor.rs` (stand-ins for nvim, `sh -c SCRIPT nvim

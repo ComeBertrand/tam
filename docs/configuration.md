@@ -95,3 +95,5 @@ Per-repo worktree initialization is configured via `.tam.toml` at the project ro
 include = [".env", ".claude/**"]
 commands = ["npm install"]
 ```
+
+`tam new` and `tam repair` print what the commands print. The dashboard runs them in the background: its header says `setting up NAME…`, the agents start once they are done, and if a command fails, a notice shows the end of its output (the agents start all the same). The commands have no input there. If you quit the dashboard meanwhile, the command running finishes on its own, but the next ones and the agents do not start, so `q` asks you to press it again.

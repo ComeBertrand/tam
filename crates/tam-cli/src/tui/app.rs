@@ -645,6 +645,14 @@ pub struct App {
     /// the pane keeps the keyboard until it shows up (see
     /// [`App::check_typing`]).
     pub starting: Option<String>,
+    /// The tasks whose new worktrees are being set up (`.tam.toml`, off the
+    /// UI thread): the header says so.
+    pub setting_up: Vec<String>,
+    /// `q` said that a set-up is still running: the next one quits.
+    pub quit_asked: bool,
+    /// A notice that came while the user was doing something else, title and
+    /// lines (see [`App::show_notice`]).
+    pub notices: Vec<(String, Vec<String>)>,
 }
 
 impl App {
@@ -675,7 +683,40 @@ impl App {
             discovering: false,
             hits: Hits::default(),
             starting: None,
+            setting_up: Vec::new(),
+            quit_asked: false,
+            notices: Vec::new(),
         }
+    }
+
+    /// Show the next notice kept in [`App::notices`], once the list has the
+    /// keyboard: never over a dialog, nor taking the pane from who types in
+    /// it. It comes unasked: the keys still coming are dropped until typing
+    /// pauses, not to close it unread.
+    pub fn show_notice(&mut self) {
+        if matches!(self.mode, Mode::Normal) && !self.filter_active && !self.notices.is_empty() {
+            let (title, lines) = self.notices.remove(0);
+            self.mode = Mode::Notice { title, lines };
+            self.dropping_keys_until = Some(Instant::now() + TYPING_PAUSE);
+        }
+    }
+
+    /// Whether `q` quits: while worktrees are being set up, only the second
+    /// time (the commands still to run, and their agents' start, go with
+    /// the dashboard).
+    pub fn may_quit(&mut self) -> bool {
+        if self.setting_up.is_empty() || self.quit_asked {
+            return true;
+        }
+        self.quit_asked = true;
+        self.set_status(
+            format!(
+                "Still setting up '{}': its next steps and agents won't start, q again to quit",
+                self.setting_up.join("', '")
+            ),
+            std::time::Duration::from_secs(5),
+        );
+        false
     }
 
     /// Replace the task list, preserving selection.

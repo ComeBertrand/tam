@@ -244,6 +244,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
     }
+    if !app.setting_up.is_empty() {
+        let names = app.setting_up.join(", ");
+        spans.push(Span::styled(
+            format!(" setting up {names}…"),
+            Style::new().fg(t.accent),
+        ));
+    }
     let line = Line::from(spans);
     let used = line.width();
     frame.render_widget(line, area);

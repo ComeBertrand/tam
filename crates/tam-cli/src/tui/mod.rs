@@ -386,6 +386,8 @@ async fn run_loop(
     let (branch_tx, mut branch_rx) = tokio::sync::mpsc::unbounded_channel();
     // The projects found under $HOME (looked for off this thread).
     let (projects_tx, mut projects_rx) = tokio::sync::mpsc::unbounded_channel();
+    // New worktrees set up (`.tam.toml`, run off this thread).
+    let (setup_tx, mut setup_rx) = tokio::sync::mpsc::unbounded_channel();
     // The agent's screen changed, or the pane scrolled: fetch it again.
     let mut screen_moved = true;
     // What the editor open in the pane tells (its screen, the clipboard).
@@ -398,6 +400,7 @@ async fn run_loop(
         app.sync_focus();
         // The pane keeps the keyboard only for the agent it took it for.
         app.check_typing();
+        app.show_notice();
         // nvim gone (`:q`, `enter`): the pane, live again, is fetched.
         let scrolled = app.peek.from;
         app.check_editor();
@@ -464,6 +467,10 @@ async fn run_loop(
             }
             Some(projects) = projects_rx.recv() => {
                 app.set_projects(projects);
+                Vec::new()
+            }
+            Some(setup) = setup_rx.recv() => {
+                finish_setup(client, app, setup).await;
                 Vec::new()
             }
             Some(event) = editor_rx.recv() => {
@@ -544,7 +551,11 @@ async fn run_loop(
             let focused = typing.is_none() && matches!(app.mode, Mode::Terminal { .. });
             let flow = 'act: {
                 match action {
-                    Action::Quit => break 'act Flow::Quit,
+                    Action::Quit => {
+                        if app.may_quit() {
+                            break 'act Flow::Quit;
+                        }
+                    }
                     Action::SelectNext => app.select_next(),
                     Action::SelectPrev => app.select_prev(),
                     Action::Copy { text, cut } => copy(app, &text, cut),
@@ -628,7 +639,7 @@ async fn run_loop(
                         break 'act Flow::Break;
                     }
                     Action::DoNewTask { name, dirs } => {
-                        do_new_task(client, app, &name, &dirs).await?;
+                        do_new_task(client, app, &name, &dirs, &setup_tx).await?;
                     }
                     Action::CustomCommand {
                         name,
@@ -655,7 +666,7 @@ async fn run_loop(
                         do_run(client, app, &member, SessionChoice::New).await?;
                     }
                     Action::RepairTask { name } => {
-                        repair_task(client, app, &name).await;
+                        repair_task(client, app, &name, &setup_tx).await;
                     }
                     Action::ScrollPeek(scroll) => {
                         app.peek.scroll(scroll);
@@ -2118,12 +2129,14 @@ async fn unwatch_screen(client: &mut Client, app: &mut App) {
 
 /// Create worktrees on branch `name` in the repositories `dirs` (main
 /// checkouts; the daemon does it, all or nothing): a new task, or more members of the task
-/// `name` if it exists. Then start an agent in each new member.
+/// `name` if it exists. Then start an agent in each new member, once its
+/// worktree is set up (`.tam.toml`, when configured).
 async fn do_new_task(
     client: &mut Client,
     app: &mut App,
     name: &str,
     dirs: &[PathBuf],
+    setups: &SetupSender,
 ) -> Result<()> {
     let join = app.tasks.iter().any(|t| t.name == name);
     // The picker gave main checkouts, each once.
@@ -2147,21 +2160,7 @@ async fn do_new_task(
         }
     };
     let new = &task.members[task.members.len().saturating_sub(roots.len())..];
-    if wt_config.auto_init {
-        for member in new {
-            let _ = tam_worktree::init::run(&member.dir);
-        }
-    }
-
-    let mut failed = Vec::new();
-    for member in new {
-        let started = client
-            .run_agent(&member.id, SessionChoice::New, None, vec![])
-            .await;
-        if let Err(e) = started {
-            failed.push(format!("{}: {e:#}", task.member_label(member)));
-        }
-    }
+    let members: Vec<NewWorktree> = new.iter().map(|m| NewWorktree::of(&task, m)).collect();
     let what = match (join, new) {
         (false, [_]) => format!("Created+started '{name}'"),
         (false, _) => format!("Created+started '{name}' in {} repositories", new.len()),
@@ -2170,6 +2169,117 @@ async fn do_new_task(
             format!("Added+started {}", labels.join(", "))
         }
     };
+    if wt_config.auto_init {
+        set_up(app, name, members, Some(what), setups);
+    } else {
+        start_agents(client, app, &members, what).await;
+    }
+    Ok(())
+}
+
+/// A worktree just created or recreated, to set up.
+struct NewWorktree {
+    /// Its member's id.
+    member: String,
+    label: String,
+    dir: PathBuf,
+}
+
+impl NewWorktree {
+    fn of(task: &tam_proto::TaskInfo, member: &tam_proto::MemberInfo) -> Self {
+        Self {
+            member: member.id.clone(),
+            label: task.member_label(member),
+            dir: member.dir.clone(),
+        }
+    }
+}
+
+/// Worktrees whose `.tam.toml` init ran (see [`set_up`]).
+struct Setup {
+    task: String,
+    members: Vec<NewWorktree>,
+    /// Those it failed for: the member's id, and why.
+    failed: Vec<(String, String)>,
+    /// Start the members' agents, then say this.
+    start: Option<String>,
+}
+
+type SetupSender = tokio::sync::mpsc::UnboundedSender<Setup>;
+
+/// Run `.tam.toml` init in the worktrees `members` of `task`, on a thread of
+/// its own: `uv sync` or `npm install` may take minutes. It prints nothing:
+/// the terminal is the dashboard's. [`finish_setup`] does the rest.
+fn set_up(
+    app: &mut App,
+    task: &str,
+    members: Vec<NewWorktree>,
+    start: Option<String>,
+    setups: &SetupSender,
+) {
+    app.setting_up.push(task.to_string());
+    app.quit_asked = false;
+    let (task, setups) = (task.to_string(), setups.clone());
+    std::thread::spawn(move || {
+        let failed = members
+            .iter()
+            .filter_map(|m| {
+                let error = tam_worktree::init::run_quietly(&m.dir).err()?;
+                Some((m.member.clone(), format!("{}: {error:#}", m.label)))
+            })
+            .collect();
+        let _ = setups.send(Setup {
+            task,
+            members,
+            failed,
+            start,
+        });
+    });
+}
+
+/// The worktrees are set up: start their agents (for a new task's, also
+/// where the set-up failed: the agent can look into it), and say what
+/// failed. A member dropped meanwhile is left out, as is an agent the user
+/// started meanwhile.
+async fn finish_setup(client: &mut Client, app: &mut App, setup: Setup) {
+    if let Some(i) = app.setting_up.iter().position(|t| *t == setup.task) {
+        app.setting_up.remove(i);
+    }
+    let mut members = Vec::new();
+    for member in setup.members {
+        match client.resolve_member(Some(&member.member), None).await {
+            Err(e) if crate::script::kind_of(&e) == crate::script::ErrorKind::NotFound => {}
+            // Any other error shows when its agent starts.
+            _ => members.push(member),
+        }
+    }
+    let lines: Vec<String> = setup
+        .failed
+        .iter()
+        .filter(|(id, _)| members.iter().any(|m| m.member == *id))
+        .flat_map(|(_, error)| error.lines())
+        .map(str::to_string)
+        .collect();
+    if !lines.is_empty() {
+        app.notices.push(("Set-up Failed".into(), lines));
+    }
+    if let (Some(what), false) = (setup.start, members.is_empty()) {
+        members.retain(|m| app.find_agent(&m.member).is_none());
+        start_agents(client, app, &members, what).await;
+    }
+}
+
+/// Start an agent in each of the new `members`, then say `what` was done.
+async fn start_agents(client: &mut Client, app: &mut App, members: &[NewWorktree], what: String) {
+    let mut failed = Vec::new();
+    for member in members {
+        let started = client
+            .run_agent(&member.member, SessionChoice::New, None, vec![])
+            .await;
+        if let Err(e) = started {
+            failed.push(format!("{}: {e:#}", member.label));
+        }
+    }
     if failed.is_empty() {
         app.set_status(what, Duration::from_secs(3));
     } else {
@@ -2178,7 +2288,6 @@ async fn do_new_task(
             Duration::from_secs(5),
         );
     }
-    Ok(())
 }
 
 /// Attach to the agent `id` on the whole screen (named `label` in its status
@@ -2758,7 +2867,7 @@ async fn build_lists(client: &mut Client) -> Result<(Vec<Task>, Vec<Chat>, Vec<S
 /// Recreate the task's gone worktrees that can be (running the project's
 /// worktree init when configured, as for a new task). The task list follows
 /// the daemon's events.
-async fn repair_task(client: &mut Client, app: &mut App, name: &str) {
+async fn repair_task(client: &mut Client, app: &mut App, name: &str, setups: &SetupSender) {
     let Some(task) = app.tasks.iter().find(|t| t.name == name) else {
         return;
     };
@@ -2769,15 +2878,15 @@ async fn repair_task(client: &mut Client, app: &mut App, name: &str) {
         .collect();
     let auto_init = tam_worktree::config::load_config().is_ok_and(|c| c.auto_init);
     let mut failures = Vec::new();
+    let mut recreated = Vec::new();
     for (id, label) in &members {
         match client.repair_member(id).await {
-            Ok((_, member)) => {
-                if auto_init {
-                    let _ = tam_worktree::init::run(&member.dir);
-                }
-            }
+            Ok((task, member)) => recreated.push(NewWorktree::of(&task, &member)),
             Err(e) => failures.push(format!("{label}: {e:#}")),
         }
+    }
+    if auto_init && !recreated.is_empty() {
+        set_up(app, name, recreated, None, setups);
     }
     if failures.is_empty() {
         app.set_status(
@@ -2808,6 +2917,58 @@ mod tests {
             member: None,
         };
         app
+    }
+
+    #[test]
+    fn a_notice_waits_for_the_list() {
+        let mut app = App::new();
+        app.notices.push(("Set-up Failed".into(), vec!["a".into()]));
+        app.mode = Mode::Terminal { agent: "a".into() };
+        app.show_notice();
+        assert!(matches!(app.mode, Mode::Terminal { .. }));
+        app.mode = Mode::Normal;
+        app.filter_active = true;
+        app.show_notice();
+        assert!(matches!(app.mode, Mode::Normal));
+        app.filter_active = false;
+        app.show_notice();
+        assert!(matches!(&app.mode, Mode::Notice { lines, .. } if lines == &["a"]));
+        assert!(app.notices.is_empty());
+        // A key held in the list does not close it unread.
+        handle_key_event(press('j'), &mut app, &Config::default());
+        assert!(matches!(app.mode, Mode::Notice { .. }));
+        app.dropping_keys_until = None;
+        handle_key_event(press('j'), &mut app, &Config::default());
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn quitting_during_a_set_up_is_asked_twice() {
+        let mut app = App::new();
+        assert!(app.may_quit());
+        app.setting_up.push("fix-api".into());
+        assert!(!app.may_quit());
+        assert!(app.status_message().unwrap().contains("fix-api"));
+        assert!(app.may_quit());
+    }
+
+    #[test]
+    fn set_up_runs_off_the_thread_and_tells_what_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let member = NewWorktree {
+            member: "m-1".into(),
+            label: "fix-api".into(),
+            // No repository: init fails.
+            dir: tmp.path().join("gone"),
+        };
+        set_up(&mut app, "fix-api", vec![member], None, &tx);
+        assert_eq!(app.setting_up, ["fix-api"]);
+        let setup = rx.blocking_recv().unwrap();
+        assert_eq!(setup.failed.len(), 1);
+        assert_eq!(setup.failed[0].0, "m-1");
+        assert!(setup.failed[0].1.starts_with("fix-api: "));
     }
 
     #[test]

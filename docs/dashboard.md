@@ -67,7 +67,7 @@ Shells (your `$SHELL`, run by the daemon) have rows too, named `Shell #1`, `Shel
 | `t` | Switch between grouped by repository and attention first |
 | `T` | Switch between the `dark` and `unicorn` themes, until you quit (`theme` in the config is the one it starts with) |
 | `?` | List every key, custom commands included |
-| `q` | Quit |
+| `q` | Quit (asked twice while a new worktree is being set up) |
 
 The footer shows the keys that fit.
 
@@ -113,7 +113,7 @@ On a chat: `enter` types into it, starting its agent first when none runs (in th
 
 ## Filter and prompts
 
-The filter and the project picker match fuzzily: the letters typed, in order, not necessarily together (`frl` finds `fix-rate-limit`), the matched letters highlighted. The filter looks at task names and at each member's name, repository and branch, at a chat's name, title, id and repository, and at a shell's name and what it is doing, and the repository (or directory) of one not in a worktree (a shell in a worktree shows with its task, which its name finds) (`enter` keeps it, `esc` empties it with the task found still selected); the picker ranks the best matches first. In the filter, the picker and the name and path prompts, `←`/`→`, `home`/`end` and `ctrl-a`/`ctrl-e` move the cursor, `ctrl-←`/`ctrl-→` by word, `ctrl-w` deletes a word, `ctrl-u`/`ctrl-k` to the start/end. `n` opens the picker at once: the projects under `$HOME` are looked for in the background (those found last time show meanwhile).
+The filter and the project picker match fuzzily: the letters typed, in order, not necessarily together (`frl` finds `fix-rate-limit`), the matched letters highlighted. The filter looks at task names and at each member's name, repository and branch, at a chat's name, title, id and repository, and at a shell's name and what it is doing, and the repository (or directory) of one not in a worktree (a shell in a worktree shows with its task, which its name finds) (`enter` keeps it, `esc` empties it with the task found still selected); the picker ranks the best matches first. In the filter, the picker and the name and path prompts, `←`/`→`, `home`/`end` and `ctrl-a`/`ctrl-e` move the cursor, `ctrl-←`/`ctrl-→` by word, `ctrl-w` deletes a word, `ctrl-u`/`ctrl-k` to the start/end. `n` opens the picker at once: the projects under `$HOME` are looked for in the background (those found last time show meanwhile). With `auto_init`, the new worktrees are set up in the background (the header says `setting up NAME…`), then their agents start: see [Per-repository setup](configuration.md#per-repository-setup-tamtoml).
 
 ## Mouse and copying
 

@@ -434,19 +434,16 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
             "create_chat",
             json!({ "dir": dir, "session": session.is_some() }),
         ),
-        Action::RunAgent { member } => ("run", json!({ "target": member })),
         Action::DoNewTask { name, dirs } => ("new_task", json!({ "task": name, "repos": dirs })),
         Action::CustomCommand { name, id, .. } => {
             ("custom_command", json!({ "command": name, "target": id }))
         }
-        Action::RunNewSession { member } => ("run_new_session", json!({ "target": member })),
         Action::RepairTask { name } => ("repair", json!({ "target": name })),
         Action::ScrollPeek(scroll) => (
             "scroll",
             json!({ "scroll": format!("{scroll:?}").to_lowercase() }),
         ),
         Action::OpenEditor { agent } => ("editor", json!({ "target": agent })),
-        Action::NextTheme => ("next_theme", json!({})),
         Action::Answer {
             agent, ask, answer, ..
         } => (

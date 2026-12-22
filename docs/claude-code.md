@@ -16,7 +16,7 @@ Your shell is rarely the worktree's dev environment, the dashboard's least of al
 
 ## Sessions
 
-Each task member has a current session, which `tam run` and `r` resume: the last session the agent had a turn in, as its hooks report it (so a `/clear` followed by a prompt moves it). `tam run --new-session` and `R` start a new one, which becomes current once you use it. A session whose transcript Claude deleted is not resumed: tam says so and you start a new one. `tam run --session ID` resumes any other session.
+Each task member has a current session, which `tam run` and `enter` in the dashboard resume: the last session the agent had a turn in, as its hooks report it (so a `/clear` followed by a prompt moves it). `tam run --new-session` starts a new one, which becomes current once you use it. A session whose transcript Claude deleted is not resumed: tam says so and you start a new one. `tam run --session ID` resumes any other session.
 
 ## Messages
 

@@ -127,9 +127,6 @@ enum Action {
         dir: PathBuf,
         session: Option<String>,
     },
-    RunAgent {
-        member: String,
-    },
     /// Worktrees on branch `name` in the repositories `dirs` (main
     /// checkouts): a new task, or more members of the task `name` if it
     /// exists.
@@ -148,10 +145,6 @@ enum Action {
         dir: PathBuf,
         provider: String,
     },
-    /// Start a member's agent in a new session.
-    RunNewSession {
-        member: String,
-    },
     /// Recreate the task's gone worktrees that can be.
     RepairTask {
         name: String,
@@ -166,8 +159,6 @@ enum Action {
     },
     /// Bytes to type into the editor open in the pane.
     EditorKeys(Vec<u8>),
-    /// Switch to the next theme.
-    NextTheme,
     /// Answer the request `ask` of agent `agent` (see `answer`).
     Answer {
         agent: String,
@@ -570,7 +561,7 @@ async fn run_loop(
                         label,
                         attach: full,
                     } => {
-                        if resume_chat(client, app, &id, &label).await && full {
+                        if resume_agent(client, app, &id, &label).await && full {
                             attach(terminal, app, client, &mut input, &id, &label).await?;
                         }
                         screen_moved = true;
@@ -625,9 +616,6 @@ async fn run_loop(
                             });
                         }
                     }
-                    Action::RunAgent { member } => {
-                        do_run(client, app, &member, SessionChoice::Current).await?;
-                    }
                     Action::ChatHistory { dir } => {
                         open_chat_history(client, app, dir).await;
                     }
@@ -662,9 +650,6 @@ async fn run_loop(
                             app.set_status(format!("{name} failed: {e}"), Duration::from_secs(5))
                         }
                     },
-                    Action::RunNewSession { member } => {
-                        do_run(client, app, &member, SessionChoice::New).await?;
-                    }
                     Action::RepairTask { name } => {
                         repair_task(client, app, &name, &setup_tx).await;
                     }
@@ -691,10 +676,6 @@ async fn run_loop(
                     Action::EditorKeys(bytes) => {
                         rec.typed(bytes.len());
                         edited.extend(bytes);
-                    }
-                    Action::NextTheme => {
-                        let name = theme::next();
-                        app.set_status(format!("theme: {name}"), Duration::from_secs(2));
                     }
                     Action::Answer {
                         agent,
@@ -932,9 +913,16 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
                 };
                 Action::None
             }
-            // A chat's agent is started for it (see `App::starting`).
-            Some(Focused::Chat(chat)) => {
-                let (id, label) = (chat.info.id.clone(), chat.info.label());
+            Some(Focused::Member(_, member)) if member.is_unhealthy() => {
+                repair_or_drop(app);
+                Action::None
+            }
+            Some(Focused::Member(task, _)) if app.setting_up.contains(&task.name) => {
+                still_setting_up(app)
+            }
+            // Its agent is started for it (see `App::starting`).
+            Some(focused) => {
+                let (id, label) = (focused.id().to_string(), focused.label());
                 app.mode = Mode::Terminal { agent: id.clone() };
                 if app.starting.as_ref() == Some(&id) {
                     return Action::None;
@@ -946,7 +934,7 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
                     attach: false,
                 }
             }
-            _ => Action::None,
+            None => Action::None,
         },
         (KeyCode::Char('/'), _) => {
             app.filter_active = true;
@@ -962,7 +950,7 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             (Some(agent), ScrollMode::Nvim | ScrollMode::NvimPlain) => Action::OpenEditor { agent },
             (None, _) => Action::None,
         },
-        (KeyCode::Char('n'), _) => Action::PickProject(Purpose::Task),
+        (KeyCode::Char('t'), _) => Action::PickProject(Purpose::Task),
         (KeyCode::Char('c'), _) => Action::PickProject(Purpose::Chat),
         // A shell: where the selection is (the picker's first item, its
         // name in the filter: `s` `enter`), or anywhere else.
@@ -971,26 +959,6 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             app.mode = close_shell.expect("a shell");
             Action::None
         }
-        // A chat is its session: enter resumes it.
-        (KeyCode::Char('r' | 'R'), _) if chat.as_ref().is_some_and(|(_, running)| !running) => {
-            app.set_status(
-                "A chat resumes when you type in it: enter".into(),
-                Duration::from_secs(3),
-            );
-            Action::None
-        }
-        (KeyCode::Char('r'), _) => match selected_member(app) {
-            Some((_, member)) if member.agent_info.is_none() => Action::RunAgent {
-                member: member.id().to_string(),
-            },
-            _ => Action::None,
-        },
-        (KeyCode::Char('R'), _) => match selected_member(app) {
-            Some((_, member)) if member.agent_info.is_none() => Action::RunNewSession {
-                member: member.id().to_string(),
-            },
-            _ => Action::None,
-        },
         (KeyCode::Char('x'), _) => match app.focused() {
             Some(focused) if focused.agent().is_some() => Action::StopAgent {
                 id: focused.id().to_string(),
@@ -1017,8 +985,7 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             app.select_last();
             Action::None
         }
-        (KeyCode::Char('T'), _) => Action::NextTheme,
-        (KeyCode::Char('t'), _) => {
+        (KeyCode::Tab, _) => {
             app.toggle_order();
             Action::None
         }
@@ -1072,8 +1039,7 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
                 .selected_task()
                 .is_some_and(|t| t.unhealthy_members().next().is_some()) =>
         {
-            let member = member_choice(app);
-            app.mode = repair_or_drop_dialog(app.selected_task().expect("selected"), member);
+            repair_or_drop(app);
             Action::None
         }
         (KeyCode::Char('d'), _) => {
@@ -1088,7 +1054,12 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         }
         (KeyCode::Char(c), _) => match config.commands.iter().find(|cmd| cmd.key_char() == c) {
             Some(cmd) => custom_command(app, cmd),
-            None => Action::None,
+            None => {
+                if let Some(hint) = former_key(c) {
+                    app.set_status(hint.into(), Duration::from_secs(3));
+                }
+                Action::None
+            }
         },
         (KeyCode::Home, _) => Action::ScrollPeek(Scroll::Oldest),
         (KeyCode::End, _) => Action::ScrollPeek(Scroll::Live),
@@ -1098,18 +1069,54 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
 
 /// `f` (or shift-enter): attach to the focused agent (or the selected
 /// shell) on the whole screen, starting a chat's first.
-fn full_screen(app: &App) -> Action {
+fn full_screen(app: &mut App) -> Action {
     match app.focused() {
         Some(focused) if focused.terminal().is_some() => Action::Attach {
             id: focused.terminal().unwrap_or_default().to_string(),
             label: focused.label(),
         },
-        Some(Focused::Chat(chat)) => Action::Resume {
-            id: chat.info.id.clone(),
-            label: chat.info.label(),
+        Some(Focused::Member(_, member)) if member.is_unhealthy() => {
+            repair_or_drop(app);
+            Action::None
+        }
+        Some(Focused::Member(task, _)) if app.setting_up.contains(&task.name) => {
+            still_setting_up(app)
+        }
+        Some(focused) => Action::Resume {
+            id: focused.id().to_string(),
+            label: focused.label(),
             attach: true,
         },
-        _ => Action::None,
+        None => Action::None,
+    }
+}
+
+/// The selected task's worktrees are being set up: no agent is started in
+/// one before its dependencies are there (a new one starts by itself then).
+fn still_setting_up(app: &mut App) -> Action {
+    app.set_status(
+        "Still setting up its worktree: its agent can start after".into(),
+        Duration::from_secs(3),
+    );
+    Action::None
+}
+
+/// What to press instead of a key the dashboard had until 0.8 (free for
+/// custom commands since).
+fn former_key(key: char) -> Option<&'static str> {
+    match key {
+        'n' => Some("New task: t"),
+        'r' | 'R' => Some("Run the agent: enter"),
+        'T' => Some("The theme is in the config: [tui] theme"),
+        _ => None,
+    }
+}
+
+/// Ask whether to recreate the selected task's gone worktrees, or drop it.
+fn repair_or_drop(app: &mut App) {
+    let member = member_choice(app);
+    if let Some(task) = app.selected_task() {
+        app.mode = repair_or_drop_dialog(task, member);
     }
 }
 
@@ -1721,12 +1728,6 @@ fn handle_repair_or_drop_key(key: KeyEvent, app: &mut App) -> Action {
     }
 }
 
-/// The selected task and the member actions apply to: the one the detail
-/// pane shows (`None` on a chat).
-fn selected_member(app: &App) -> Option<(&Task, &crate::task::Member)> {
-    app.focused_member()
-}
-
 /// The answer dialog, on the request the member's agent waits on as shown
 /// now (the dialog keeps it: the one it answers), or why there is none to
 /// answer from here.
@@ -2336,18 +2337,19 @@ fn attached_provider(app: &App, id: &str, configured: impl FnOnce() -> String) -
         .unwrap_or_else(configured)
 }
 
-/// Start a chat's agent in its session. `false` when it did not start: a
+/// Start a member's or chat's agent in its current session (the daemon
+/// resolves it; a new one when it has none). `false` when it did not start: a
 /// notice says why (with the way out when its session is gone), and the
 /// pane gives the keyboard back.
-async fn resume_chat(client: &mut Client, app: &mut App, id: &str, label: &str) -> bool {
-    // Its own agent (`ChatInfo::provider`): the one it was made with.
-    let Some(chat) = app.find_chat(id).map(|chat| chat.info.clone()) else {
-        return false;
+async fn resume_agent(client: &mut Client, app: &mut App, id: &str, label: &str) -> bool {
+    let current = SessionChoice::Current;
+    let chat = app.find_chat(id).map(|chat| chat.info.clone());
+    let started = match &chat {
+        // Its own agent (`ChatInfo::provider`): the one it was made with.
+        Some(chat) => client.run_chat_agent(chat, current, None, vec![]).await,
+        None => client.run_agent(id, current, None, vec![]).await,
     };
-    match client
-        .run_chat_agent(&chat, SessionChoice::Current, None, vec![])
-        .await
-    {
+    match started {
         Ok((_, Some(_))) => {
             app.set_status(format!("Resumed '{label}'"), Duration::from_secs(3));
             true
@@ -2366,7 +2368,12 @@ async fn resume_chat(client: &mut Client, app: &mut App, id: &str, label: &str) 
             let lines = match chats::session_gone(&e) {
                 Some(why) => vec![
                     format!("{why}."),
-                    "A chat is its session: d closes this one, c starts another.".into(),
+                    match chat {
+                        Some(_) => {
+                            "A chat is its session: d closes this one, c starts another.".into()
+                        }
+                        None => format!("Start a new one: tam run {label} --new-session"),
+                    },
                 ],
                 None => format!("{e:#}").lines().map(str::to_string).collect(),
             };
@@ -2571,40 +2578,6 @@ async fn rename_shell(
             };
         }
     }
-}
-
-/// Start a member's agent in the chosen session; the daemon resolves the
-/// member's current session.
-async fn do_run(
-    client: &mut Client,
-    app: &mut App,
-    member: &str,
-    session: SessionChoice,
-) -> Result<()> {
-    let label = app
-        .find_member(member)
-        .map(|(t, m)| t.member_label(m))
-        .unwrap_or_else(|| member.to_string());
-    let started = client.run_agent(member, session, None, vec![]).await;
-    match started {
-        Ok((_, Some(_))) => {
-            app.set_status(format!("Resumed '{label}'"), Duration::from_secs(3));
-        }
-        Ok((_, None)) => {
-            app.set_status(
-                format!("Started a new session in '{label}'"),
-                Duration::from_secs(3),
-            );
-        }
-        // E.g. a session that can no longer be resumed: the whole hint.
-        Err(e) => {
-            app.mode = Mode::Notice {
-                title: "Run Failed".into(),
-                lines: format!("{e:#}").lines().map(str::to_string).collect(),
-            };
-        }
-    }
-    Ok(())
 }
 
 /// Attach to the agent `id`, named `name` in the status bar.
@@ -3048,7 +3021,7 @@ mod tests {
     }
 
     #[test]
-    fn r_resumes_and_shift_r_starts_a_new_session() {
+    fn enter_starts_the_agent_of_an_idle_task_and_types_into_it() {
         let info: tam_proto::TaskInfo = serde_json::from_value(serde_json::json!({
             "name": "feat",
             "members": [{
@@ -3062,13 +3035,70 @@ mod tests {
         app.set_tasks(vec![Task::from_info(info, &[])]);
         let config = Config::default();
 
-        let action = handle_key_event(press('r'), &mut app, &config);
-        assert!(matches!(action, Action::RunAgent { ref member } if member == "m-1"));
-        let shift_r = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT);
-        let action = handle_key_event(shift_r, &mut app, &config);
-        assert!(matches!(action, Action::RunNewSession { ref member } if member == "m-1"));
-        // No picker: still in the task list.
-        assert!(matches!(app.mode, Mode::Normal));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        // Not while its worktree is being set up.
+        app.setting_up.push("feat".into());
+        for key in [enter, press('f')] {
+            assert!(matches!(
+                handle_key_event(key, &mut app, &config),
+                Action::None
+            ));
+            assert!(matches!(app.mode, Mode::Normal));
+            assert!(app.status_message().unwrap().contains("setting up"));
+        }
+        app.setting_up.clear();
+
+        // `f` starts it, then attaches.
+        assert!(matches!(
+            handle_key_event(press('f'), &mut app, &config),
+            Action::Resume { ref id, attach: true, .. } if id == "m-1"
+        ));
+
+        // The pane has the keyboard at once, kept while the agent starts.
+        let action = handle_key_event(enter, &mut app, &config);
+        assert!(matches!(
+            action,
+            Action::Resume { ref id, ref label, attach: false } if id == "m-1" && label == "feat"
+        ));
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "m-1"));
+        app.check_typing();
+        assert!(matches!(app.mode, Mode::Terminal { .. }));
+        apply_event(
+            &mut app,
+            tam_proto::Event::AgentSpawned {
+                id: "m-1".into(),
+                info: agent_info("m-1", tam_proto::AgentState::Working),
+            },
+        );
+        assert_eq!(app.starting, None);
+        app.check_typing();
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "m-1"));
+    }
+
+    #[test]
+    fn former_keys_say_what_to_press_and_custom_commands_can_take_them() {
+        let mut app = app_with(None);
+        let config = Config::default();
+        for (key, says) in [('n', ": t"), ('r', "enter"), ('R', "enter"), ('T', "[tui]")] {
+            assert!(matches!(
+                handle_key_event(press(key), &mut app, &config),
+                Action::None
+            ));
+            assert!(matches!(app.mode, Mode::Normal));
+            let status = app.status_message().unwrap().to_string();
+            assert!(status.contains(says), "{status}");
+        }
+        for key in ['n', 'r', 'R', 'T'] {
+            let config = config::parse_config(&format!(
+                "[[tui.commands]]\nname = \"mine\"\nkey = \"{key}\"\ncommand = \"true\"\n"
+            ))
+            .unwrap();
+            assert!(matches!(
+                handle_key_event(press(key), &mut app, &config),
+                Action::CustomCommand { .. }
+            ));
+        }
     }
 
     /// An app showing one task, `feat`, whose only member has `health`.
@@ -3211,6 +3241,13 @@ mod tests {
                 ..
             }
         ));
+        // `enter` and `f` ask the same.
+        for key in [KeyCode::Enter, KeyCode::Char('f')] {
+            app.mode = Mode::Normal;
+            let key = KeyEvent::new(key, KeyModifiers::NONE);
+            handle_normal_key(key, &mut app, &config);
+            assert!(matches!(app.mode, Mode::ConfirmRepairOrDrop { .. }));
+        }
         // No recreate: `r` cancels.
         assert!(matches!(
             handle_key_event(press('r'), &mut app, &config),
@@ -3997,10 +4034,12 @@ mod tests {
         handle_mouse(click, &mut app);
         assert!(matches!(app.mode, Mode::Normal));
 
-        // No agent: nothing to type into.
-        app.remove_agent("m-1");
-        app.remove_agent("m-2");
-        handle_key_event(enter, &mut app, &config);
+        // Nothing selected: nothing to type into.
+        app.set_tasks(Vec::new());
+        assert!(matches!(
+            handle_key_event(enter, &mut app, &config),
+            Action::None
+        ));
         assert!(matches!(app.mode, Mode::Normal));
     }
 
@@ -4067,13 +4106,10 @@ mod tests {
         app.selected = before;
         app.sync_focus();
         let order = app.order;
-        handle_normal_key(press('t'), &mut app, &config);
-        assert_ne!(app.order, order, "t switches the order");
-        assert!(matches!(
-            handle_normal_key(press('T'), &mut app, &config),
-            Action::NextTheme
-        ));
-        handle_normal_key(press('t'), &mut app, &config);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        handle_normal_key(tab, &mut app, &config);
+        assert_ne!(app.order, order, "tab switches the order");
+        handle_normal_key(tab, &mut app, &config);
         app.sync_focus();
         handle_normal_key(right, &mut app, &config);
         handle_normal_key(left, &mut app, &config);
@@ -4096,12 +4132,18 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(attach_target(&mut app).as_deref(), Some("m-1"));
 
-        // `s` and `r` too: here `r` runs the idle one.
+        // `x` and `enter` too: here `enter` runs the idle one.
         app.remove_agent("m-1");
         assert!(matches!(
-            handle_normal_key(press('r'), &mut app, &config),
-            Action::RunAgent { ref member } if member == "m-1"
+            handle_normal_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut app,
+                &config
+            ),
+            Action::Resume { ref id, .. } if id == "m-1"
         ));
+        app.mode = Mode::Normal;
+        app.starting = None;
         app.update_state("m-2", Ready);
         app.cycle_member(1);
         assert!(matches!(
@@ -4319,17 +4361,6 @@ mod tests {
             Action::Attach { id, .. } if id == "c-1"
         ));
         app.select_next();
-
-        // A chat is its session: `r` and `R` say enter resumes it, and
-        // never start another session.
-        for c in ['r', 'R'] {
-            assert!(matches!(
-                handle_key_event(press(c), &mut app, &config),
-                Action::None
-            ));
-            let status = app.status_message().unwrap().to_string();
-            assert!(status.contains("enter"), "{status}");
-        }
     }
 
     #[test]
@@ -4344,7 +4375,7 @@ mod tests {
             Mode::ConfirmCloseChat { id, label } if id == "c-2" && label == "Idle chat"
         ));
         assert!(matches!(
-            handle_key_event(press('n'), &mut app, &config),
+            handle_key_event(press('t'), &mut app, &config),
             Action::None
         ));
         assert!(matches!(app.mode, Mode::Normal));
@@ -5574,9 +5605,9 @@ mod tests {
         ));
         app.mode = Mode::Normal;
 
-        // What a shell does not have: no run, answer or keep.
+        // What a shell does not have: no answer or keep.
         select(&mut app, shell_pick("sh-a1"));
-        for c in ['r', 'R', 'a', 'p'] {
+        for c in ['a', 'p'] {
             assert!(
                 matches!(handle_key_event(press(c), &mut app, &config), Action::None),
                 "{c}"

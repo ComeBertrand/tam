@@ -269,7 +269,7 @@ pub fn run_custom_command(template: &str, values: &CommandValues) -> Result<()> 
 }
 
 const RESERVED_KEYS: &[char] = &[
-    'q', 'j', 'k', 'h', 'l', 'n', 'r', 'R', 's', 'd', 'f', '/', 'g', 'G', 't', 'T', '?', 'a',
+    'q', 'j', 'k', 'h', 'l', 's', 'd', 'f', '/', 'g', 'G', 't', '?', 'a',
 ];
 
 /// The dashboard's keys a custom command may still bind: those that came
@@ -506,8 +506,8 @@ finder = "fzf"
     }
 
     #[test]
-    fn run_and_reply_keys_are_reserved() {
-        for key in ["r", "R", "a"] {
+    fn the_task_and_reply_keys_are_reserved() {
+        for key in ["t", "a"] {
             let toml =
                 format!("[[tui.commands]]\nname = \"x\"\nkey = \"{key}\"\ncommand = \"true\"\n");
             let err = parse_config(&toml).unwrap_err().to_string();

@@ -62,7 +62,7 @@ settings, and your organization's plugins and skills come along.
 ## Recording
 
 The README's screenshot (`assets/dashboard.png`) was taken by hand in the
-demo world, in the `unicorn` theme (`T` in the dashboard switches theme).
+demo world, in the `unicorn` theme (`[tui] theme = "unicorn"` in the demo's config).
 
 [vhs](https://github.com/charmbracelet/vhs) replays `dashboard.tape`
 after `setup.sh`. It writes `dashboard.png` and `dashboard.gif` next to

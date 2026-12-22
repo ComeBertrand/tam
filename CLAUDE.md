@@ -464,8 +464,8 @@ adopt). `tam-cli` depends on all three.
   daemon's `ScreenWatch`): no notification about that agent meanwhile.
   The mode ends on ctrl-] or a click in the list; and, unasked, when the
   pane shows another agent or none or a write fails (`App::check_typing`,
-  `App::stop_typing`; not while the agent of the chat it shows starts:
-  `App::starting`, see Chats in the dashboard):
+  `App::stop_typing`; not while the agent it was taken for starts:
+  `App::starting`, below):
   the keys still coming are then dropped until typing pauses
   (`App::drops_key`), never run as the dashboard's. For the same reason a
   re-sort keeps the selection on its entry (`update_state`, `update_agent`,
@@ -511,11 +511,21 @@ adopt). `tam-cli` depends on all three.
   key only. `pgup`/`pgdn` do nothing, and in the list's mode ctrl-u/d/f/b
   neither (never `d`'s drop or `f`'s attach); the wheel over
   the pane and `home`/`end` scroll in the list's mode too. Member actions
-  (enter, `v`, `x`, `r`, `R`, `s`, custom commands) apply to the focused
+  (enter, `v`, `x`, `s`, custom commands) apply to the focused
   member, chat or shell (`App::focused`, an `app::Focused`; `focused_member` for
   task-only code): the one the pane shows: the most urgent one when
   the selection landed on the task, pinned while the task stays selected (a
   key never acts on a member the pane did not show), and `←`/`→` move it.
+  `enter` is the one key that runs an agent, a member's as a chat's: none
+  running, it is started in its current session (`Action::Resume`,
+  `resume_agent`) and the pane has the keyboard at once
+  (`App::starting`); `f` starts it too, then attaches. On a gone or broken
+  worktree both open the recreate-or-drop dialog (`repair_or_drop`), and
+  while the task is being set up they only say so (`still_setting_up`). A
+  new session is the CLI's (`tam run --new-session`): the notice says so
+  when the current one can no longer be resumed. Keys the dashboard had
+  (`n`, `r`, `R`, `T`) say what replaced them (`former_key`), unless a
+  custom command took them.
   The dashboard redraws every second (times in state).
 - **Reading the pane in nvim (#98)** — `[tui] scroll_mode` (`config::
   ScrollMode`, `App::scroll_mode`; `standard` by default, `nvim`,
@@ -615,7 +625,7 @@ adopt). `tam-cli` depends on all three.
   `init::run_quietly` prints nothing, gives the commands no input and keeps
   their output in a file (not a pipe: a process left in the background would
   hold it open); the error of one that fails ends with its last lines, as
-  plain text. It runs on a thread (`tui/mod.rs`: `set_up`, for `n` and a
+  plain text. It runs on a thread (`tui/mod.rs`: `set_up`, for `t` and a
   repair), the header saying `setting up NAME…` (`App::setting_up`);
   `finish_setup` then starts the new members' agents, also where it failed,
   leaving out members dropped and agents started meanwhile. A failure is a
@@ -657,7 +667,7 @@ adopt). `tam-cli` depends on all three.
   (`script::attaching`), attaches to the first (`start_members`); else
   `script::start_detached` gets the new members only (`--json`: no text from
   `new_members`, the receipt lists them). `tam run`/`attach` of a
-  multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `n`
+  multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `t`
   flow does the same (`do_new_task`): `tab` picks several projects
   (`PickerState::marked`, in order), and the name of an existing task adds
   them to it (the name popup says so). `CreateTask` (record worktrees made
@@ -692,7 +702,7 @@ adopt). `tam-cli` depends on all three.
   header) stay in view. `gg`/`G` select the first/last entry
   (`App::pending_g`); `j`/`k` go from the chats to the tasks, through the
   shells; the dashboard starts on the top entry (`set_chats`, `set_shells`,
-  then `set_tasks`). `t`
+  then `set_tasks`). `tab`
   (`App::toggle_order`, `Order`) switches to attention first: no groups,
   chats and tasks in one list (`Entry::urgency`), a REPO column. Columns: status and time in it
   (`state_since`, else the task's `last_activity`), task, branch
@@ -731,8 +741,8 @@ adopt). `tam-cli` depends on all three.
   when none runs (`Action::Resume`: the pane takes the keyboard at once,
   `App::starting` keeps it until `AgentSpawned`; a failure gives it back
   with a notice, the way out when its session is gone:
-  `chat::session_gone`); `f`/`shift-enter` start it too, then attach; `r`/`R` only say
-  that enter resumes it (a chat is its session: never `SessionChoice::New`);
+  `chat::session_gone`); `f`/`shift-enter` start it too, then attach
+  (a chat is its session: never `SessionChoice::New`);
   `d` asks (`Mode::ConfirmCloseChat`, `y`/`enter`) then `CloseChat`; `p`
   keeps or unkeeps (`KeepChat`; the status line says when it closes then);
   `N` names it (`Mode::RenameChat`, empty: Claude's title again; a refusal
@@ -797,8 +807,8 @@ adopt). `tam-cli` depends on all three.
   holds the shell's id), what `f`/`shift-enter` attach to (no provider in
   the status bar) and `v` scrolls. The pane's title is `Shell #3 · fix-api`
   (its label, then its member's label, else its repository, else its
-  directory: `shell::place`; then what it is doing). `focused_member` is `None` on a shell: `r`,
-  `R`, `←`/`→` and the drop do nothing there, and `p` neither. `N`
+  directory: `shell::place`; then what it is doing). `focused_member` is `None` on a shell:
+  `←`/`→` and the drop do nothing there, and `p` neither. `N`
   names it (`Mode::RenameShell`, `RenameShell`; empty: its number again; a
   refusal opens a notice). `s` is the one key that opens a shell (`!`
   was the other, gone: the owner wanted one): the picker
@@ -842,9 +852,9 @@ adopt). `tam-cli` depends on all three.
   ticks all the time: `theme::animated`, off with `[tui] animate =
   false`). The border (`ui::rainbow_border`, over the drawn block) goes
   clockwise round `ui::border_path` with `theme::rainbow_around`: a
-  whole number of turns of the hues round it, so no seam. `T`
-  (`Action::NextTheme`, `theme::next`) switches theme while the dashboard
-  runs, never written to the config. Scrolling the pane (`v`, in either
+  whole number of turns of the hues round it, so no seam. The
+  theme is the config's alone (no key), read when the dashboard starts.
+  Scrolling the pane (`v`, in either
   scroll mode: its thick border, its chip, its title) is `scrolled` (orange, `ANSI`'s yellow:
   `warn`'s), never typing's `accent`, nor `warn` where the palette has
   another. Tests draw in another theme on their own thread only
@@ -890,12 +900,12 @@ adopt). `tam-cli` depends on all three.
   did). A click alone copies nothing; the next click
   or key (`handle_key_event`) takes the selection away. Input events are
   handled in batches (all those queued, then one draw); the screen is
-  fetched again once per batch (`screen_moved`). `n` opens the picker at
+  fetched again once per batch (`screen_moved`). `t` opens the picker at
   once (`start_pick_project`, with `App::projects` from last time);
   `discover_projects` runs on a thread, `App::set_projects` merges its
   result, keeping the filter, picks and highlighted item. The picker is
   `Mode::PickProject(picker, Purpose)` (and the path prompt
-  `SpawnEnterPath(_, Purpose)`): `n`'s for a task, `c`'s for a chat (see
+  `SpawnEnterPath(_, Purpose)`): `t`'s for a task, `c`'s for a chat (see
   Chats in the dashboard), `s`'s for a shell (see Shells in the
   dashboard), one mode so that pastes, the mouse and the projects found
   reach all three.
@@ -1380,7 +1390,7 @@ cargo test
   tasks, the filter, the pane (screen, `triage::chat`, the closing border,
   `p` taken), the footer and help, the dialogs; `mod.rs` key and event
   tests on `chat_app()`: selection across the sections, enter resuming then
-  typing (`App::check_typing` while starting), `f`, `r`/`R`, close with its
+  typing (`App::check_typing` while starting), `f`, close with its
   confirmation, keep, rename, custom commands and the keys they took, an
   answer, chat and agent events; `c`: the picker for one repository (a
   worktree standing for its repository, a path typed), the session list

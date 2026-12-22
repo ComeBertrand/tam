@@ -44,9 +44,9 @@ Type@600ms "jjjjj"
 Sleep 2.5s
 
 # Attention first, then back.
-Type "t"
+Tab
 Sleep 2.5s
-Type "t"
+Tab
 Sleep 1.5s
 
 Type "q"

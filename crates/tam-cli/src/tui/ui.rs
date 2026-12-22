@@ -193,7 +193,7 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let text = if app.filter.is_empty() {
-        "No tasks or chats. n: new task, c: new chat."
+        "No tasks or chats. t: new task, c: new chat."
     } else {
         "Nothing matches."
     };
@@ -488,9 +488,8 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         }
     } else if chat.is_some() {
         hints.push(("enter", "resume".into(), 0));
-    } else if selected.is_some() {
-        hints.push(("r", "run".into(), 0));
-        hints.push(("R", "new session".into(), 2));
+    } else if app.focused_member().is_some_and(|(_, m)| !m.is_unhealthy()) {
+        hints.push(("enter", "run".into(), 0));
     }
     if let Some(chat) = chat {
         hints.push(("d", "close".into(), 1));
@@ -527,7 +526,7 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         let drop = if gone { "recreate/drop" } else { "drop" };
         hints.push(("d", drop.into(), 1));
     }
-    hints.push(("n", "new task".into(), 2));
+    hints.push(("t", "new task".into(), 2));
     if free('c') {
         hints.push(("c", "new chat".into(), 2));
     }
@@ -537,8 +536,7 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         Order::Repo => "attention first",
         Order::Attention => "by repository",
     };
-    hints.push(("t", order.into(), 4));
-    hints.push(("T", "theme".into(), 5));
+    hints.push(("tab", order.into(), 4));
     for cmd in &app.commands {
         hints.push((cmd.key.as_str(), cmd.name.clone(), 5));
     }
@@ -743,6 +741,7 @@ fn render_pane(
             member,
             detail,
             app.branches.get(member.id()),
+            app.starting.as_deref() == Some(member.id()),
             crate::task::now(),
         ),
         Some(Focused::Chat(chat)) if agent.is_none() => triage::chat(
@@ -1177,8 +1176,7 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
             vec![
                 entry("/", "filter (fuzzy)"),
                 entry("gg/G", "first / last task"),
-                entry("t", "by repo / attention"),
-                entry("T", "next theme"),
+                entry("tab", "by repo / attention"),
                 entry("click", "select (wheel: move)"),
             ],
         ),
@@ -1307,17 +1305,16 @@ fn item_help(app: &App) -> Vec<(String, String)> {
     };
     let mut keys = vec![
         entry("j/k ↑/↓", "select"),
-        entry("enter", &format!("type ({} back)", app.leave.name())),
+        entry("enter", &format!("run, type ({} back)", app.leave.name())),
         entry("f", "full screen (⇧enter)"),
-        entry("r/R", "run (R: new session)"),
         yielding('x', "stop / close a shell"),
         entry("d", "drop / close a chat or shell"),
         yielding('p', "keep a chat, or not"),
         yielding('N', "name a chat or shell"),
     ];
     match app.key_taken('c') {
-        None => keys.push(entry("n/c", "new task / chat")),
-        Some(_) => keys.extend([entry("n", "new task"), entry("(c)", "new chat: taken")]),
+        None => keys.push(entry("t/c", "new task / chat")),
+        Some(_) => keys.extend([entry("t", "new task"), entry("(c)", "new chat: taken")]),
     }
     keys.push(entry("s", "shell: here, or anywhere"));
     keys
@@ -2505,7 +2502,7 @@ mod tests {
         assert!(s.contains("1m ← user: (queued) rebase on main"), "{s}");
         // No screen to show.
         assert!(!s.contains("no agent running"), "{s}");
-        assert!(s.contains("r:run"), "{s}");
+        assert!(s.contains("enter:run"), "{s}");
 
         // Its worktree gone: what is wrong, and what to do.
         let mut gone = member_info("m-1", "app");
@@ -3512,7 +3509,7 @@ mod tests {
         for hint in ["enter:resume", "d:close", "p:keep", "N:rename"] {
             assert!(footer.contains(hint), "{hint}: {footer}");
         }
-        assert!(!footer.contains("r:run"), "{footer}");
+        assert!(!footer.contains("enter:run"), "{footer}");
         select_chat(&mut app, "c-0000cccc");
         let s = screen(&mut app, 160, 30);
         let footer = s.lines().last().unwrap();
@@ -4098,7 +4095,13 @@ mod tests {
             assert!(footer.contains(hint), "{hint}: {footer}");
         }
         for hint in [
-            "x:stop", "r:run", "d:drop", "a:answer", "p:keep", "h/l", "!:",
+            "x:stop",
+            "enter:run",
+            "d:drop",
+            "a:answer",
+            "p:keep",
+            "h/l",
+            "!:",
         ] {
             assert!(!footer.contains(hint), "{hint}: {footer}");
         }
@@ -4118,7 +4121,7 @@ mod tests {
             "x         stop / close a shell",
             "d         drop / close a chat or shell",
             "N         name a chat or shell",
-            "n/c       new task / chat",
+            "t/c       new task / chat",
             "s         shell: here, or anywhere",
         ] {
             assert!(s.contains(text), "{text}: {s}");

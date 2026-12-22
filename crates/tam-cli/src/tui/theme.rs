@@ -105,7 +105,7 @@ pub static ANSI: Theme = Theme {
     rainbow: false,
 };
 
-/// The themes by name, in the order `next` goes through them.
+/// The themes by name (`[tui] theme`).
 static THEMES: [(&str, &Theme); 3] = [("ansi", &ANSI), ("dark", &DARK), ("unicorn", &UNICORN)];
 
 /// The theme in use, in `THEMES`: `ANSI` until `set`.
@@ -150,20 +150,6 @@ impl Drop for InTheme {
 /// The name of the theme in use.
 pub fn name() -> &'static str {
     THEMES[THEME.load(Ordering::Relaxed)].0
-}
-
-/// Switch to the next theme (until the dashboard quits: the configured
-/// one comes back); returns its name.
-pub fn next() -> &'static str {
-    let next = after(THEME.load(Ordering::Relaxed));
-    THEME.store(next, Ordering::Relaxed);
-    THEMES[next].0
-}
-
-/// The theme after theme `i`: the 24-bit ones in turn. `ansi` (the first)
-/// is left for them and only comes from the config.
-fn after(i: usize) -> usize {
-    1 + i % (THEMES.len() - 1)
 }
 
 /// Whether the rainbows move.
@@ -300,8 +286,6 @@ mod tests {
         assert_eq!(rainbow(0, 0), rainbow(0, 360 / HUE_SPEED));
         // It moves to the right: a cell takes its left neighbour's colour.
         assert_eq!(rainbow(HUE_SPEED, HUE_STEP), rainbow(0, 0));
-        // The key goes from one 24-bit theme to the other, never to ansi.
-        assert_eq!((after(0), after(1), after(2)), (1, 2, 1));
         let spans = rainbow_spans("────", 0, Style::new());
         assert_eq!(spans.len(), 4);
         assert_ne!(spans[0].style.fg, spans[3].style.fg);

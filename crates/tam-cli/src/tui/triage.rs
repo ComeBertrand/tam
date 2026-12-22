@@ -35,16 +35,21 @@ pub struct Triage {
 
 /// The view of `member` of `task`, which has no agent. `detail` is the
 /// task's runs and messages, `branch` what git said of the member's
-/// worktree; `now` is a Unix timestamp (seconds).
+/// worktree; `starting`: its agent was just started; `now` is a Unix
+/// timestamp (seconds).
 pub fn triage(
     task: &Task,
     member: &Member,
     detail: Option<&TaskDetail>,
     branch: Option<&Observation>,
+    starting: bool,
     now: u64,
 ) -> Triage {
     let runs = detail.map_or(&[][..], |d| &d.runs[..]);
-    let (headline, body) = idle_lines(task, member, runs, now);
+    let (headline, body) = match starting {
+        true => (starting_line(), Vec::new()),
+        false => idle_lines(task, member, runs, now),
+    };
     let messages = detail
         .map(|d| message_lines(member.id(), &d.messages, now))
         .unwrap_or_default();
@@ -101,6 +106,16 @@ pub fn fit(triage: Triage, width: u16, rows: u16) -> Vec<Line<'static>> {
     lines
 }
 
+/// The headline while the agent just started is on its way.
+fn starting_line() -> Line<'static> {
+    Line::styled(
+        "◌ starting · its agent is on its way",
+        Style::new()
+            .fg(theme::get().muted)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
 /// Headline and body of a member without an agent: its last run, or what
 /// is wrong with its worktree.
 fn idle_lines(
@@ -147,12 +162,7 @@ pub fn chat(
     let info = &chat.info;
     let dim = Style::new().fg(theme::get().muted);
     let headline = if starting {
-        Line::styled(
-            "◌ starting · its agent is on its way",
-            Style::new()
-                .fg(theme::get().muted)
-                .add_modifier(Modifier::BOLD),
-        )
+        starting_line()
     } else {
         let status = chat.status();
         let (_, color) = status_display(&status);

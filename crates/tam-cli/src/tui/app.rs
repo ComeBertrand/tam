@@ -649,7 +649,7 @@ pub struct App {
     /// Projects are being looked for.
     pub discovering: bool,
     pub hits: Hits,
-    /// The agent of this chat was just started for the pane to type into:
+    /// The agent of this member or chat was just started for the pane to type into:
     /// the pane keeps the keyboard until it shows up (see
     /// [`App::check_typing`]).
     pub starting: Option<String>,
@@ -1322,7 +1322,7 @@ impl App {
 
     /// The pane keeps the keyboard (typed into or scrolled) only for the
     /// agent it took it for: while the pane shows it, or while it starts
-    /// for the chat the pane is on.
+    /// for the member or chat the pane is on.
     pub fn check_typing(&mut self) {
         let Some(agent) = self.mode.pane_agent() else {
             return;

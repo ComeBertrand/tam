@@ -95,17 +95,16 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | Key | Action |
 |---|---|
 | `j` / `k` | Move through the list |
-| `enter` | Type into the agent shown in the pane (`ctrl-]` gives the keyboard back; [another key](docs/configuration.md#the-leave-key)) |
+| `enter` | Type into the agent shown in the pane, started first if it is not running (`ctrl-]` gives the keyboard back; [another key](docs/configuration.md#the-leave-key)) |
 | `f` | Attach full screen (`ctrl-]` comes back) |
-| `n` | New task, in one or several repositories |
+| `t` | New task, in one or several repositories |
 | `c` | New chat, fresh or from the repository's Claude history |
 | `s` | Open a shell: in the selected worktree (`s` `enter`), at home, anywhere |
-| `r` / `R` | Start the agent: resume its session / start a new one |
 | `x` | Stop the agent |
 | `d` | Drop the task |
 | `v` | Scroll back through the agent's screen (`ctrl-b`/`ctrl-f` by page), or [read it in nvim](docs/configuration.md#scroll-mode) |
 | `/` | Filter |
-| `t` | Group by repository, or most urgent first |
+| `tab` | Group by repository, or most urgent first |
 | `?` | Every key |
 | `q` | Quit (the agents keep running) |
 

@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::git;
 
@@ -16,6 +17,20 @@ struct InitConfig {
     include: Option<Vec<String>>,
     commands: Option<Vec<String>>,
 }
+
+/// Where init reports what it does, and what its commands print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// This process's stderr, as it comes.
+    Stderr,
+    /// Nowhere: the end of a failed command's output is in the error.
+    Error,
+}
+
+/// Lines of a failed command's output kept in the error ([`run_quietly`]).
+const OUTPUT_LINES: usize = 12;
+/// Bytes at the end of the output they are taken from.
+const OUTPUT_WINDOW: u64 = 16 * 1024;
 
 /// Parsed `.tam.toml` configuration for initializing new worktrees.
 #[derive(Debug, Default)]
@@ -108,7 +123,12 @@ fn collect_files(base: &Path, dir: &Path, glob: &globset::GlobMatcher) -> Result
 }
 
 /// Copy include files from source to target directory.
-fn copy_include_files(source: &Path, target: &Path, patterns: &[String]) -> Result<()> {
+fn copy_include_files(
+    source: &Path,
+    target: &Path,
+    patterns: &[String],
+    report: Report,
+) -> Result<()> {
     for pattern in patterns {
         let files = expand_pattern(source, pattern);
         for file in &files {
@@ -118,48 +138,137 @@ fn copy_include_files(source: &Path, target: &Path, patterns: &[String]) -> Resu
                 fs::create_dir_all(parent)?;
             }
             fs::copy(&src, &dst).with_context(|| format!("failed to copy {}", file.display()))?;
-            eprintln!("copied {}", file.display());
+            if report == Report::Stderr {
+                eprintln!("copied {}", file.display());
+            }
         }
     }
     Ok(())
 }
 
 /// Run commands sequentially in the target directory. Stops on first failure.
-/// Their output goes to stderr, with the rest of what init reports: stdout
-/// is the caller's (e.g. `tam new --json`).
-fn run_commands(target: &Path, commands: &[String]) -> Result<()> {
+/// With [`Report::Stderr`] their output goes to stderr, with the rest of
+/// what init reports: stdout is the caller's (e.g. `tam new --json`). With
+/// [`Report::Error`] they have no input either: the terminal is the
+/// caller's.
+fn run_commands(target: &Path, commands: &[String], report: Report) -> Result<()> {
     for cmd in commands {
-        eprintln!("running: {}", cmd);
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(target)
-            .stdout(std::io::stderr())
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(cmd).current_dir(target);
+        // A file, not a pipe: a process the command leaves in the background
+        // would hold the pipe open, and reading it would never end.
+        let mut output = None;
+        match report {
+            Report::Stderr => {
+                eprintln!("running: {}", cmd);
+                command.stdout(std::io::stderr());
+            }
+            Report::Error => {
+                let file = tempfile::tempfile().context("cannot keep the commands' output")?;
+                command
+                    .stdin(Stdio::null())
+                    .stdout(file.try_clone()?)
+                    .stderr(file.try_clone()?);
+                output = Some(file);
+            }
+        }
+        let status = command
             .status()
             .with_context(|| format!("failed to run: {}", cmd))?;
         if !status.success() {
-            bail!(
+            let mut error = format!(
                 "command failed (exit {}): {}",
                 status.code().unwrap_or(-1),
                 cmd
             );
+            for line in output.map(last_lines).unwrap_or_default() {
+                error.push('\n');
+                error.push_str(&line);
+            }
+            bail!(error);
         }
     }
     Ok(())
+}
+
+/// The last lines of a command's output, as plain text (nothing when it
+/// cannot be read: the error stands without it).
+fn last_lines(mut output: fs::File) -> Vec<String> {
+    let mut bytes = Vec::new();
+    let read = output.seek(SeekFrom::End(0)).and_then(|len| {
+        output.seek(SeekFrom::Start(len.saturating_sub(OUTPUT_WINDOW)))?;
+        output.read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text
+        .lines()
+        .map(plain)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(OUTPUT_LINES)..].to_vec()
+}
+
+/// A line of output as a terminal would leave it: what a carriage return
+/// wrote over (a progress bar), escape sequences and control characters
+/// left out.
+fn plain(line: &str) -> String {
+    let line = line.trim_end();
+    let line = line.rsplit('\r').next().unwrap_or(line);
+    let mut text = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: up to its final byte.
+                Some('[') => {
+                    chars.find(|c| ('@'..='~').contains(c));
+                }
+                // OSC: up to BEL, or the `ESC \` that ends it.
+                Some(']') => {
+                    let end = chars.find(|c| matches!(c, '\x07' | '\x1b'));
+                    if end == Some('\x1b') {
+                        chars.next();
+                    }
+                }
+                _ => {}
+            },
+            '\t' => text.push_str("    "),
+            c if c.is_control() => {}
+            c => text.push(c),
+        }
+    }
+    text.trim_end().to_string()
 }
 
 /// Run init for the given target directory.
 ///
 /// Resolves the working tree toplevel, then reads `.tam.toml` (or legacy fallbacks)
 /// from the main repo root. If the toplevel is a worktree (different from the main repo),
-/// copies include files. Then runs commands.
+/// copies include files. Then runs commands. What it does, and what the
+/// commands print, goes to stderr.
 pub fn run(target: &Path) -> Result<()> {
+    init(target, Report::Stderr)
+}
+
+/// [`run`] for a caller whose terminal is not to be written to nor read (the
+/// dashboard draws on it): nothing is printed, the commands have no input,
+/// and the error of one that fails ends with the last lines it printed.
+pub fn run_quietly(target: &Path) -> Result<()> {
+    init(target, Report::Error)
+}
+
+fn init(target: &Path, report: Report) -> Result<()> {
     let toplevel = git::toplevel(target).context("not inside a git repository")?;
     let repo_root = git::repo_root(target).context("not inside a git repository")?;
     let config = load_project_config(&repo_root)?;
 
     if config.include.is_empty() && config.commands.is_empty() {
-        eprintln!("nothing to do: no [init] config in .tam.toml");
+        if report == Report::Stderr {
+            eprintln!("nothing to do: no [init] config in .tam.toml");
+        }
         return Ok(());
     }
 
@@ -170,12 +279,12 @@ pub fn run(target: &Path) -> Result<()> {
             .canonicalize()
             .unwrap_or_else(|_| repo_root.clone());
         if toplevel_canonical != root_canonical {
-            copy_include_files(&repo_root, &toplevel, &config.include)?;
+            copy_include_files(&repo_root, &toplevel, &config.include, report)?;
         }
     }
 
     if !config.commands.is_empty() {
-        run_commands(&toplevel, &config.commands)?;
+        run_commands(&toplevel, &config.commands, report)?;
     }
 
     Ok(())
@@ -306,6 +415,7 @@ mod tests {
             &source,
             &target,
             &[".env".into(), "config/local.toml".into()],
+            Report::Stderr,
         )
         .unwrap();
 
@@ -331,7 +441,7 @@ mod tests {
         fs::write(source.join("data_orders.csv"), "id,total").unwrap();
         fs::write(source.join("other.csv"), "should not copy").unwrap();
 
-        copy_include_files(&source, &target, &["data_*.csv".into()]).unwrap();
+        copy_include_files(&source, &target, &["data_*.csv".into()], Report::Stderr).unwrap();
 
         assert!(target.join("data_users.csv").exists());
         assert!(target.join("data_orders.csv").exists());
@@ -351,7 +461,7 @@ mod tests {
         fs::write(source.join("config/test.toml"), "test").unwrap();
         fs::write(source.join("config/keep.json"), "not matched").unwrap();
 
-        copy_include_files(&source, &target, &["config/*.toml".into()]).unwrap();
+        copy_include_files(&source, &target, &["config/*.toml".into()], Report::Stderr).unwrap();
 
         assert!(target.join("config/dev.toml").exists());
         assert!(target.join("config/test.toml").exists());
@@ -370,7 +480,7 @@ mod tests {
         fs::write(source.join(".cache/a.txt"), "aaa").unwrap();
         fs::write(source.join(".cache/sub/b.txt"), "bbb").unwrap();
 
-        copy_include_files(&source, &target, &[".cache".into()]).unwrap();
+        copy_include_files(&source, &target, &[".cache".into()], Report::Stderr).unwrap();
 
         assert_eq!(
             fs::read_to_string(target.join(".cache/a.txt")).unwrap(),
@@ -392,7 +502,13 @@ mod tests {
 
         fs::write(source.join(".env"), "SECRET=123").unwrap();
 
-        copy_include_files(&source, &target, &[".env".into(), "missing-file".into()]).unwrap();
+        copy_include_files(
+            &source,
+            &target,
+            &[".env".into(), "missing-file".into()],
+            Report::Stderr,
+        )
+        .unwrap();
         assert!(target.join(".env").exists());
         assert!(!target.join("missing-file").exists());
     }
@@ -405,7 +521,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::create_dir_all(&target).unwrap();
 
-        copy_include_files(&source, &target, &["*.xyz".into()]).unwrap();
+        copy_include_files(&source, &target, &["*.xyz".into()], Report::Stderr).unwrap();
     }
 
     // --- run_commands tests ---
@@ -413,7 +529,7 @@ mod tests {
     #[test]
     fn test_run_commands_success() {
         let tmp = TempDir::new().unwrap();
-        run_commands(tmp.path(), &["echo hello > out.txt".into()]).unwrap();
+        run_commands(tmp.path(), &["echo hello > out.txt".into()], Report::Stderr).unwrap();
         assert_eq!(
             fs::read_to_string(tmp.path().join("out.txt"))
                 .unwrap()
@@ -425,7 +541,7 @@ mod tests {
     #[test]
     fn test_run_commands_failure() {
         let tmp = TempDir::new().unwrap();
-        let result = run_commands(tmp.path(), &["false".into()]);
+        let result = run_commands(tmp.path(), &["false".into()], Report::Stderr);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("command failed"));
     }
@@ -439,6 +555,7 @@ mod tests {
                 "echo first > first.txt".into(),
                 "echo second > second.txt".into(),
             ],
+            Report::Stderr,
         )
         .unwrap();
         assert!(tmp.path().join("first.txt").exists());
@@ -455,10 +572,44 @@ mod tests {
                 "false".into(),
                 "echo third > third.txt".into(),
             ],
+            Report::Stderr,
         );
         assert!(result.is_err());
         assert!(tmp.path().join("first.txt").exists());
         assert!(!tmp.path().join("third.txt").exists());
+    }
+
+    #[test]
+    fn a_quiet_failure_says_what_the_command_printed() {
+        let tmp = TempDir::new().unwrap();
+        let quiet = |cmd: &str| run_commands(tmp.path(), &[cmd.into()], Report::Error);
+
+        quiet("echo out; echo err >&2").unwrap();
+        // No terminal to read from: the end of the input at once.
+        quiet("cat > input && test ! -s input").unwrap();
+
+        let error = quiet(
+            "echo out; printf '10%%\\r\\033[31mred\\033[0m\\r\\n' >&2; \
+             printf '\\033]0;title\\007done\\n'; exit 3",
+        )
+        .unwrap_err()
+        .to_string();
+        let lines: Vec<&str> = error.lines().collect();
+        assert!(lines[0].starts_with("command failed (exit 3)"), "{error}");
+        assert_eq!(lines[1..], ["out", "red", "done"]);
+
+        // The end of a long output.
+        let error = quiet("seq 1 50000; false").unwrap_err().to_string();
+        assert_eq!(error.lines().count(), 1 + OUTPUT_LINES);
+        assert!(error.ends_with("\n49999\n50000"), "{error}");
+    }
+
+    #[test]
+    fn a_process_left_in_the_background_is_not_waited_for() {
+        let tmp = TempDir::new().unwrap();
+        let started = std::time::Instant::now();
+        run_commands(tmp.path(), &["sleep 20 &".into()], Report::Error).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     // --- integration tests ---

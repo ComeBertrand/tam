@@ -21,6 +21,7 @@ use crate::activity::{self, Activity, ConnStats};
 use crate::agent::Agent;
 use crate::answer::{self, Delivery};
 use crate::autoclean;
+use crate::background;
 use crate::inbox::{self, Handover, Inbox, PromptOrigin, ReplyOutcome};
 use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
@@ -40,6 +41,7 @@ pub struct Daemon {
     chat_sessions_every: Duration,
     autoclean: autoclean::Source,
     autoclean_every: Duration,
+    background_hold: Duration,
     idle_timeout: Duration,
     /// Where the activity log goes; `None`: next to the ledger, as the
     /// config says (see [`activity`]).
@@ -74,6 +76,8 @@ struct DaemonState {
     idle_deadline: Option<Instant>,
     /// How long the daemon stays up with no agent, no shell and no client.
     idle_timeout: Duration,
+    /// How long work in the background holds the end of a turn.
+    background_hold: Duration,
     /// Message delivery state (the messages are in the ledger).
     inbox: Inbox,
     /// What changed in a member's task since its agent last heard (merge,
@@ -121,6 +125,7 @@ impl Daemon {
             chat_sessions_every: CHAT_SESSION_INTERVAL,
             autoclean: autoclean::Source::default(),
             autoclean_every: autoclean::INTERVAL,
+            background_hold: background::HOLD,
             idle_timeout: IDLE_TIMEOUT,
             activity: None,
             conn_stats_after: CONN_STATS_AFTER,
@@ -145,6 +150,13 @@ impl Daemon {
     /// instead of [`IDLE_TIMEOUT`].
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    /// Have work in the background hold the end of a turn for `hold` instead
+    /// of [`background::HOLD`].
+    pub fn background_hold(mut self, hold: Duration) -> Self {
+        self.background_hold = hold;
         self
     }
 
@@ -245,6 +257,7 @@ impl Daemon {
             connected_clients: Arc::new(AtomicUsize::new(0)),
             idle_deadline: None,
             idle_timeout: self.idle_timeout,
+            background_hold: self.background_hold,
             inbox: Inbox::default(),
             peer_changes: HashMap::new(),
             asks: answer::Asks::default(),
@@ -431,26 +444,10 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
             let Some(info) = state.agent_info(&id) else {
                 continue;
             };
-            // Not about what the user put aside.
-            let heard = notify_config.as_ref().filter(|_| !state.is_snoozed(&id));
-            let notified = heard.is_some_and(|cfg| {
-                // A member's task, a chat's label.
-                let name = match state.ledger.chat(&id) {
-                    Some(chat) => chat.label(),
-                    None => info.task.clone().unwrap_or_else(|| id.clone()),
-                };
-                notify::fire_if_matching(
-                    cfg,
-                    &Notification {
-                        id: &id,
-                        task: &name,
-                        old,
-                        new,
-                        detail: &info.detail,
-                        viewers: info.viewers,
-                    },
-                )
-            });
+            // Ready, but not done: told when its background work had its
+            // time (below), if no other turn starts.
+            let busy = info.is_busy();
+            let notified = !busy && state.notify(notify_config.as_ref(), old, new, &info);
             let detail = &info.detail;
             state.activity.record(
                 "agent.state",
@@ -463,12 +460,14 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
                     "prev_ms": activity::ms(held),
                     "viewers": info.viewers,
                     "notified": notified,
+                    "busy": busy.then_some(true),
                     "tool": detail.pending.as_ref().and_then(|p| p.tool.clone()),
                     "error": detail.error.as_ref().map(|e| activity::cut(&e.kind, 100)),
                 }),
             );
             let _ = state.event_tx.send(Event::StateChange { id, old, new });
         }
+        state.holds_over(notify_config.as_ref());
 
         // Auto-shutdown: if no agents, shells and clients, start countdown
         let has_agents = !state.agents.is_empty() || !state.shells.is_empty();
@@ -552,6 +551,63 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
 impl DaemonState {
     fn broadcast(&self, event: Event) {
         let _ = self.event_tx.send(event);
+    }
+
+    /// Notify the user of an agent's change of state, if the config says to
+    /// and its task or chat is not snoozed. Returns whether it did.
+    fn notify(
+        &self,
+        config: Option<&NotifyConfig>,
+        old: AgentState,
+        new: AgentState,
+        info: &AgentInfo,
+    ) -> bool {
+        let heard = config.filter(|_| !self.is_snoozed(&info.id));
+        heard.is_some_and(|config| {
+            let name = match self.ledger.chat(&info.id) {
+                Some(chat) => chat.label(),
+                None => info.task.clone().unwrap_or_else(|| info.id.clone()),
+            };
+            notify::fire_if_matching(
+                config,
+                &Notification {
+                    id: &info.id,
+                    task: &name,
+                    old,
+                    new,
+                    detail: &info.detail,
+                    viewers: info.viewers,
+                },
+            )
+        })
+    }
+
+    /// The turns whose end work in the background held until now (see
+    /// [`background`]): the agents are done, clients and the user are told.
+    fn holds_over(&mut self, config: Option<&NotifyConfig>) {
+        let over: Vec<String> = self
+            .agents
+            .iter_mut()
+            .filter_map(|(id, agent)| agent.check_hold_over().then(|| id.clone()))
+            .collect();
+        for id in over {
+            let Some(info) = self.agent_info(&id) else {
+                continue;
+            };
+            info!(id = %id, "background work had its time: done");
+            let notified = self.notify(config, AgentState::Working, info.state, &info);
+            let left = info.detail.background.as_ref().map(|b| b.work.len());
+            self.activity.record(
+                "agent.done",
+                json!({
+                    "id": id,
+                    "task": info.task,
+                    "left": left.unwrap_or_default(),
+                    "notified": notified,
+                }),
+            );
+            self.broadcast(Event::AgentUpdated { id, info });
+        }
     }
 
     /// An agent's info, with the task of its member (none for a chat's).
@@ -1546,6 +1602,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
             info!(id = %id, provider = %provider, dir = %dir.display(), "spawned agent");
             agent.set_owner(member.clone());
             agent.set_readable(readable);
+            agent.set_hold(state.background_hold);
             state.agents.insert(id.clone(), agent);
             let info = state.agent_info(&id).expect("agent just inserted");
             state.broadcast(Event::AgentSpawned {
@@ -3165,6 +3222,7 @@ impl DaemonState {
                     pending: detail.pending,
                     error: detail.error,
                     response: agent.response().cloned(),
+                    background: detail.background,
                 }
             }
             None => MemberOutcome {
@@ -3178,6 +3236,7 @@ impl DaemonState {
                 pending: None,
                 error: None,
                 response: self.ledger.last_response(member),
+                background: None,
             },
         };
         Some(outcome)
@@ -3201,9 +3260,9 @@ async fn handle_get_outcomes(state: &Arc<Mutex<DaemonState>>, targets: &[String]
 /// without someone acting).
 fn wait_over(outcomes: &[MemberOutcome], until: &[MemberState]) -> bool {
     let stuck = |o: &MemberOutcome| {
-        matches!(o.state, MemberState::Exit | MemberState::Error) && !o.state.satisfies(until)
+        matches!(o.state, MemberState::Exit | MemberState::Error) && !o.satisfies(until)
     };
-    outcomes.iter().any(stuck) || outcomes.iter().all(|o| o.state.satisfies(until))
+    outcomes.iter().any(stuck) || outcomes.iter().all(|o| o.satisfies(until))
 }
 
 /// Wait until the members' agents settle (`Request::WaitAgents`).
@@ -3245,6 +3304,7 @@ async fn handle_wait_agents(
                             state: MemberState::Exit,
                             pending: None,
                             error: None,
+                            background: None,
                             ..gone
                         })
                     })
@@ -4308,8 +4368,8 @@ impl DaemonState {
         }
     }
 
-    /// The open chats past their time at `now` that may be closed: no agent
-    /// runs for them, or one at the prompt nobody is attached to or typing in.
+    /// The open chats past their time at `now` that may be closed (see
+    /// [`autoclean::may_close`]).
     fn chats_due(&self, now: u64) -> Vec<tam_proto::ChatInfo> {
         self.ledger
             .chats()
@@ -4317,7 +4377,7 @@ impl DaemonState {
             .filter(|chat| chat.closes_at.is_some_and(|at| at <= now))
             .filter(|chat| {
                 let agent = self.agents.get(&chat.id).map(|a| a.info(&chat.id));
-                autoclean::may_close(agent.map(|a| (a.state, a.viewers)))
+                autoclean::may_close(agent.as_ref())
             })
             .collect()
     }

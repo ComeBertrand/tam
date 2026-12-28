@@ -323,6 +323,7 @@ async fn a_task_driven_without_a_terminal() {
             "turn_error",
             "denied",
             "last_message",
+            "background",
             "last_run",
         ])
     );

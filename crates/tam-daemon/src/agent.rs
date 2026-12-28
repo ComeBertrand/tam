@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use tam_proto::{AgentInfo, AgentResponse, AgentState, Ask};
+use tam_proto::{AgentDetail, AgentInfo, AgentResponse, AgentState, Ask, Background};
 
+use crate::background;
 use crate::provider::{HookData, HookResult, Provider};
 pub use crate::pty::Launch;
 use crate::pty::Pty;
@@ -42,6 +43,11 @@ pub struct Agent {
     owner: Option<String>,
     /// What the agent's hooks reported (session, pending action, …).
     hook_data: HookData,
+    /// How long work in the background holds the end of its turn (see
+    /// [`background`]).
+    hold: Duration,
+    /// Whether it did when last looked at (`check_hold_over`).
+    held: bool,
     /// Other members' worktrees the agent was given read access to when
     /// it started (see `provider::TaskAccess`).
     readable: Vec<PathBuf>,
@@ -82,6 +88,8 @@ impl Agent {
                 prompt_pending: prompt.is_some(),
                 ..HookData::default()
             },
+            hold: background::HOLD,
+            held: false,
             readable: Vec::new(),
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
@@ -113,6 +121,12 @@ impl Agent {
     /// Bind the agent to a task member or a chat.
     pub fn set_owner(&mut self, owner: Option<String>) {
         self.owner = owner;
+    }
+
+    /// Have work in the background hold the end of its turn for `hold`
+    /// instead of [`background::HOLD`].
+    pub fn set_hold(&mut self, hold: Duration) {
+        self.hold = hold;
     }
 
     /// The task member or chat the agent runs for.
@@ -227,6 +241,32 @@ impl Agent {
         }
     }
 
+    /// What still goes on now that the agent's turn is over.
+    fn background(&self) -> Option<Background> {
+        if !self.hook_data.turn_over {
+            return None;
+        }
+        self.hook_data
+            .after_turn
+            .shown(crate::ledger::now(), self.hold)
+    }
+
+    /// Whether the agent is ready only until the work it left in the
+    /// background gives it another turn (`AgentInfo::is_busy`).
+    pub fn is_busy(&self) -> bool {
+        self.current_state() == AgentState::Ready && self.background().is_some_and(|b| b.busy)
+    }
+
+    /// Whether the end of the turn, held by work in the background when last
+    /// looked at, counts now: that work had its time and no turn started.
+    /// To be asked every second, after `check_state_change`.
+    pub fn check_hold_over(&mut self) -> bool {
+        let busy = self.is_busy();
+        let over = self.held && !busy && self.current_state() == AgentState::Ready;
+        self.held = busy;
+        over
+    }
+
     /// Compute current state: ask the provider first (output heuristic),
     /// fall back to the stored state (set by hooks or default).
     pub fn current_state(&self) -> AgentState {
@@ -251,6 +291,10 @@ impl Agent {
         } else {
             SystemTime::now()
         };
+        let detail = AgentDetail {
+            background: self.background(),
+            ..self.hook_data.detail.clone()
+        };
         AgentInfo {
             id: id.to_string(),
             provider: self.provider.name().to_string(),
@@ -261,7 +305,7 @@ impl Agent {
             viewers: self.pty.viewers().load(Ordering::Relaxed),
             context_percent: self.context_percent,
             task: None,
-            detail: Box::new(self.hook_data.detail.clone()),
+            detail: Box::new(detail),
             state_since: Some(
                 since
                     .duration_since(UNIX_EPOCH)

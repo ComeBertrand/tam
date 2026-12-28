@@ -2,6 +2,7 @@ pub mod activity;
 pub mod agent;
 pub mod answer;
 pub mod autoclean;
+pub mod background;
 pub mod brief;
 pub mod clock;
 pub mod daemon;

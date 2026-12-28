@@ -66,6 +66,14 @@ pub struct AgentInfo {
     pub state_since: Option<u64>,
 }
 
+impl AgentInfo {
+    /// Whether the agent is `ready` only until the work it left in the
+    /// background gives it another turn: nothing for the user yet.
+    pub fn is_busy(&self) -> bool {
+        self.state == AgentState::Ready && self.detail.is_busy()
+    }
+}
+
 /// Details an agent reports through its hooks, kept by the daemon per agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDetail {
@@ -88,6 +96,43 @@ pub struct AgentDetail {
     /// it (`Request::Answer`): the agent's hook waits for the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// What still goes on now that the turn is over; `None` when nothing
+    /// does, or while a turn runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
+}
+
+/// What an agent started that outlives its turn: commands, subagents, the
+/// wake-ups it scheduled. Each gives the agent a new turn when it ends or
+/// comes, without the user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Background {
+    /// Whether it holds the end of the turn: the agent is `ready`, but not
+    /// done (see [`AgentInfo::is_busy`]). For a time only, the daemon's to
+    /// say: after it the agent is done, whatever still goes on.
+    pub busy: bool,
+    pub work: Vec<BackgroundWork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundWork {
+    /// As the agent names it: `shell`, `subagent`, `monitor`, `workflow`…;
+    /// `wakeup` for a prompt it scheduled once, `schedule` for one that
+    /// comes again and again.
+    pub kind: String,
+    /// One line: what the agent says it is, else the command; the prompt of
+    /// a wake-up.
+    pub summary: String,
+    /// When a wake-up comes next (Unix timestamp in seconds), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+
+impl AgentDetail {
+    /// Whether work in the background holds the end of the agent's turn.
+    pub fn is_busy(&self) -> bool {
+        self.background.as_ref().is_some_and(|b| b.busy)
+    }
 }
 
 /// A request an agent waits on that a client can answer (`Request::Answer`)
@@ -865,7 +910,8 @@ pub enum Request {
         members: Vec<String>,
     },
     /// Wait until the agents of task members (or chats) settle: each one's state is
-    /// one of `until` (see `MemberState::satisfies`). Gives up as soon as
+    /// one of `until` (see `MemberOutcome::satisfies`: not while work in the
+    /// background holds the end of its turn). Gives up as soon as
     /// an agent exits or its turn fails (`exit`, `error`) when `until` does
     /// not take that state: it would not move on without someone acting.
     /// Replies `Outcomes` then, or with `timed_out` once `timeout_secs` have
@@ -1193,6 +1239,24 @@ pub struct MemberOutcome {
     /// interrupted, and for agents whose hooks report none (all but Claude).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<AgentResponse>,
+    /// What still goes on after the agent's turn (`AgentDetail::background`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
+}
+
+impl MemberOutcome {
+    /// Whether the agent is `ready` only until the work it left in the
+    /// background gives it another turn ([`AgentInfo::is_busy`]).
+    pub fn is_busy(&self) -> bool {
+        self.state == MemberState::Ready && self.background.as_ref().is_some_and(|b| b.busy)
+    }
+
+    /// Whether the member is where a wait for `until` wants it
+    /// ([`MemberState::satisfies`]): not while it is busy, which is as good
+    /// as working.
+    pub fn satisfies(&self, until: &[MemberState]) -> bool {
+        !self.is_busy() && self.state.satisfies(until)
+    }
 }
 
 /// Which session a member's agent starts in.
@@ -2688,6 +2752,7 @@ mod tests {
                 text: "done".into(),
                 at: 7,
             }),
+            background: None,
         };
         let resp = Response::Outcomes {
             members: vec![outcome.clone()],
@@ -2696,6 +2761,7 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(!json.contains("timed_out"), "{json}");
         assert!(!json.contains("session_id"), "{json}");
+        assert!(!json.contains("background"), "{json}");
         match serde_json::from_str::<ServerMessage>(&json).unwrap() {
             ServerMessage::Response(Response::Outcomes { members, timed_out }) => {
                 assert_eq!(members, [outcome]);
@@ -2709,6 +2775,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"outcomes","members":[],"timed_out":true}"#);
+    }
+
+    #[test]
+    fn work_in_the_background_holds_a_ready_agent() {
+        let work = r#"{"busy":true,"work":[{"kind":"wakeup","summary":"check","at":9},{"kind":"shell","summary":"make"}]}"#;
+        let background: Background = serde_json::from_str(work).unwrap();
+        assert_eq!(serde_json::to_string(&background).unwrap(), work);
+        assert_eq!(background.work[0].at, Some(9));
+
+        let json = r#"{"id":"m-1","provider":"claude","dir":"/w","state":"ready","uptime_secs":1,"viewers":0}"#;
+        let mut agent: AgentInfo = serde_json::from_str(json).unwrap();
+        assert!(!agent.is_busy());
+        agent.detail.background = Some(background.clone());
+        assert!(agent.is_busy());
+        agent.state = AgentState::Question;
+        assert!(!agent.is_busy());
+
+        let json = r#"{"member":"m-1","task":"t","label":"t","state":"ready"}"#;
+        let mut outcome: MemberOutcome = serde_json::from_str(json).unwrap();
+        assert!(outcome.satisfies(&MemberState::SETTLED));
+        outcome.background = Some(background);
+        assert!(!outcome.satisfies(&MemberState::SETTLED));
+        assert!(!outcome.satisfies(&[MemberState::Ready]));
+        outcome.background.as_mut().unwrap().busy = false;
+        assert!(outcome.satisfies(&[MemberState::Ready]));
+        outcome.state = MemberState::Exit;
+        assert!(!outcome.is_busy());
     }
 
     #[test]

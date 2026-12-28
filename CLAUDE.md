@@ -55,6 +55,25 @@ adopt). `tam-cli` depends on all three.
   stored. See `task.rs` `Task::status()`: each member has its own status, the
   task shows the most urgent. Unknown health (`None`) is not gone. Staleness
   is time-based (30 days without activity), not git-merge-based.
+- **Work in the background (#114)** — `ready`, but not done: a detail of the
+  state, not another one (`AgentDetail::background`: `Background { busy,
+  work }`, only while no turn runs). `tam-daemon/src/background.rs`
+  (`AfterTurn`, kept in `HookData`) reads it from Claude's `Stop`:
+  `background_tasks` and `session_crons`; pi says nothing of it. `busy` is
+  the daemon's to say: each task holds the end of the turn for
+  `background::HOLD` (10 minutes, `Daemon::background_hold` in tests) from
+  the first turn that ended with it running, whatever turns follow (by
+  Claude's id for it: a server left on would else hold every turn), a prompt
+  scheduled once when it comes within `HOLD` of the turn's end, one that
+  repeats never. While busy: no notification (`agent.state` has `busy`),
+  `WaitAgents` goes on (`MemberOutcome::satisfies`), autoclean leaves the
+  chat, and clients show `TaskStatus::Busy` (reads `ready`, mark `◈`, below
+  `run`, not `needs_attention`). Once the time is up without another turn
+  (`Agent::check_hold_over`, asked by the monitor each second:
+  `holds_over`), `AgentUpdated` goes out and the withheld notification
+  fires, as `done`. What a task ended by hand leaves is unknown: it holds to
+  the end of its time. In words: `tam-cli/src/background.rs`; JSON:
+  `background` (`schema::BackgroundView`). `WaitReply` does not wait for it.
 - **Daemon owns the ledger** — append-only JSONL at
   `$XDG_DATA_HOME/tam/ledger.jsonl`, else `~/.local/share/tam/ledger.jsonl`, on
   macOS too (`tam-daemon/src/ledger.rs`: `default_path`, from
@@ -1232,8 +1251,9 @@ adopt). `tam-cli` depends on all three.
   (60s; `Daemon::autoclean_every` in tests), reading the config again each
   time (`autoclean::Source`; `Daemon::close_chats_after` gives the limit
   instead, for tests). In one hold of the lock it closes the chats past
-  `closes_at` whose agent is not running, or is `ready`/`idle`/`error` with
-  no viewer (attached, or typing in a pane: `autoclean::may_close`), through
+  `closes_at` whose agent is not running, or is `ready`/`idle`/`error`, not
+  busy in the background, with no viewer (attached, or typing in a pane:
+  `autoclean::may_close`), through
   `DaemonState::close_chat` as `CloseChat` does (`AgentExited`, `ChatClosed`,
   the agent killed outside the lock); only the log says it was autoclean.
   Clients get `ChatInfo::closes_at` (from when it is closed, once at the
@@ -1416,7 +1436,7 @@ adopt). `tam-cli` depends on all three.
   `tracing` warnings and errors go in too (`WarningLayer`, installed by
   `tam daemon`: a started daemon's stderr is null). Daemon kinds:
   `request` (non-quiet, or slow ≥ `SLOW`), `conn.stats`, `attach`,
-  `*.steps` (`Phases`), `agent.spawn`/`state`/`exit` (`Agent::run_summary`:
+  `*.steps` (`Phases`), `agent.spawn`/`state`/`done`/`exit` (`Agent::run_summary`:
   states' times, hook counts), `ask.open`/`end`, `message.*`,
   `member.health`, `reconcile.slow`, `chat.autoclean`, `shell.exit`.
   Clients: `cli`, `cli.usage`, `daemon.autostart`, `tui.*`. The dashboard
@@ -1530,9 +1550,14 @@ cargo test
   a daemon with its own files, tasks and chats on a fake `claude`, the hooks
   played by `Conn`, the notifications sent). It sets the process environment
   once per binary, so those files may hold several tests.
-- Work in the background: `provider.rs` (a subagent's tools after the turn,
-  whose request is pending), the daemon's `background.rs` (a subagent's
-  permission after the turn, answered from a client).
+- Work in the background: `background.rs` (what a `Stop` says, for how long
+  each thing holds), `provider.rs` (a subagent's tools after the turn,
+  whose request is pending), the daemon's `tests/background.rs` (a wait, the
+  notification and a chat's autoclean held, then the time up; a server left
+  on holding no later turn; a subagent's permission after the turn, answered
+  from a client); the CLI's `background.rs` (in words) and
+  `tests/background.rs` (`ps`, `wait`, `result`, `peers`), `ui.rs` (its
+  row, its note, the pane's border, the count).
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,

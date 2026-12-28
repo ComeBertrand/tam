@@ -34,9 +34,7 @@ impl Chat {
     /// Its agent's state, else idle: a chat owns no worktree to be gone,
     /// and is closed rather than stale.
     pub fn status(&self) -> TaskStatus {
-        self.agent
-            .as_ref()
-            .map_or(TaskStatus::Idle, |a| agent_status(a.state))
+        self.agent.as_ref().map_or(TaskStatus::Idle, agent_status)
     }
 
     /// When the user last prompted its agent, else when it was made.
@@ -466,6 +464,7 @@ mod tests {
                 text: "done".into(),
                 at: 30,
             }),
+            background: None,
         }
     }
 

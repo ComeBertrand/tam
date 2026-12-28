@@ -6,6 +6,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tam_proto::{AgentDetail, AgentError, AgentResponse, AgentState, DeniedTool, Pending};
 
+use crate::background::AfterTurn;
+
 /// Context window usage for an agent.
 pub struct ContextUsage {
     pub used_tokens: u64,
@@ -45,6 +47,8 @@ pub struct HookData {
     /// The agent's last turn is over and it started no other: the tools that
     /// still run are its subagents', which it left in the background.
     pub turn_over: bool,
+    /// What went on when the last turn ended, to show while none runs.
+    pub after_turn: AfterTurn,
     /// The subagent whose request `detail.pending` is, by its id; `None`:
     /// the agent's own.
     pub asked_by: Option<String>,
@@ -456,6 +460,7 @@ fn turn_started(data: &mut HookData) {
     data.response = None;
     data.prompt_pending = false;
     data.turn_over = false;
+    data.after_turn.untold();
 }
 
 /// The state a Claude hook event leads to (see `claude_handle_hook`).
@@ -472,6 +477,7 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
             // Another session has none of this one's wake-ups.
             if str_field(p, "source") != Some("compact") {
                 data.scheduled.clear();
+                data.after_turn.untold();
             }
             None
         }
@@ -535,13 +541,15 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
             _ => None,
         },
         "Stop" => {
+            let now = crate::ledger::now();
             data.turn_over = true;
+            data.after_turn = AfterTurn::new(p, &data.after_turn, now);
             data.detail.error = None;
             data.detail.last_message =
                 str_field(p, "last_assistant_message").map(|m| truncate(m, MAX_MESSAGE_LEN));
             data.response = str_field(p, "last_assistant_message").map(|m| AgentResponse {
                 text: truncate(m, MAX_RESPONSE_LEN),
-                at: crate::ledger::now(),
+                at: now,
             });
             data.scheduled = scheduled_prompts(p);
             if data.another_waits(None) {
@@ -554,6 +562,7 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
         }
         "StopFailure" => {
             data.turn_over = true;
+            data.after_turn.untold();
             data.detail.pending = None;
             data.detail.error = Some(AgentError {
                 kind: str_field(p, "error").unwrap_or("unknown").to_string(),
@@ -579,7 +588,7 @@ fn scheduled_prompts(p: &Value) -> Vec<String> {
         .collect()
 }
 
-fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
@@ -639,7 +648,7 @@ fn tool_summary(tool: Option<&str>, input: &Value) -> String {
 }
 
 /// First line of `s`, trimmed and capped to a summary length.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let line = s
         .lines()
         .map(str::trim)

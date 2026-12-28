@@ -12,12 +12,21 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 |---|---|
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for user prompt |
+| `◈ ready` | Its turn is over, but something it started goes on and will give it another (see [Work in the background](#work-in-the-background)) |
 | `▲ block` | Agent waiting for permission (or plan approval) |
 | `? question` | Agent asked the user a question |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
 | `○ idle` | No agent running, task exists |
 | `◌ stale` | No activity for 30 days |
 | `∅ gone` | Worktree deleted outside tam, or no longer a worktree |
+
+### Work in the background
+
+An agent can end its turn and leave something going: a test run, a subagent, a monitor, a wake-up it scheduled for itself. When that ends, or comes, the agent starts another turn without you. Until then it is not done, and its `ready` is `◈`: dimmed in the dashboard, which says what goes on and does not count it among those that need you. You are not notified, `tam wait` goes on waiting, and a [chat](chats.md#autoclean) is not closed.
+
+This lasts ten minutes at most, since a development server never ends: a command or subagent holds the agent back for ten minutes from the end of the first turn that left it running, a wake-up only if it comes within ten minutes of the turn's end, a schedule that repeats never. After that the agent is `◆ ready` like any other, and you are notified; the pane's bottom border goes on saying what still runs.
+
+Claude Code tells tam what it leaves behind; pi does not, so a pi agent is `◆ ready` as soon as its turn ends. Claude Code says nothing when you stop such a command by hand: the agent stays `◈` until its ten minutes are up, or you prompt it.
 
 ## Commands
 

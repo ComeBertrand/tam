@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use tam_proto::{
-    AgentError, AgentInfo, ChatInfo, DeniedTool, MemberHealth, MemberInfo, MemberOutcome, Pending,
-    RunInfo, ShellInfo, Snooze, TaskInfo,
+    AgentError, AgentInfo, Background, ChatInfo, DeniedTool, MemberHealth, MemberInfo,
+    MemberOutcome, Pending, RunInfo, ShellInfo, Snooze, TaskInfo,
 };
 
 use crate::chat::Chat;
@@ -163,7 +163,44 @@ pub struct PsMember {
     pub denied: Option<Denied>,
     /// The start of the agent's last response (`tam result` has all of it).
     pub last_message: Option<String>,
+    /// What still goes on after the agent's turn; `null` when nothing does, or
+    /// while a turn runs.
+    pub background: Option<BackgroundView>,
     pub last_run: Option<Run>,
+}
+
+/// What an agent left in the background when its turn ended (#114).
+#[derive(Serialize)]
+pub struct BackgroundView {
+    /// Whether it holds the end of the turn: the agent is `ready`, but not
+    /// done. For a time only, the daemon's to say (`tam_daemon::background`).
+    pub busy: bool,
+    pub work: Vec<WorkView>,
+}
+
+#[derive(Serialize)]
+pub struct WorkView {
+    /// As the agent names it (`shell`, `subagent`, `monitor`, …); `wakeup`
+    /// or `schedule` for a prompt it scheduled, once or again and again.
+    pub kind: String,
+    /// One line: what it is, else its command; the prompt scheduled.
+    pub summary: String,
+    /// Unix timestamp (seconds) at which a prompt comes next, if known.
+    pub at: Option<u64>,
+}
+
+impl From<&Background> for BackgroundView {
+    fn from(background: &Background) -> Self {
+        let work = background.work.iter().map(|w| WorkView {
+            kind: w.kind.clone(),
+            summary: w.summary.clone(),
+            at: w.at,
+        });
+        Self {
+            busy: background.busy,
+            work: work.collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -266,6 +303,9 @@ pub struct Outcome {
     pub response: Option<String>,
     /// Unix timestamp (seconds) of the end of that turn.
     pub response_at: Option<u64>,
+    /// What still goes on after that turn; `null` when nothing does, or while
+    /// a turn runs.
+    pub background: Option<BackgroundView>,
 }
 
 impl Ps {
@@ -360,6 +400,9 @@ impl PsMember {
             turn_error: detail.and_then(|d| d.error.as_ref()).map(TurnError::from),
             denied: detail.and_then(|d| d.denied.as_ref()).map(Denied::from),
             last_message: detail.and_then(|d| d.last_message.clone()),
+            background: detail
+                .and_then(|d| d.background.as_ref())
+                .map(BackgroundView::from),
             last_run: last_run.map(Run::from),
         }
     }
@@ -481,6 +524,7 @@ impl Outcome {
             turn_error: o.error.as_ref().map(TurnError::from),
             response: o.response.as_ref().map(|r| r.text.clone()),
             response_at: o.response.as_ref().map(|r| r.at),
+            background: o.background.as_ref().map(BackgroundView::from),
         }
     }
 }
@@ -551,7 +595,7 @@ pub struct PsChat {
     /// Kept: never closed for want of turns.
     pub keep: bool,
     /// Unix timestamp (seconds) from which autoclean closes it (once its
-    /// agent is not running, or at the prompt with nobody attached);
+    /// agent is not running, or done and at the prompt with nobody attached);
     /// `null` when kept or snoozed, or autoclean is off.
     pub closes_at: Option<u64>,
     /// Out of the list for a time (`tam snooze`); `null` when awake.
@@ -573,6 +617,7 @@ pub struct PsChat {
     pub turn_error: Option<TurnError>,
     pub denied: Option<Denied>,
     pub last_message: Option<String>,
+    pub background: Option<BackgroundView>,
     pub last_run: Option<Run>,
 }
 
@@ -611,6 +656,9 @@ impl PsChat {
             turn_error: detail.and_then(|d| d.error.as_ref()).map(TurnError::from),
             denied: detail.and_then(|d| d.denied.as_ref()).map(Denied::from),
             last_message: detail.and_then(|d| d.last_message.clone()),
+            background: detail
+                .and_then(|d| d.background.as_ref())
+                .map(BackgroundView::from),
             last_run: runs.last().map(Run::from),
         }
     }

@@ -38,7 +38,7 @@ A name means a task before it means a chat. `tam attach`, `tam stop`, `tam run`,
 
 ## Autoclean
 
-A chat (an agent session on a repository's main checkout, started from tam) is closed by itself after `autoclean` days without a turn: a prompt you type, or an answer to a permission request or a question. The days count from its last turn, its creation, or when you stopped keeping it. A chat is never closed while its agent works or waits on you, nor while you are attached to it or typing in it, and a kept chat never is. A [snoozed](tasks.md#snoozing) chat is not either: its days start again when it comes back. The agent's transcript stays (until it deletes old ones; Claude does, after 30 days by default): the chat can be made again from its session. The setting is read again every minute: no restart needed.
+A chat (an agent session on a repository's main checkout, started from tam) is closed by itself after `autoclean` days without a turn: a prompt you type, or an answer to a permission request or a question. The days count from its last turn, its creation, or when you stopped keeping it. A chat is never closed while its agent works ([in the background](tasks.md#work-in-the-background) too) or waits on you, nor while you are attached to it or typing in it, and a kept chat never is. A [snoozed](tasks.md#snoozing) chat is not either: its days start again when it comes back. The agent's transcript stays (until it deletes old ones; Claude does, after 30 days by default): the chat can be made again from its session. The setting is read again every minute: no restart needed.
 
 Set the number of days with `autoclean` in the `[chat]` section of the [configuration](configuration.md) (3 by default; `0` or `false`: never).
 

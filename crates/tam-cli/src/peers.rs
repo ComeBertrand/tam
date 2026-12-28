@@ -13,6 +13,7 @@ use tam_proto::{AgentInfo, AgentState, Request, Response};
 
 use crate::client::Client;
 use crate::task::{Member, Task};
+use crate::when::Clock;
 
 /// Version of the `--json` output.
 const SCHEMA_VERSION: u32 = 1;
@@ -216,7 +217,8 @@ fn member_json(task: &Task, member: &Member, address: Option<&str>) -> Value {
 }
 
 /// One line on what a member's agent is doing or did last: what it waits
-/// on, why its turn failed, else the start of its last response.
+/// on, why its turn failed, what it is not done with in the background,
+/// else the start of its last response.
 fn description(agent: &AgentInfo) -> Option<String> {
     let detail = &agent.detail;
     let text = if let Some(pending) = &detail.pending {
@@ -230,6 +232,8 @@ fn description(agent: &AgentInfo) -> Option<String> {
             Some(message) => format!("failed: {}: {message}", error.kind),
             None => format!("failed: {}", error.kind),
         }
+    } else if agent.is_busy() {
+        crate::background::line(detail.background.as_ref(), Clock::system())?
     } else {
         format!("last response: {}", detail.last_message.as_deref()?)
     };

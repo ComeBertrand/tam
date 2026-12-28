@@ -19,7 +19,7 @@ tam split TASK/MEMBER --json   Split a member out; print who moved where
 
 ## Waiting and results
 
-`tam new` and `tam run` attach only when stdin and stdout are terminals: otherwise they start the agent and say so. `tam wait` returns once each agent is in one of the `--until` states, comma-separated: `working`, `blocked`, `ready`, `idle`, `question`, `error`, `exit` (no agent runs). The default is any state but `working`. `ready` (`input`, its former name, still works) takes in `idle`, since agents without hooks never report `ready`. It gives up at once when an agent exits or its turn fails, unless `--until` takes `exit` or `error`. `tam result` prints the response that ended the agent's last turn, in full; it is still there once the agent exited, or the daemon restarted. There is none while a turn runs, before the first turn of a run ends, after a failed or interrupted turn, and for agents other than Claude and pi. For `wait` and `result`, NAME is a task (all its members), TASK/MEMBER, a member id, or a chat. Both report what they find: right after `tam msg`, an agent that has not picked the message up yet is still `ready`, with its previous response. `tam msg --wait` waits for the reply instead, and `response_at` tells when a response came.
+`tam new` and `tam run` attach only when stdin and stdout are terminals: otherwise they start the agent and say so. `tam wait` returns once each agent is in one of the `--until` states, comma-separated: `working`, `blocked`, `ready`, `idle`, `question`, `error`, `exit` (no agent runs). The default is any state but `working`. `ready` (`input`, its former name, still works) takes in `idle`, since agents without hooks never report `ready`. An agent that is `ready` while a command, a subagent or a wake-up of its own goes on [in the background](tasks.md#work-in-the-background) is not there yet, for ten minutes at most (`background.busy` in the JSON): it is about to start another turn. It gives up at once when an agent exits or its turn fails, unless `--until` takes `exit` or `error`. `tam result` prints the response that ended the agent's last turn, in full; it is still there once the agent exited, or the daemon restarted. There is none while a turn runs, before the first turn of a run ends, after a failed or interrupted turn, and for agents other than Claude and pi. For `wait` and `result`, NAME is a task (all its members), TASK/MEMBER, a member id, or a chat. Both report what they find: right after `tam msg`, an agent that has not picked the message up yet is still `ready`, with its previous response. `tam msg --wait` waits for the reply instead (the response that ends the turn the message was in, whatever that turn left in the background), and `response_at` tells when a response came.
 
 Claude Code and pi both ask whether to trust a folder they do not know yet, and neither reports a turn until it is answered: a detached agent in a new worktree waits there (`tam wait` sees `ready` after 10s for Claude, `question` at once for pi, and `tam result` has nothing). Attach once to answer it.
 
@@ -77,6 +77,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
           "turn_error": null,
           "denied": null,
           "last_message": "Fixed the bug: …",
+          "background": null,
           "last_run": {
             "provider": "claude",
             "session_id": "8c1f2a90-…",
@@ -146,6 +147,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 - `snooze` (of a task and of a chat) is `{"at", "until"}` while it is snoozed (`tam snooze`; `until` is `null` when it has no end), else `null`.
 - `status` (of a task: its most urgent member's) is `run`, `ready`, `block`, `question`, `error`, `idle`, `stale` or `gone`. `state` is the running agent's: `working`, `blocked`, `ready`, `idle`, `question` or `error`; `null` without one. A task's `dir`, `agent` and `context_percent` are its first member's.
 - `pending` (while `blocked` or `question`) is `{"tool", "summary"}`, `turn_error` (while `error`) `{"kind", "message"}`, `denied` (the last tool call auto mode refused in this turn) `{"tool", "summary", "reason"}`.
+- `background` is what goes on after the agent's turn, `null` when nothing does: `{"busy", "work": [{"kind", "summary", "at"}]}`. `busy` says whether the agent is not done because of it (for ten minutes at most); `kind` is Claude's own name for it (`shell`, `subagent`, `monitor`, …), else `wakeup` or `schedule` for a prompt it scheduled, once or again and again; `at` is when that prompt comes, if known.
 - `session_id` is the running agent's session, else the last run's. `last_message` is the start of the agent's last response: `tam result` has all of it. A run's `exit_code` is -1 when it was stopped.
 - `health` is what the daemon saw in git: `{"state": "ok", "branch"}`, `{"state": "gone", "cannot_repair"}` or `{"state": "broken", "problem"}`; `null` until checked.
 - A chat's `id` is how to name it to tam; `label` is how tam shows it (its `name`, else its `title`, else its id) and may not be a name tam takes back. `title` (in Claude the user's `/rename`, else Claude's title; in pi the user's `/name`, else its first prompt) and `last_prompt` come from the files of its agent, of the session it is in; `provider` is that agent (`claude` or `pi`). `status` is its agent's (`run`, `ready`, `block`, `question`, `error`), else `idle`. `last_turn_at` is when the user last prompted its agent; `closes_at` when autoclean closes it (`null` when kept or snoozed, or autoclean is off); `session_id` the running agent's session, else the one it resumes next. The keys from `agent` on are those of a task member.
@@ -192,7 +194,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam wait, tam result
 
-`tam wait --json` and `tam result --json`: `state` is the agent's, or `exit` when none runs; `exit_code` then tells how its last run ended. `response` is the full text that ended the last turn, `response_at` when.
+`tam wait --json` and `tam result --json`: `state` is the agent's, or `exit` when none runs; `exit_code` then tells how its last run ended. `response` is the full text that ended the last turn, `response_at` when; `background` is as in `tam ps --json` (`tam result` also says so on stderr when the agent is not done).
 
 ```json
 {
@@ -210,7 +212,8 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "pending": null,
       "turn_error": null,
       "response": "Fixed the bug: …",
-      "response_at": 1763400000
+      "response_at": 1763400000,
+      "background": null
     }
   ],
   "error": null

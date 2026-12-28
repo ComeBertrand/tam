@@ -25,6 +25,7 @@ macro_rules! eprintln {
 }
 
 mod approve;
+mod background;
 mod brief;
 mod chat;
 mod cli;

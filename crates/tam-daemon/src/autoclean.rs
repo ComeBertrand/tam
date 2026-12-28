@@ -8,14 +8,15 @@
 //! The daemon looks for chats past their time at start (no agent runs then)
 //! and every [`INTERVAL`], and closes them as `CloseChat` does, if their
 //! agent is not running or sits at the prompt with nobody attached or
-//! typing: never while it works or waits on the user. Clients get the time
-//! from which a chat is closed (`ChatInfo::closes_at`), not the setting.
-//! The passes are at the end of `daemon.rs`.
+//! typing: never while it works, in the background too, or waits on the
+//! user. Clients get the time from which a chat is closed
+//! (`ChatInfo::closes_at`), not the setting. The passes are at the end of
+//! `daemon.rs`.
 
 use std::path::Path;
 use std::time::Duration;
 
-use tam_proto::AgentState;
+use tam_proto::{AgentInfo, AgentState};
 use tracing::{info, warn};
 
 /// `[chat] autoclean` when the config does not set it, in days.
@@ -142,20 +143,17 @@ impl Source {
     }
 }
 
-/// Whether a chat past its time may be closed now, given its agent's state
-/// and number of viewers (attached, or typing in a dashboard's pane) if one
-/// runs: none, or one at the prompt that nobody is attached to or typing in.
-pub fn may_close(agent: Option<(AgentState, usize)>) -> bool {
-    match agent {
-        None => true,
-        Some((state, viewers)) => {
-            viewers == 0
-                && matches!(
-                    state,
-                    AgentState::Ready | AgentState::Idle | AgentState::Error
-                )
-        }
-    }
+/// Whether a chat past its time may be closed now, given its agent if one
+/// runs: none, or one at the prompt that nobody is attached to or typing in
+/// (its viewers), and that waits for nothing it left in the background.
+pub fn may_close(agent: Option<&AgentInfo>) -> bool {
+    agent.is_none_or(|agent| {
+        let at_the_prompt = matches!(
+            agent.state,
+            AgentState::Ready | AgentState::Idle | AgentState::Error
+        );
+        at_the_prompt && agent.viewers == 0 && !agent.is_busy()
+    })
 }
 
 /// Whether an agent in `state` waits on the user (a permission, a question):
@@ -241,13 +239,34 @@ mod tests {
     #[test]
     fn only_an_agent_at_the_prompt_nobody_views_is_closed() {
         use AgentState::*;
+        let agent = |state, viewers| AgentInfo {
+            id: "c-1".into(),
+            provider: "claude".into(),
+            dir: "/r".into(),
+            state,
+            pid: None,
+            uptime_secs: 0,
+            viewers,
+            context_percent: None,
+            task: None,
+            detail: Default::default(),
+            state_since: None,
+        };
         assert!(may_close(None));
         for state in [Ready, Idle, Error] {
-            assert!(may_close(Some((state, 0))), "{state}");
-            assert!(!may_close(Some((state, 1))), "{state} viewed");
+            assert!(may_close(Some(&agent(state, 0))), "{state}");
+            assert!(!may_close(Some(&agent(state, 1))), "{state} viewed");
         }
         for state in [Working, Blocked, Question] {
-            assert!(!may_close(Some((state, 0))), "{state}");
+            assert!(!may_close(Some(&agent(state, 0))), "{state}");
+        }
+        let mut ready = agent(Ready, 0);
+        for busy in [true, false] {
+            ready.detail.background = Some(tam_proto::Background {
+                busy,
+                work: Vec::new(),
+            });
+            assert_eq!(may_close(Some(&ready)), !busy);
         }
         assert!(waits_on_user(Blocked) && waits_on_user(Question));
         for state in [Working, Ready, Idle, Error] {

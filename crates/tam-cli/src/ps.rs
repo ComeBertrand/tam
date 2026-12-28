@@ -221,8 +221,8 @@ fn chat_lines(chats: &[Chat]) -> Vec<String> {
 
 /// When autoclean closes the chat, from `now`: within how long, rounded
 /// up (`in 3d` from a turn just now), `due` once that time is past (it
-/// closes at the prompt with nobody attached), `kept`, or `-` when
-/// autoclean is off.
+/// closes when its agent is done and nobody is attached), `kept`, or `-`
+/// when autoclean is off.
 fn closes(chat: &tam_proto::ChatInfo, now: u64) -> String {
     match Closes::of(chat, now) {
         Closes::Kept => "kept".into(),

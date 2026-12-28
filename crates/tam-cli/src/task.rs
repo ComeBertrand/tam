@@ -13,6 +13,9 @@ pub enum TaskStatus {
     Run,
     /// Agent alive, waiting for user prompt
     Ready,
+    /// Ready, but not done: work it left in the background gives it another
+    /// turn (`AgentInfo::is_busy`)
+    Busy,
     /// Agent alive, waiting for permission
     Block,
     /// Agent alive, asked the user a question
@@ -31,7 +34,7 @@ impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Run => write!(f, "run"),
-            Self::Ready => write!(f, "ready"),
+            Self::Ready | Self::Busy => write!(f, "ready"),
             Self::Block => write!(f, "block"),
             Self::Question => write!(f, "question"),
             Self::Error => write!(f, "error"),
@@ -50,9 +53,10 @@ impl TaskStatus {
             Self::Error => 1,
             Self::Ready => 2,
             Self::Run => 3,
-            Self::Idle => 4,
-            Self::Stale => 5,
-            Self::Gone => 6,
+            Self::Busy => 4,
+            Self::Idle => 5,
+            Self::Stale => 6,
+            Self::Gone => 7,
         }
     }
 
@@ -69,6 +73,7 @@ impl TaskStatus {
         match self {
             Self::Run => "● run",
             Self::Ready => "◆ ready",
+            Self::Busy => "◈ ready",
             Self::Block => "▲ block",
             Self::Question => "? question",
             Self::Error => "✗ error",
@@ -79,10 +84,10 @@ impl TaskStatus {
     }
 }
 
-/// The status of a running agent in this state.
-pub fn agent_status(state: AgentState) -> TaskStatus {
-    match state {
+pub fn agent_status(agent: &AgentInfo) -> TaskStatus {
+    match agent.state {
         AgentState::Working => TaskStatus::Run,
+        AgentState::Ready if agent.is_busy() => TaskStatus::Busy,
         AgentState::Ready => TaskStatus::Ready,
         AgentState::Blocked => TaskStatus::Block,
         AgentState::Idle => TaskStatus::Idle,
@@ -120,7 +125,7 @@ impl Member {
     /// its worktree in place (unknown health counts as in place).
     fn status(&self, stale: bool) -> TaskStatus {
         if let Some(ref info) = self.agent_info {
-            return agent_status(info.state);
+            return agent_status(info);
         }
         if self.is_unhealthy() {
             return TaskStatus::Gone;

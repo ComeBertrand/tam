@@ -13,6 +13,7 @@ use ratatui::widgets::{Cell, HighlightSpacing, Row as TableRow, Table, TableStat
 use ratatui::Frame;
 use tam_proto::{AgentInfo, AgentState, ShellInfo, Snooze};
 
+use crate::background;
 use crate::chat::{Chat, Closes};
 use crate::task::{Member, Task, TaskStatus};
 use crate::when::{self, Clock};
@@ -668,11 +669,15 @@ fn branch_cell(member: &Member, observation: Option<&Observation>) -> Line<'stat
     Line::from(spans)
 }
 
-/// What an agent waits on, on one line: the permission or question, why
-/// its turn failed or what auto mode refused, the start of its last
-/// message.
+/// What an agent waits on, on one line: the permission or question, what it
+/// is not done with in the background, why its turn failed or what auto mode
+/// refused, the start of its last message.
 fn agent_note(agent: &AgentInfo) -> Line<'static> {
     let dim = Style::new().fg(theme::get().muted);
+    if agent.is_busy() {
+        let left = background::line(agent.detail.background.as_ref(), Clock::system());
+        return Line::styled(one_line(&left.unwrap_or_default()), dim);
+    }
     if let Some((text, color)) = agent_detail_line(agent.state, &agent.detail) {
         return Line::styled(one_line(&text), Style::new().fg(color));
     }

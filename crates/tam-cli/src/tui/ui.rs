@@ -7,6 +7,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use tam_proto::{AgentDetail, AgentState};
 
+use crate::background;
 use crate::chat::{time_left, Closes};
 use crate::config::ScrollMode;
 use crate::task::TaskStatus;
@@ -745,10 +746,18 @@ fn render_pane(
     }
     // Not a request it waits on: its screen shows that one.
     let waiting = |state| matches!(state, AgentState::Blocked | AgentState::Question);
-    if let Some((text, color)) = agent
-        .filter(|a| !waiting(a.state))
-        .and_then(|a| agent_detail_line(a.state, &a.detail))
-    {
+    if let Some((text, color)) = agent.filter(|a| !waiting(a.state)).and_then(|a| {
+        // What it is not done with first; what merely goes on (a server it
+        // started) when there is nothing else to say.
+        let left = background::line(a.detail.background.as_ref(), Clock::system());
+        let left = left.map(|text| (text, t.muted));
+        let detail = agent_detail_line(a.state, &a.detail);
+        if a.is_busy() {
+            left.or(detail)
+        } else {
+            detail.or(left)
+        }
+    }) {
         block = block.title_bottom(Line::styled(format!(" {text} "), Style::new().fg(color)));
     }
     let shown = app.pick();
@@ -2647,6 +2656,65 @@ mod tests {
             s.contains("╰ denied · Bash: rm -rf build (destructive) ─"),
             "{s}"
         );
+    }
+
+    /// Ready, having said `said`; `Run the tests` goes on, and holds the
+    /// end of its turn or not.
+    fn left_in_the_background(busy: bool, said: &str) -> AgentDetail {
+        AgentDetail {
+            last_message: Some(said.into()),
+            background: Some(tam_proto::Background {
+                busy,
+                work: vec![tam_proto::BackgroundWork {
+                    kind: "shell".into(),
+                    summary: "Run the tests".into(),
+                    at: None,
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_agent_with_work_in_the_background_does_not_need_the_user() {
+        let ready = |detail| agent_in("m-1", AgentState::Ready, 60, detail);
+        let app_with = |detail| triage_app(vec![member_info("m-1", "app")], vec![ready(detail)]);
+        let mut app = app_with(left_in_the_background(true, "They run."));
+        let s = screen(&mut app, 110, 30);
+        show("in the background", &s);
+        assert!(s.contains("◈ ready"), "{s}");
+        assert!(!s.contains("needs you"), "{s}");
+        let row = s.lines().find(|l| l.contains("◈ ready")).unwrap();
+        assert!(row.contains("in the background: Run the tests"), "{row}");
+        assert!(s.contains("╰ in the background: Run the tests ─"), "{s}");
+
+        // Its time up, the agent is done: only the border says what goes on.
+        app.update_agent(ready(left_in_the_background(false, "They run.")));
+        let s = screen(&mut app, 110, 30);
+        assert!(s.contains("1 needs you"), "{s}");
+        let row = s.lines().find(|l| l.contains("◆ ready")).unwrap();
+        assert!(row.contains("They run."), "{row}");
+        assert!(s.contains("╰ in the background: Run the tests ─"), "{s}");
+
+        // Less urgent than an agent at work, and than one that needs the user.
+        let members = ["app", "web", "lib"].map(|n| member_info(&format!("m-{n}"), n));
+        let busy = left_in_the_background(true, "");
+        let app = triage_app(
+            members.to_vec(),
+            vec![
+                agent_in("m-app", AgentState::Ready, 60, busy.clone()),
+                agent_in("m-web", AgentState::Working, 60, Default::default()),
+            ],
+        );
+        assert_eq!(app.tasks[0].status(), TaskStatus::Run);
+        let app = triage_app(
+            members.to_vec(),
+            vec![
+                agent_in("m-app", AgentState::Ready, 60, busy),
+                agent_in("m-web", AgentState::Ready, 60, Default::default()),
+            ],
+        );
+        assert_eq!(app.tasks[0].status(), TaskStatus::Ready);
     }
 
     #[test]

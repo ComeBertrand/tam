@@ -18,7 +18,8 @@
 //!   hook), or it timed out;
 //! - its tool ran (`PostToolUse`): the user said yes in the terminal, which
 //!   leaves the hook running;
-//! - a newer request comes, or a turn ends or starts;
+//! - a newer request comes, or a turn ends or starts (the agent's turn ends
+//!   without its subagents': their request stays);
 //! - the agent exits (its hooks outlive it).
 
 use std::collections::HashMap;
@@ -57,6 +58,8 @@ pub struct Delivery {
 /// A request a hook waits on.
 struct Waiting {
     ask: Ask,
+    /// Whether a subagent asks: it goes on once the agent's turn is over.
+    subagent: bool,
     /// Tells this registration from a later one of the same agent.
     token: u64,
     /// The tool's input, as the hook sent it.
@@ -102,6 +105,7 @@ impl Asks {
             agent.to_string(),
             Waiting {
                 ask: ask.clone(),
+                subagent: payload.get("agent_id").is_some_and(Value::is_string),
                 token,
                 input,
                 tx,
@@ -146,7 +150,8 @@ impl Asks {
                     && p.get("tool_input")
                         .is_some_and(|input| same_input(input, &waiting.input))
             }),
-            "PermissionRequest" | "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionStart"
+            "Stop" => !waiting.subagent,
+            "PermissionRequest" | "UserPromptSubmit" | "StopFailure" | "SessionStart"
             | "SessionEnd" => true,
             _ => false,
         }
@@ -732,5 +737,12 @@ mod tests {
         }
         assert!(asks.release("m-1"));
         assert!(!asks.ended_by("m-1", "Stop", None));
+
+        // A subagent's stays when the agent's turn ends.
+        let mut asked = request("Bash", json!({"command": "make"}));
+        asked["agent_id"] = json!("a1");
+        asks.register("m-1", &asked).unwrap();
+        assert!(!asks.ended_by("m-1", "Stop", None));
+        assert!(asks.ended_by("m-1", "UserPromptSubmit", None));
     }
 }

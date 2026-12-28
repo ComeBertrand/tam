@@ -251,7 +251,13 @@ adopt). `tam-cli` depends on all three.
   forwards the hook's JSON input to the daemon (`$TAM_SOCKET`, never starting
   one); `ClaudeProvider::handle_hook` maps it to a state and per-agent
   `AgentDetail`. A working Claude agent silent for 10s falls back to ready
-  (interrupted turns fire no hook).
+  (interrupted turns fire no hook). Its subagents run the same hooks, with
+  their id (`agent_id`), beside it (by default Claude starts them in the
+  background): once its turn is over (`HookData::turn_over`: `Stop`,
+  `StopFailure`, the idle notice) their tools start no other
+  (`HookData::at_rest`), and a request (`HookData::asked_by`: who asked) is
+  over when who asked goes on, a turn starts or fails, never with another's
+  tool call, nor a subagent's with the agent's `Stop`.
 - **pi** — the same daemon, one provider down. pi has no hooks: tam writes
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
@@ -1524,6 +1530,9 @@ cargo test
   a daemon with its own files, tasks and chats on a fake `claude`, the hooks
   played by `Conn`, the notifications sent). It sets the process environment
   once per binary, so those files may hold several tests.
+- Work in the background: `provider.rs` (a subagent's tools after the turn,
+  whose request is pending), the daemon's `background.rs` (a subagent's
+  permission after the turn, answered from a client).
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,

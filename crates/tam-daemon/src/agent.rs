@@ -327,12 +327,13 @@ impl Agent {
     }
 
     /// A client answered the request the agent waited on: it goes on
-    /// working (its next hook tells how). The answer counts as output, so
-    /// the silence fallback leaves it the usual time to show some.
+    /// working (its next hook tells how), or its subagent does when its turn
+    /// is over. The answer counts as output, so the silence fallback leaves
+    /// it the usual time to show some.
     pub fn answered(&mut self) {
         self.hook_data.detail.pending = None;
         self.hook_data.detail.ask = None;
-        self.set_state(AgentState::Working);
+        self.set_state(self.hook_data.at_rest().unwrap_or(AgentState::Working));
         self.pty.mark_output();
     }
 }

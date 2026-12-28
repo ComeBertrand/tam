@@ -246,6 +246,25 @@ impl World {
             .await;
     }
 
+    /// An agent's (or its subagent's) `PermissionRequest` hook, waiting for
+    /// its answer as `tam hook-notify` does; [`Conn::response`] reads it.
+    pub async fn permission(&self, agent: &str, extra: Value) -> Conn {
+        let event = "PermissionRequest";
+        let mut hook = self.conn().await;
+        hook.hook(agent, event, extra.clone()).await;
+        let mut payload = json!({ "hook_event_name": event, "session_id": SESSION });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        hook.write(&Request::WaitAnswer {
+            agent_id: agent.into(),
+            payload,
+        })
+        .await;
+        hook
+    }
+
     /// Make a chat on repository `repo` and start its agent.
     pub async fn chat(&self, conn: &mut Conn, repo: &Path, name: &str) -> ChatInfo {
         let chat = conn

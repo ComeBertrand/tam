@@ -611,6 +611,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: None,
+            snooze: None,
         };
         let doc = serde_json::to_value(schema::Outcomes::new(&task, &[o], None)).unwrap();
         assert_eq!(doc["members"][0]["response"], "done");

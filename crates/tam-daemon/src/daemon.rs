@@ -31,6 +31,8 @@ use crate::sessions;
 use crate::shell::{self, Place, Shell};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
+mod snooze;
+
 pub struct Daemon {
     socket_path: PathBuf,
     ledger_path: PathBuf,
@@ -249,6 +251,8 @@ impl Daemon {
             activity: activity.clone(),
         }));
 
+        // Snoozes that ended while no daemon ran, before a client sees them.
+        state.lock().await.wake_due();
         // Chats past their time are closed before any client sees them.
         let mut autoclean = self.autoclean.clone();
         clean_chats(&state, &mut autoclean).await;
@@ -410,6 +414,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
         state.reap_exited();
         // What runs in the shells, and where they are.
         state.watch_shells();
+        state.wake_due();
 
         // Check for state changes
         let changes: Vec<(String, AgentState, AgentState, Duration)> = state
@@ -426,7 +431,9 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
             let Some(info) = state.agent_info(&id) else {
                 continue;
             };
-            let notified = notify_config.as_ref().is_some_and(|cfg| {
+            // Not about what the user put aside.
+            let heard = notify_config.as_ref().filter(|_| !state.is_snoozed(&id));
+            let notified = heard.is_some_and(|cfg| {
                 // A member's task, a chat's label.
                 let name = match state.ledger.chat(&id) {
                     Some(chat) => chat.label(),
@@ -568,6 +575,10 @@ impl DaemonState {
             .collect();
         for (id, exit_code) in exited {
             info!(id = %id, exit_code = %exit_code, "agent exited");
+            // By itself: nobody stopped it.
+            if exit_code != 0 {
+                self.wake_agent(&id, "crash");
+            }
             if let Some(agent) = self.agents.remove(&id) {
                 self.agent_gone(&id, &agent, exit_code);
             }
@@ -1376,6 +1387,8 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         }
         Request::CloseShell { id } => handle_close_shell(state, &id).await,
         Request::RenameShell { id, name } => handle_rename_shell(state, &id, name.as_deref()).await,
+        Request::Snooze { target, until } => snooze::handle_snooze(state, &target, until).await,
+        Request::Wake { target } => snooze::handle_wake(state, &target).await,
     }
 }
 
@@ -1762,8 +1775,15 @@ async fn handle_hook_event(
     info!(id = %agent_id, event = %event, result = ?result, "hook event");
     // Out of a wait on the user (a permission, a question): answered.
     let answered = autoclean::waits_on_user(was) && agent.current_state() != was;
+    let detail = agent.info(agent_id).detail;
+    let need = snooze::newly_needs(
+        result,
+        was,
+        before.pending.as_ref(),
+        detail.pending.as_ref(),
+    );
 
-    let changed = agent.info(agent_id).detail != before;
+    let changed = detail != before;
     // Reported with the hook (pi's), not read by the context monitor.
     let context = agent
         .context_percent()
@@ -1791,6 +1811,9 @@ async fn handle_hook_event(
     }
     if answered {
         state.user_answered(agent_id);
+    }
+    if let Some(need) = need {
+        state.wake_for(agent_id, need);
     }
     // After a merge or split: what changed, and its task now.
     if let Some(context) = state.take_peer_note(agent_id, event, payload) {
@@ -2977,6 +3000,7 @@ async fn handle_inbox_hook(
                 // again if it takes it twice), nor the agent's own work coming
                 // back (a background task, a wake-up).
                 state.inbox.reset_chain(&member);
+                state.wake_agent(agent_id, "prompt");
                 if state.ledger.is_chat(&member) {
                     state.chat_turn(&member);
                 }
@@ -4274,8 +4298,9 @@ async fn handle_chat_history(
 
 impl DaemonState {
     /// The user answered what agent `agent_id` waited on (a permission, a
-    /// question): for a chat's agent, a turn.
+    /// question): its task or chat wakes if snoozed, and a chat has a turn.
     fn user_answered(&mut self, agent_id: &str) {
+        self.wake_agent(agent_id, "answer");
         let chat = self.agents.get(agent_id).and_then(Agent::owner);
         if let Some(chat) = chat.filter(|id| self.ledger.is_chat(id)) {
             let chat = chat.to_string();

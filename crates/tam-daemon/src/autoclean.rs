@@ -1,8 +1,9 @@
 //! Autoclean (#65): a chat is closed by itself after days without a turn
 //! (`[chat] autoclean` in the config, 3 days by default; `0` or `false`
-//! turns it off). Its clock starts again at each turn (a prompt the user
-//! typed, or an answer to what its agent waited on), when it is un-kept,
-//! and starts at its creation. A kept chat is never closed.
+//! turns it off). Its clock starts at its creation, and again at each turn
+//! (a prompt the user typed, or an answer to what its agent waited on), when
+//! it is un-kept and when it wakes from a snooze. A kept or snoozed chat is
+//! never closed.
 //!
 //! The daemon looks for chats past their time at start (no agent runs then)
 //! and every [`INTERVAL`], and closes them as `CloseChat` does, if their

@@ -26,6 +26,7 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `ask.open`, `ask.end` | the daemon | a permission request, plan or question an agent waits on, and how it ended: answered from the dashboard (`answer`: `allow`, `deny`, …), by a hook event (its tool ran: you said yes in the terminal), its hook gone (no in the terminal, or its timeout), the agent gone; `ms` it waited |
 | `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered |
 | `chat.autoclean` | the daemon | a chat closed for want of turns |
+| `snooze.end` | the daemon | a task or chat back in the list: `why` (`time`, `question`, `permission`, `failure`, `crash`, `prompt`, `answer`, `by_hand`), `slept_s` |
 | `shell.exit` | the daemon | a shell that ended by itself |
 | `daemon.warn`, `daemon.error` | the daemon | its warnings and errors, as it words them |
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Protocol version. Increment on any breaking wire format change.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// What an agent is doing right now.
 /// Agents that exit (successfully or with error) are cleaned up immediately —
@@ -224,6 +224,25 @@ pub struct TaskInfo {
     /// Unix timestamp (seconds) of the latest task or run event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<u64>,
+    /// Out of the list for a time; `None`: awake. Boxed: keeps `Response`
+    /// small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<Box<Snooze>>,
+}
+
+/// A task or a chat the user put out of the list for a time
+/// (`Request::Snooze`): not counted as needing them, and no notification
+/// about its agents, which keep running. It wakes when its time is up, when
+/// one of its agents asks something new, fails or crashes, when the user
+/// types a prompt or an answer to one, when a member is added to the task (or
+/// an awake task merged into it), or by hand (`Request::Wake`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snooze {
+    /// Unix timestamp (seconds) of when it was snoozed.
+    pub at: u64,
+    /// Unix timestamp (seconds) of when it wakes by itself; `None`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 impl TaskInfo {
@@ -347,9 +366,10 @@ pub struct ChatInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_at: Option<u64>,
     /// Unix timestamp (seconds) from which autoclean closes it, as soon as
-    /// its agent is not running or at the prompt with nobody attached or
-    /// typing (`[chat] autoclean` after its last turn, answer, un-keep or
-    /// creation). `None`: kept, or autoclean is off.
+    /// its agent is not running, or is done and at the prompt with nobody
+    /// attached or typing (`[chat] autoclean` after its last turn, answer,
+    /// un-keep, wake-up from a snooze or creation). `None`: kept, snoozed, or
+    /// autoclean is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes_at: Option<u64>,
     /// Number of agent runs started for it.
@@ -366,6 +386,11 @@ pub struct ChatInfo {
     /// line, 200 characters at most).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt: Option<String>,
+    /// Out of the list for a time; `None`: awake. Autoclean leaves it alone
+    /// meanwhile (`closes_at` is `None`), and its time starts again when it
+    /// wakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<Box<Snooze>>,
 }
 
 impl ChatInfo {
@@ -1041,6 +1066,24 @@ pub enum Request {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+    },
+    /// Put a task or a chat out of the list for a time (see `Snooze`), or
+    /// change when it wakes. Replies `Task` or `Chat`; pushes `TaskUpdated`
+    /// or `ChatUpdated`.
+    Snooze {
+        /// A task's name, or a chat's id or name. Never one member of a
+        /// task that has others.
+        target: String,
+        /// Unix timestamp (seconds) of when it wakes by itself, to come;
+        /// `None`: never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+    },
+    /// Bring a snoozed task or chat back to the list (nothing changes for
+    /// one that is awake). Replies as `Snooze`.
+    Wake {
+        /// As `Snooze` takes it.
+        target: String,
     },
 }
 
@@ -1856,6 +1899,7 @@ mod tests {
             created_at: 100,
             run_count: 2,
             last_activity: Some(200),
+            snooze: None,
         }
     }
 
@@ -2793,6 +2837,7 @@ mod tests {
             run_count: 0,
             title: None,
             last_prompt: None,
+            snooze: None,
         }
     }
 

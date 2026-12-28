@@ -280,6 +280,7 @@ mod tests {
             created_at: now_secs(),
             run_count: 3,
             last_activity: Some(now_secs()),
+            snooze: None,
         }
     }
 

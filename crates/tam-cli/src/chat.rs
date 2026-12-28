@@ -447,6 +447,7 @@ mod tests {
             title: None,
             last_prompt: None,
             closes_at: None,
+            snooze: None,
         }
     }
 
@@ -500,6 +501,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: None,
+            snooze: None,
         };
         let doc = serde_json::to_value(schema::Outcomes::new(
             &task,

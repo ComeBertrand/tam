@@ -386,6 +386,7 @@ mod tests {
                 created_at: 0,
                 run_count: 1,
                 last_activity: None,
+                snooze: None,
             },
             &[agent(AgentState::Ready, detail)],
         );

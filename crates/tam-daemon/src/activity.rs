@@ -675,6 +675,15 @@ pub fn describe(request: &Request) -> Described {
         Request::RenameShell { id, name } => {
             ("rename_shell", false, json!({ "id": id, "name": name }))
         }
+        Request::Snooze { target, until } => (
+            "snooze",
+            false,
+            json!({
+                "target": target,
+                "for_s": until.map(|at| at.saturating_sub(crate::ledger::now())),
+            }),
+        ),
+        Request::Wake { target } => ("wake", false, json!({ "target": target })),
     };
     let fields = match fields {
         Value::Object(map) => map,

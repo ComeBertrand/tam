@@ -42,7 +42,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tam_proto::{
     AgentResponse, ChatInfo, Event, MemberHealth, MemberInfo, MessageInfo, NewMember, RunInfo,
-    TaskInfo,
+    Snooze, TaskInfo,
 };
 
 /// A single event recorded in the ledger.
@@ -196,6 +196,30 @@ pub enum LedgerEvent {
         chat: String,
         timestamp: u64,
     },
+    /// The task left the list until `until` (`None`: until something wakes
+    /// it). Only the latest is kept, and none once it woke.
+    TaskSnoozed {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        timestamp: u64,
+    },
+    TaskWoken {
+        task: String,
+        timestamp: u64,
+    },
+    /// As `TaskSnoozed`, for a chat.
+    ChatSnoozed {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        timestamp: u64,
+    },
+    /// Only the latest is kept: the chat's autoclean clock starts again then.
+    ChatWoken {
+        chat: String,
+        timestamp: u64,
+    },
 }
 
 /// Ledger lines written before tasks had members (tam <= 0.3.6): a task had
@@ -267,6 +291,7 @@ struct TaskRecord {
     members: Vec<String>,
     /// Task-level events, kept for compaction, tagged with their order.
     events: Vec<(usize, LedgerEvent)>,
+    snooze: Option<Snooze>,
 }
 
 /// An active member folded from its events.
@@ -319,6 +344,10 @@ struct ChatRecord {
     last_turn_at: Option<u64>,
     /// When it was last un-kept: its autoclean clock starts again then.
     unkept_at: Option<u64>,
+    snooze: Option<Snooze>,
+    /// When it last woke from a snooze: its autoclean clock starts again
+    /// then too.
+    woken_at: Option<u64>,
     /// Order of its `ChatCreated`: chats are listed in creation order.
     order: usize,
     history: History,
@@ -1033,6 +1062,7 @@ impl State {
                         created_at,
                         members: Vec::new(),
                         events: vec![(seq, event)],
+                        snooze: None,
                     },
                 );
             }
@@ -1219,6 +1249,8 @@ impl State {
                     keep: false,
                     last_turn_at: None,
                     unkept_at: None,
+                    snooze: None,
+                    woken_at: None,
                     order: seq,
                     history: History::default(),
                 };
@@ -1261,6 +1293,58 @@ impl State {
                 // Kept nowhere: compaction drops the chat's events with it.
                 self.chats.remove(chat);
                 self.chat_sessions.remove(chat);
+            }
+            LedgerEvent::TaskSnoozed {
+                task,
+                until,
+                timestamp,
+            } => {
+                let Some(record) = self.tasks.get_mut(task) else {
+                    return;
+                };
+                record.snooze = Some(Snooze {
+                    at: *timestamp,
+                    until: *until,
+                });
+                record
+                    .events
+                    .retain(|(_, e)| !matches!(e, LedgerEvent::TaskSnoozed { .. }));
+                record.events.push((seq, event));
+            }
+            LedgerEvent::TaskWoken { task, .. } => {
+                // Nothing to keep: a task is awake by default.
+                if let Some(record) = self.tasks.get_mut(task) {
+                    record.snooze = None;
+                    record
+                        .events
+                        .retain(|(_, e)| !matches!(e, LedgerEvent::TaskSnoozed { .. }));
+                }
+            }
+            LedgerEvent::ChatSnoozed {
+                chat,
+                until,
+                timestamp,
+            } => {
+                let Some(record) = self.chats.get_mut(chat) else {
+                    return;
+                };
+                record.snooze = Some(Snooze {
+                    at: *timestamp,
+                    until: *until,
+                });
+                record.history.replace(seq, event);
+            }
+            LedgerEvent::ChatWoken { chat, timestamp } => {
+                let Some(record) = self.chats.get_mut(chat) else {
+                    return;
+                };
+                record.snooze = None;
+                record.woken_at = Some(*timestamp);
+                record
+                    .history
+                    .events
+                    .retain(|(_, e)| !matches!(e, LedgerEvent::ChatSnoozed { .. }));
+                record.history.replace(seq, event);
             }
         }
     }
@@ -1326,15 +1410,19 @@ impl State {
             run_count: chat.history.runs.len(),
             title: claude.title,
             last_prompt: claude.last_prompt,
+            snooze: chat.snooze.map(Box::new),
         }
     }
 
     /// When autoclean closes the chat: `chat_limit` after its latest turn,
-    /// un-keep or creation (also for one made from an existing session:
-    /// its clock starts in tam). `None` when it is kept or autoclean off.
+    /// un-keep, wake-up or creation (also for one made from an existing
+    /// session: its clock starts in tam). `None` when it is kept or snoozed,
+    /// or autoclean off.
     fn closes_at(&self, chat: &ChatRecord) -> Option<u64> {
-        let limit = self.chat_limit.filter(|_| !chat.keep)?;
-        let since = [chat.last_turn_at, chat.unkept_at]
+        let limit = self
+            .chat_limit
+            .filter(|_| !chat.keep && chat.snooze.is_none())?;
+        let since = [chat.last_turn_at, chat.unkept_at, chat.woken_at]
             .into_iter()
             .flatten()
             .fold(chat.created_at, u64::max);
@@ -1383,6 +1471,7 @@ impl State {
             created_at: task.created_at,
             run_count,
             last_activity: Some(last_activity),
+            snooze: task.snooze.map(Box::new),
         }
     }
 
@@ -1471,7 +1560,14 @@ impl Ledger {
         if members.is_empty() {
             bail!("no member to add to task '{}'", task);
         }
-        let events = self.member_events(task, members, now())?;
+        let mut events = self.member_events(task, members, now())?;
+        // There is something to do in it now.
+        if self.snoozed(&Entry::Task(task.into())).is_some() {
+            events.push(LedgerEvent::TaskWoken {
+                task: task.into(),
+                timestamp: now(),
+            });
+        }
         self.append_all(events)?;
         Ok(self.task(task).expect("task exists"))
     }
@@ -1794,6 +1890,102 @@ impl Ledger {
     }
 }
 
+/// What the list shows, and a snooze covers: a task (its name), or a chat
+/// (its id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Task(String),
+    Chat(String),
+}
+
+/// Snoozes: tasks and chats out of the list for a time (`tam snooze`).
+impl Ledger {
+    /// The task of a member, or the chat, with this id.
+    pub fn entry_of(&self, id: &str) -> Option<Entry> {
+        match self.member_task(id) {
+            Some(task) => Some(Entry::Task(task.to_string())),
+            None => self.is_chat(id).then(|| Entry::Chat(id.to_string())),
+        }
+    }
+
+    /// The entry's snooze; `None` when it is awake (or gone).
+    pub fn snoozed(&self, entry: &Entry) -> Option<Snooze> {
+        match entry {
+            Entry::Task(name) => self.state.tasks.get(name)?.snooze,
+            Entry::Chat(id) => self.state.chats.get(id)?.snooze,
+        }
+    }
+
+    /// Put an entry out of the list until `until` (`None`: until something
+    /// wakes it), or change when it wakes.
+    pub fn snooze(&mut self, entry: &Entry, until: Option<u64>) -> Result<()> {
+        let timestamp = now();
+        let event = match entry {
+            Entry::Task(name) => {
+                self.require(name)?;
+                LedgerEvent::TaskSnoozed {
+                    task: name.clone(),
+                    until,
+                    timestamp,
+                }
+            }
+            Entry::Chat(id) => {
+                self.require_chat(id)?;
+                LedgerEvent::ChatSnoozed {
+                    chat: id.clone(),
+                    until,
+                    timestamp,
+                }
+            }
+        };
+        self.append(event)
+    }
+
+    /// Bring an entry back to the list. Returns the snooze that ends;
+    /// `None` when it was awake.
+    pub fn wake(&mut self, entry: &Entry) -> Result<Option<Snooze>> {
+        let Some(snooze) = self.snoozed(entry) else {
+            return Ok(None);
+        };
+        let timestamp = now();
+        self.append(match entry {
+            Entry::Task(name) => LedgerEvent::TaskWoken {
+                task: name.clone(),
+                timestamp,
+            },
+            Entry::Chat(id) => LedgerEvent::ChatWoken {
+                chat: id.clone(),
+                timestamp,
+            },
+        })?;
+        Ok(Some(snooze))
+    }
+
+    /// The entries whose snooze ends by `now`.
+    pub fn snoozes_over(&self, now: u64) -> Vec<Entry> {
+        let over = |snooze: Option<Snooze>| snooze?.until.filter(|at| *at <= now);
+        let tasks = self.state.tasks.values();
+        let chats = self.state.chats.values();
+        tasks
+            .filter(|t| over(t.snooze).is_some())
+            .map(|t| Entry::Task(t.name.clone()))
+            .chain(
+                chats
+                    .filter(|c| over(c.snooze).is_some())
+                    .map(|c| Entry::Chat(c.id.clone())),
+            )
+            .collect()
+    }
+
+    /// The event telling clients an entry changed (`None`: it is gone).
+    pub fn entry_updated(&self, entry: &Entry) -> Option<Event> {
+        match entry {
+            Entry::Task(name) => self.task(name).map(|task| Event::TaskUpdated { task }),
+            Entry::Chat(id) => self.chat(id).map(|chat| Event::ChatUpdated { chat }),
+        }
+    }
+}
+
 /// Tasks' briefs: what their members work from.
 impl Ledger {
     /// The task's brief: the reference the user gave, `None` for the local
@@ -1865,8 +2057,33 @@ impl Ledger {
                 timestamp,
             });
         }
+        events.extend(self.merged_snooze(into, from, timestamp));
         self.append_all(events)?;
         Ok(self.task(into).expect("task exists"))
+    }
+
+    /// What merging tasks `from` into `into` does to its snooze: it stays
+    /// out of the list only when all of them were, until the first of them
+    /// would have woken.
+    fn merged_snooze(&self, into: &str, from: &[String], timestamp: u64) -> Option<LedgerEvent> {
+        let snooze = |task: &str| self.snoozed(&Entry::Task(task.into()));
+        let current = snooze(into)?;
+        let Some(others) = from.iter().map(|t| snooze(t)).collect::<Option<Vec<_>>>() else {
+            return Some(LedgerEvent::TaskWoken {
+                task: into.into(),
+                timestamp,
+            });
+        };
+        let until = others
+            .iter()
+            .chain([&current])
+            .filter_map(|snooze| snooze.until)
+            .min();
+        (until != current.until).then(|| LedgerEvent::TaskSnoozed {
+            task: into.into(),
+            until,
+            timestamp,
+        })
     }
 
     /// Move a member out of its task into a new task `name`. Refused for a
@@ -4258,5 +4475,110 @@ mod tests {
         );
         assert_eq!(ledger.pending_messages("m-00000001").len(), 1);
         assert!(ledger.chats().is_empty());
+    }
+
+    #[test]
+    fn snoozes_are_folded_and_only_the_current_ones_kept() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let (task, chat);
+        {
+            let mut ledger = open(&tmp);
+            create(&mut ledger, "fix", "/w/app--fix");
+            create(&mut ledger, "other", "/w/app--other");
+            task = Entry::Task("fix".into());
+            let id = ledger
+                .create_chat(Path::new("/src/app"), "claude", None, None)
+                .unwrap()
+                .id;
+            chat = Entry::Chat(id);
+            for entry in [&task, &chat] {
+                assert_eq!(ledger.snoozed(entry), None);
+                assert_eq!(ledger.wake(entry).unwrap(), None, "awake already");
+                ledger.snooze(entry, Some(50)).unwrap();
+                ledger.snooze(entry, None).unwrap();
+                assert_eq!(ledger.snoozed(entry).unwrap().until, None);
+                ledger.snooze(entry, Some(90)).unwrap();
+            }
+            let other = Entry::Task("other".into());
+            ledger.snooze(&other, None).unwrap();
+            assert!(ledger.wake(&other).unwrap().is_some());
+            assert!(ledger.snooze(&Entry::Task("nope".into()), None).is_err());
+            assert!(ledger.snooze(&Entry::Chat("c-0".into()), None).is_err());
+            assert_eq!(ledger.snoozes_over(89), []);
+            assert_eq!(ledger.snoozes_over(90), [task.clone(), chat.clone()]);
+        }
+        // Compacted at the first open, the same after the next.
+        for _ in 0..2 {
+            let ledger = open(&tmp);
+            assert_eq!(ledger.snoozed(&task).unwrap().until, Some(90));
+            assert_eq!(ledger.task("fix").unwrap().snooze.unwrap().until, Some(90));
+            assert_eq!(ledger.snoozed(&chat).unwrap().until, Some(90));
+            assert_eq!(ledger.task("other").unwrap().snooze, None);
+        }
+        let count = |kind: &str| event_types(&path).iter().filter(|t| *t == kind).count();
+        assert_eq!(count("task_snoozed"), 1);
+        assert_eq!(count("task_woken"), 0);
+        assert_eq!(count("chat_snoozed"), 1);
+
+        // Woken, a chat keeps when: its autoclean clock started again.
+        let mut ledger = open(&tmp);
+        ledger.set_chat_limit(Some(Duration::from_secs(1000)));
+        let Entry::Chat(id) = &chat else { panic!() };
+        assert_eq!(ledger.chat(id).unwrap().closes_at, None);
+        ledger.wake(&chat).unwrap();
+        drop(ledger);
+        assert_eq!(count("chat_snoozed"), 3 - 2, "until it is compacted");
+        let mut ledger = open(&tmp);
+        ledger.set_chat_limit(Some(Duration::from_secs(1000)));
+        assert!(ledger.chat(id).unwrap().closes_at.unwrap() + 5 >= now() + 1000);
+        assert_eq!((count("chat_snoozed"), count("chat_woken")), (0, 1));
+    }
+
+    #[test]
+    fn a_merged_task_stays_snoozed_only_if_all_its_parts_were() {
+        // (into, from): the snoozes before; the one after.
+        let until = |at: u64| Some(Some(at));
+        for (into, from, after) in [
+            (until(50), [until(40), until(60)], until(40)),
+            (until(50), [until(60), Some(None)], until(50)),
+            (Some(None), [Some(None), until(60)], until(60)),
+            (Some(None), [Some(None), Some(None)], Some(None)),
+            (until(50), [None, until(60)], None),
+            (None, [until(50), until(60)], None),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut ledger = open(&tmp);
+            for (name, snooze) in [("into", into), ("a", from[0]), ("b", from[1])] {
+                create(&mut ledger, name, &format!("/w/{name}"));
+                if let Some(until) = snooze {
+                    ledger.snooze(&Entry::Task(name.into()), until).unwrap();
+                }
+            }
+            ledger
+                .merge_tasks("into", &["a".to_string(), "b".to_string()])
+                .unwrap();
+            let snooze = |ledger: &Ledger| ledger.task("into").unwrap().snooze.map(|s| s.until);
+            assert_eq!(snooze(&ledger), after, "{into:?} {from:?}");
+            drop(ledger);
+            assert_eq!(snooze(&open(&tmp)), after, "{into:?} {from:?}, reloaded");
+        }
+    }
+
+    #[test]
+    fn a_member_joining_or_split_off_is_awake() {
+        let tmp = TempDir::new().unwrap();
+        let mut ledger = open(&tmp);
+        create(&mut ledger, "fix", "/w/app--fix");
+        let fix = Entry::Task("fix".into());
+        ledger.snooze(&fix, None).unwrap();
+        let task = ledger
+            .add_member("fix", &new_member("web", "fix", "/w/web--fix"))
+            .unwrap();
+        assert_eq!(task.snooze, None, "something to do in it");
+        ledger.snooze(&fix, None).unwrap();
+        let split = ledger.split_member(&task.members[1].id, "web").unwrap();
+        assert_eq!(split.snooze, None);
+        assert!(ledger.snoozed(&fix).is_some());
     }
 }

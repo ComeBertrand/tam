@@ -2238,6 +2238,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: Some(crate::task::now()),
+            snooze: None,
         };
         let mut app = App::new();
         app.set_tasks(vec![Task::from_info(info, &agents)]);
@@ -2897,6 +2898,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: Some(crate::task::now() - idle_for),
+            snooze: None,
         }
     }
 
@@ -3394,6 +3396,7 @@ mod tests {
             run_count: 1,
             title: title.map(str::to_string),
             last_prompt: None,
+            snooze: None,
         }
     }
 

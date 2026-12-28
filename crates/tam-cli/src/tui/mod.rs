@@ -3281,6 +3281,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         let mut app = App::new();
         app.set_tasks(vec![Task::from_info(info, &[])]);
@@ -3359,6 +3360,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         let mut web = info.members[0].clone();
         web.id = "m-2".into();
@@ -4001,6 +4003,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         let agents: Vec<tam_proto::AgentInfo> = agents
             .iter()
@@ -4350,6 +4353,7 @@ mod tests {
             run_count: 1,
             title: Some(title.into()),
             last_prompt: None,
+            snooze: None,
         }
     }
 
@@ -5084,6 +5088,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         app.update_task_info(info);
         assert!(app.detail_stale());

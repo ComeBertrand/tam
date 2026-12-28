@@ -1215,8 +1215,8 @@ adopt). `tam-cli` depends on all three.
   `true` 3; a config or value that cannot be read: off, warned in the
   daemon's log, so a typo never starts closing chats). Elapsed time from
   the latest of its creation (also for one made from an existing session),
-  its last `ChatTurn` and its last un-keep (`ChatRecord::unkept_at`, from
-  the `ChatKept` compaction keeps). A `ChatTurn` is also recorded when the
+  its last `ChatTurn`, its last un-keep (`ChatRecord::unkept_at`, from
+  the `ChatKept` compaction keeps) and its last wake from a snooze. A `ChatTurn` is also recorded when the
   user answers what a chat's agent waited on (`DaemonState::user_answered`:
   a hook takes it out of `blocked`/`question`, or `Answer`): only the user
   ends that. A kept chat is exempt; starting its agent is no turn.
@@ -1233,6 +1233,29 @@ adopt). `tam-cli` depends on all three.
   prompt; `None`: kept or off), computed in `State::chat_info` from the
   limit the daemon gives the ledger (`Ledger::set_chat_limit`, in memory; a
   change pushes `ChatUpdated` for every chat): #67's last day and time left.
+- **Snoozes (#114)** — a task or a chat out of the list for a time, a whole
+  one, never one member: `TaskInfo::snooze`/`ChatInfo::snooze` (`Snooze { at,
+  until }`, `None` awake). Ledger events `TaskSnoozed`/`TaskWoken` and
+  `ChatSnoozed`/`ChatWoken`, by `ledger::Entry` (a task's name or a chat's id;
+  `Ledger::{snooze, wake, snoozed, snoozes_over}`), the latest snooze kept, a
+  task's wake keeping nothing, a chat's its time (`woken_at`). Requests
+  `Snooze { target, until }` and `Wake` (`daemon/snooze.rs`, a child module of
+  `daemon.rs`, as what #114 adds): a task's name, a chat's id or name, or the
+  member of a task of one; protocol 7. What ends one is the daemon's
+  (`DaemonState::wake`, which pushes `TaskUpdated`/`ChatUpdated`): its time
+  (`wake_due`, every second, and at start before `clean_chats`), what an
+  agent newly needs the user for (`snooze::newly_needs`, told from the hook in
+  `handle_hook_event`, never from the states the monitor samples: two
+  questions within a second are two, and one Claude reports twice, by
+  `PreToolUse` then `PermissionRequest`, is one), a crash (an exit by itself
+  with a code other than 0: `reap_exited`), a prompt or an answer the user
+  types. Not a turn that ends, a message, someone looking. No notification
+  about a snoozed one's agents (the wake comes before the monitor's look, so
+  what woke it does notify; its time being up notifies of nothing). A member
+  joining wakes the task; a merge keeps the target snoozed only if every
+  task merged was, until the earliest end; a task split off is awake.
+  Autoclean leaves a snoozed chat (`closes_at` `None`), whose time starts
+  again when it wakes.
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
   owns, in a task member's worktree, a repository's main checkout or any
   directory (`tam-daemon/src/shell.rs`, handlers at the end of
@@ -1471,6 +1494,14 @@ cargo test
   (`a_viewer_that_missed_output…`: one that reads nothing while the agent
   draws once, then floods), `terminal.rs` (`redraw`: what the viewer was left
   in undone, its scrollback and the status bar kept).
+- `tests/common/mod.rs` in the daemon: what the tests of #114 share (`World`:
+  a daemon with its own files, tasks and chats on a fake `claude`, the hooks
+  played by `Conn`, the notifications sent). It sets the process environment
+  once per binary, so those files may hold several tests.
+- Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
+  autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
+  `snooze.rs` (what ends one and what does not, no notification meanwhile,
+  its time up, also while the daemon is down, refusals).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

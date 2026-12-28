@@ -242,6 +242,7 @@ mod tests {
             created_at,
             run_count: 0,
             last_activity: None,
+            snooze: None,
         }
     }
 

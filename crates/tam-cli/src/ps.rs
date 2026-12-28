@@ -256,6 +256,7 @@ mod tests {
             created_at: 0,
             run_count: runs,
             last_activity: Some(crate::task::now() - 300),
+            snooze: None,
         };
         Task::from_info(info, agents)
     }
@@ -466,6 +467,7 @@ mod tests {
             title: None,
             last_prompt: None,
             closes_at: None,
+            snooze: None,
         };
         Chat::new(info, agents)
     }

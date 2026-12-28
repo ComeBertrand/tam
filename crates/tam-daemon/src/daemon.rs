@@ -21,7 +21,7 @@ use crate::activity::{self, Activity, ConnStats};
 use crate::agent::Agent;
 use crate::answer::{self, Delivery};
 use crate::autoclean;
-use crate::inbox::{self, Handover, Inbox, ReplyOutcome};
+use crate::inbox::{self, Handover, Inbox, PromptOrigin, ReplyOutcome};
 use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
 use crate::provider;
@@ -2963,15 +2963,19 @@ async fn handle_inbox_hook(
         "UserPromptSubmit" => {
             let prompt = field("prompt");
             let ids = inbox::ids_in(prompt, state.inbox.in_flight(&member));
+            let origin = state
+                .agents
+                .get(agent_id)
+                .map(|agent| inbox::prompt_origin(prompt, agent.scheduled_prompts()));
             if !ids.is_empty() {
                 state.inbox.land(&member, &ids);
                 for id in &ids {
                     state.record_delivery(id, true);
                 }
-            } else if inbox::is_user_prompt(prompt) && !inbox::is_delivery(prompt) {
-                // A delivery whose messages are no longer in flight (pi
-                // reports the messages it was handed as they are steered
-                // in, a second time if pi takes one twice) is no turn.
+            } else if origin == Some(PromptOrigin::User) {
+                // Not a delivery no longer in flight (pi reports a message
+                // again if it takes it twice), nor the agent's own work coming
+                // back (a background task, a wake-up).
                 state.inbox.reset_chain(&member);
                 if state.ledger.is_chat(&member) {
                     state.chat_turn(&member);

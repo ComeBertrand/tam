@@ -39,6 +39,9 @@ pub struct HookData {
     /// The agent was started with a prompt that has not started its turn
     /// yet: a session that starts meanwhile is not at its prompt.
     pub prompt_pending: bool,
+    /// The prompts of the wake-ups scheduled in the agent's session when its
+    /// last turn ended (see `inbox::prompt_origin`).
+    pub scheduled: Vec<String>,
     /// How full the context is, as the last hook that said reported it,
     /// for the agent to keep (pi's extension; Claude's is read from its
     /// transcript).
@@ -429,7 +432,14 @@ fn turn_started(data: &mut HookData) {
 fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData) -> HookResult {
     let tool = str_field(p, "tool_name");
     let state = match event {
-        "SessionStart" | "SessionEnd" => None,
+        "SessionStart" => {
+            // Another session has none of this one's wake-ups.
+            if str_field(p, "source") != Some("compact") {
+                data.scheduled.clear();
+            }
+            None
+        }
+        "SessionEnd" => None,
         "UserPromptSubmit" => {
             turn_started(data);
             Some(AgentState::Working)
@@ -487,6 +497,7 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
                 text: truncate(m, MAX_RESPONSE_LEN),
                 at: crate::ledger::now(),
             });
+            data.scheduled = scheduled_prompts(p);
             Some(AgentState::Ready)
         }
         "StopFailure" => {
@@ -502,6 +513,17 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
         _ => return HookResult::Unknown,
     };
     HookResult::Handled { state }
+}
+
+/// The prompts of the wake-ups a `Stop` says are scheduled in the session
+/// (`session_crons`: `ScheduleWakeup`, `CronCreate`, `/loop`).
+fn scheduled_prompts(p: &Value) -> Vec<String> {
+    p.get("session_crons")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|cron| str_field(cron, "prompt").map(str::to_string))
+        .collect()
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

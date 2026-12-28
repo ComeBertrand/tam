@@ -372,15 +372,32 @@ async fn a_chats_claude_agent() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(told.lines().next(), Some(line.as_str()), "{told}");
-    // A background notification is no turn of the user's.
+    // Its own work coming back is no turn of the user's: a background task
+    // that ended, a subagent's report, a wake-up its last turn left
+    // scheduled.
+    let crons = json!([{ "id": "3eeea2ae", "schedule": "43 22 * * *", "recurring": false,
+        "prompt": "check the deploy", "loop": true, "next_fire_at": 1_798_494_180_000_u64 }]);
+    for own in [
+        "<task-notification>build done</task-notification>",
+        "<agent-message from=\"a1b2c3\">\nno flaky test left\n</agent-message>",
+        "check the deploy",
+    ] {
+        conn.hook(&id, "UserPromptSubmit", json!({ "prompt": own }))
+            .await;
+        conn.hook(&id, "Stop", json!({ "session_crons": crons }))
+            .await;
+        assert_eq!(turns_recorded(&ledger), 1, "{own}");
+    }
+    // The wake-up is gone: the same words are the user's.
+    conn.hook(&id, "Stop", json!({ "session_crons": [] })).await;
     conn.hook(
         &id,
         "UserPromptSubmit",
-        json!({ "prompt": "<task-notification>build done</task-notification>" }),
+        json!({ "prompt": "check the deploy" }),
     )
     .await;
     conn.hook(&id, "Stop", json!({})).await;
-    assert_eq!(turns_recorded(&ledger), 1);
+    assert_eq!(turns_recorded(&ledger), 2);
 
     // A message reaches it through its inbox hook; the prompt that shows
     // it delivers it, and is no turn of the user's either.
@@ -416,7 +433,7 @@ async fn a_chats_claude_agent() {
         })
         .await;
     conn.hook(&id, "Stop", json!({})).await;
-    assert_eq!(turns_recorded(&ledger), 1);
+    assert_eq!(turns_recorded(&ledger), 2);
 
     // A client answers its permission request, as for a task member's.
     let mut hook = Conn::connect(&sock).await;
@@ -458,7 +475,7 @@ async fn a_chats_claude_agent() {
         "allow"
     );
     // The user's answer is a turn too (autoclean, #65).
-    assert_eq!(turns_recorded(&ledger), 2);
+    assert_eq!(turns_recorded(&ledger), 3);
 
     // A restart keeps its session and last turn; its agent starts again
     // in that session.

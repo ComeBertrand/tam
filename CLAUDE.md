@@ -388,6 +388,13 @@ adopt). `tam-cli` depends on all three.
   agent's turn, never shown again: two agents waiting on each other each
   get a reply). Loop guard: hop count (at most 6, reset when the user prompts the
   agent) and 20 messages per 10 minutes per agent.
+  Who a prompt comes from is `inbox::prompt_origin`: tam's delivery, the
+  agent's own work coming back (`<task-notification>`, a background
+  subagent's `<agent-message …>`, a wake-up it scheduled), or the user.
+  Claude submits a wake-up's prompt with nothing to tell it from the same
+  text typed: it is matched against the `session_crons` of the last `Stop`
+  (`HookData::scheduled`), so one Claude rewrites as it fires (a `/loop`
+  sentinel) passes for the user's.
 - **Answering requests from a client (#33)** — `tam-daemon/src/answer.rs`.
   Claude's `PermissionRequest` hook is `tam hook-notify` like the others,
   with a 24h timeout (`CLAUDE_PERMISSION_TIMEOUT`): after its `HookEvent` it
@@ -1094,8 +1101,8 @@ adopt). `tam-cli` depends on all three.
   unique among chats, trimmed, never id-shaped). Events `ChatCreated`,
   `ChatUpdated`, `ChatClosed`. `ChatInfo::label()`: the name, else the
   title, else the id (only the name and the id resolve). Last turn (#65):
-  `ChatTurn` at a `UserPromptSubmit` the user typed, neither a tam message being delivered
-  nor a `<task-notification>` (`handle_inbox_hook`), `ChatInfo::last_turn_at`.
+  `ChatTurn` at a `UserPromptSubmit` the user typed (`handle_inbox_hook`,
+  `inbox::prompt_origin`), `ChatInfo::last_turn_at`.
   What does not apply: worktree creation, reconciliation and health, repair,
   adopt, drop, brief and task directory, `TaskAccess` (`member_access` is
   members only), merge and split, the start note (`session_note` is members

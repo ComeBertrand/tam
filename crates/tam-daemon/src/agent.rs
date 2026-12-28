@@ -306,6 +306,12 @@ impl Agent {
         self.hook_data.response.as_ref()
     }
 
+    /// The prompts of the wake-ups the agent had scheduled when its last turn
+    /// ended (see `inbox::prompt_origin`).
+    pub fn scheduled_prompts(&self) -> &[String] {
+        &self.hook_data.scheduled
+    }
+
     /// Whether the agent's hooks report something it waits on (a
     /// permission, a question).
     pub fn is_pending(&self) -> bool {

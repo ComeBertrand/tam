@@ -596,6 +596,17 @@ async fn the_loop_guard_stops_endless_exchanges_until_the_user_prompts() {
     let refused = conn.refused(to_name, "ping", Some(from)).await;
     assert!(refused.contains("loop guard"), "{refused}");
 
+    // Its own background work coming back does not start them over.
+    for own in [
+        "<task-notification>\nbuild done\n</task-notification>",
+        "<agent-message from=\"a1b2c3\">\ndone\n</agent-message>",
+    ] {
+        conn.hook(from, "UserPromptSubmit", serde_json::json!({"prompt": own}))
+            .await;
+        let refused = conn.refused(to_name, "ping", Some(from)).await;
+        assert!(refused.contains("loop guard"), "{own}: {refused}");
+    }
+
     // The user prompts the agent: its exchanges start over.
     conn.hook(
         from,

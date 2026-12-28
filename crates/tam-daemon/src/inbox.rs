@@ -107,10 +107,37 @@ pub fn is_delivery(text: &str) -> bool {
     })
 }
 
-/// Whether a prompt the agent got was typed by its user, as opposed to a
-/// background notification (a tam delivery, a finished background task…).
-pub fn is_user_prompt(prompt: &str) -> bool {
-    !prompt.trim_start().starts_with("<task-notification>")
+/// Where a prompt an agent's hooks report comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOrigin {
+    /// Messages tam handed the agent (see [`is_delivery`]).
+    Delivery,
+    /// The agent's own work coming back to it: a background command that
+    /// ended, a subagent's report, a wake-up it scheduled.
+    Agent,
+    /// Any other: one its user typed, or the one it was started with.
+    User,
+}
+
+/// How Claude's own prompts start: a background task that ended, and what a
+/// background subagent reports.
+const AGENT_PROMPTS: [&str; 2] = ["<task-notification>", "<agent-message "];
+
+/// Where `prompt` comes from. `scheduled` are the prompts of the wake-ups
+/// the agent had scheduled when its last turn ended: Claude submits one as
+/// it is, and nothing else tells it from the same text typed. (One Claude
+/// rewrites as it fires passes for typed.)
+pub fn prompt_origin(prompt: &str, scheduled: &[String]) -> PromptOrigin {
+    let text = prompt.trim();
+    if AGENT_PROMPTS.iter().any(|start| text.starts_with(start)) {
+        PromptOrigin::Agent
+    } else if is_delivery(text) {
+        PromptOrigin::Delivery
+    } else if scheduled.iter().any(|s| s.trim() == text) {
+        PromptOrigin::Agent
+    } else {
+        PromptOrigin::User
+    }
 }
 
 /// What an inbox hook waiter gets.
@@ -411,8 +438,33 @@ mod tests {
         let ids = vec!["msg-0000000a".to_string(), "msg-0000000b".to_string()];
         let prompt = "<task-notification>…</task-notification>\n<system-reminder>\n[tam] Message msg-0000000b from the user:\nhi\n</system-reminder>";
         assert_eq!(ids_in(prompt, &ids), ["msg-0000000b"]);
-        assert!(!is_user_prompt(prompt));
-        assert!(is_user_prompt("fix the build"));
+        assert_eq!(prompt_origin(prompt, &[]), PromptOrigin::Agent);
+    }
+
+    #[test]
+    fn prompts_the_user_typed_are_told_from_the_agents_own() {
+        let scheduled = ["check the deploy".to_string()];
+        let origin = |prompt: &str| prompt_origin(prompt, &scheduled);
+        for own in [
+            "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+            "<agent-message from=\"a1b2\">\ndone\n</agent-message>",
+            "check the deploy",
+            " check the deploy\n",
+        ] {
+            assert_eq!(origin(own), PromptOrigin::Agent, "{own}");
+        }
+        for typed in [
+            "fix the build",
+            "check the deploy again",
+            "what does <task-notification> mean?",
+            "<agent-messages> is a tag of ours",
+            "",
+        ] {
+            assert_eq!(origin(typed), PromptOrigin::User, "{typed}");
+        }
+        assert_eq!(prompt_origin("check the deploy", &[]), PromptOrigin::User);
+        let delivered = format_message(&msg("msg-1a2b3c4d", Some("m-1"), "check the deploy"));
+        assert_eq!(origin(&delivered), PromptOrigin::Delivery);
     }
 
     #[test]

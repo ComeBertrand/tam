@@ -987,9 +987,14 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             },
             _ => Action::None,
         },
-        // `a` opened the answer dialog (`open_answer`) until enter typed
-        // into the pane: what an agent asks is answered in its own dialog
-        // there. It stays reserved (`config::RESERVED_KEYS`).
+        // Only on this key, never by itself once a request is answered: the
+        // keys still coming would answer another agent's.
+        (KeyCode::Char('a'), KeyModifiers::NONE) => {
+            if !app.next_request() {
+                app.set_status("No agent waits on an answer".into(), Duration::from_secs(3));
+            }
+            Action::None
+        }
         (KeyCode::Char('?'), _) => {
             app.mode = Mode::Help;
             Action::None
@@ -1819,9 +1824,9 @@ fn handle_repair_or_drop_key(key: KeyEvent, app: &mut App) -> Action {
 /// now (the dialog keeps it: the one it answers), or why there is none to
 /// answer from here.
 ///
-/// No key opens it any more (`a` did, until #98: enter types into the
-/// agent's own dialog). Kept, with the daemon's answer path, for another
-/// way in (#69: a chat answering for a task); the tests open it.
+/// No key opens it: `a` goes to the agent's own dialog (`App::next_request`).
+/// Kept, with the daemon's answer path, for another way in (#69: a chat
+/// answering for a task); the tests open it.
 #[allow(dead_code)]
 fn open_answer(app: &mut App) {
     // A shell asks nothing.
@@ -4381,6 +4386,76 @@ mod tests {
         app.sync_focus();
     }
 
+    fn agent_mut<'a>(app: &'a mut App, id: &str) -> &'a mut tam_proto::AgentInfo {
+        app.agent_slot(id).and_then(Option::as_mut).expect("agent")
+    }
+
+    #[test]
+    fn a_goes_to_what_has_waited_the_longest_then_to_the_next() {
+        use tam_proto::AgentState::{Blocked, Question, Ready, Working};
+        let config = Config::default();
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked), ("m-3", Ready)]);
+        app.set_chats(vec![Chat::new(
+            chat_info("c-1", "Chat"),
+            &[agent_info("c-1", Question)],
+        )]);
+        agent_mut(&mut app, "m-2").state_since = Some(10);
+        agent_mut(&mut app, "c-1").state_since = Some(20);
+        app.selected = 0;
+        app.sync_focus();
+        app.peek.from = Some(3);
+        let typing = |app: &App| match &app.mode {
+            Mode::Terminal { agent } => Some(agent.clone()),
+            _ => None,
+        };
+        let a = |app: &mut App| {
+            assert!(matches!(
+                handle_key_event(press('a'), app, &config),
+                Action::None
+            ));
+        };
+        let back = |app: &mut App| {
+            let leave = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL);
+            handle_key_event(leave, app, &config);
+        };
+
+        // The oldest, though a filter hides it: its member focused, its pane
+        // typed into at the live screen.
+        app.filter = TextInput::from("Chat");
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("m-2"));
+        assert_eq!(app.pick(), Some(Pick::Task("feat".into())));
+        assert_eq!(app.focused().map(|f| f.id()), Some("m-2"));
+        assert!(app.filter.is_empty());
+        assert_eq!(app.peek.from, None);
+        // Typing, `a` is the agent's.
+        let action = handle_key_event(press('a'), &mut app, &config);
+        assert!(matches!(action, Action::Keys(keys) if keys == b"a"));
+
+        // Left without an answer: the next one, then round.
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("c-1"));
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("m-2"));
+
+        // Answered: the pane keeps the keyboard, no other agent takes it.
+        agent_mut(&mut app, "m-2").state = Working;
+        app.check_typing();
+        assert_eq!(typing(&app).as_deref(), Some("m-2"));
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("c-1"));
+
+        agent_mut(&mut app, "c-1").state = Working;
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app), None);
+        assert_eq!(app.pick(), Some(Pick::Chat("c-1".into())));
+        assert_eq!(app.status_message(), Some("No agent waits on an answer"));
+    }
+
     #[test]
     fn the_selection_goes_from_the_chats_to_the_tasks() {
         let config = Config::default();
@@ -4853,20 +4928,6 @@ mod tests {
         handle_key_event(press('/'), &mut app, &config);
         handle_key_event(ctrl('w'), &mut app, &config);
         assert!(!app.filter_active);
-    }
-
-    #[test]
-    fn a_opens_nothing_any_more() {
-        use tam_proto::AgentState::{Blocked, Working};
-        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
-        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
-        app.sync_focus();
-        set_ask(&mut app, "m-2", Some(bash_ask("ask-1")));
-        // The agent's own dialog is answered by typing into it (enter).
-        let action = handle_key_event(press('a'), &mut app, &Config::default());
-        assert!(matches!(action, Action::None));
-        assert!(matches!(app.mode, Mode::Normal));
-        assert_eq!(app.status_message(), None);
     }
 
     /// The answer dialog (no key opens it: `open_answer` is kept for
@@ -5759,16 +5820,12 @@ mod tests {
         ));
         app.mode = Mode::Normal;
 
-        // What a shell does not have: no answer or keep.
+        // `p` keeps a chat: nothing on a shell.
         select(&mut app, shell_pick("sh-a1"));
-        for c in ['a', 'p'] {
-            assert!(
-                matches!(handle_key_event(press(c), &mut app, &config), Action::None),
-                "{c}"
-            );
-            assert!(matches!(app.mode, Mode::Normal), "{c}");
-            assert!(app.status_message().is_none(), "{c}");
-        }
+        let action = handle_key_event(press('p'), &mut app, &config);
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status_message().is_none());
     }
 
     #[test]

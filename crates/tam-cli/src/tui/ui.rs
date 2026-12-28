@@ -545,6 +545,11 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         let drop = if gone { "recreate/drop" } else { "drop" };
         hints.push(("d", drop.into(), 1));
     }
+    match app.requests().len() {
+        0 => {}
+        1 => hints.push(("a", "answer".into(), 1)),
+        n => hints.push(("a", format!("answer ({n})"), 1)),
+    }
     hints.push(("t", "new task".into(), 2));
     if free('c') {
         hints.push(("c", "new chat".into(), 2));
@@ -1325,6 +1330,7 @@ fn item_help(app: &App) -> Vec<(String, String)> {
     let mut keys = vec![
         entry("j/k ↑/↓", "select"),
         entry("enter", &format!("run, type ({} back)", app.leave.name())),
+        entry("a", "answer the next question"),
         entry("f", "full screen (⇧enter)"),
         yielding('x', "stop / close a shell"),
         entry("d", "drop / close a chat or shell"),
@@ -1657,7 +1663,6 @@ fn render_repair_or_drop_popup(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-/// A message in a popup, wrapped to fit (at most 100 columns wide).
 /// Asks to approve the commands new worktrees would run: all of them, each
 /// whole. Where they do not fit, it says how to approve them instead.
 fn render_commands_popup(frame: &mut Frame, dialog: &mut CommandsDialog) {
@@ -1679,7 +1684,7 @@ fn render_commands_popup(frame: &mut Frame, dialog: &mut CommandsDialog) {
     lines.push(Line::raw(
         "Approved once, until they change. Nothing is created before.",
     ));
-    // The rest is asked in the footer: the commands are what must fit.
+    // +4 for border and padding. `y` is offered only when nothing is cut.
     let fits =
         lines.len() + 4 <= usize::from(screen.height) && lines.iter().all(|l| l.width() <= room);
     dialog.shown = Some(fits);
@@ -1731,6 +1736,7 @@ fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// A message in a popup, wrapped to fit (at most 100 columns wide).
 fn render_notice_popup(frame: &mut Frame, title: &str, lines: &[String]) {
     // +6 for border + horizontal padding
     let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
@@ -2366,7 +2372,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_answered_in_the_pane_no_a_key_says_otherwise() {
+    fn a_request_is_answered_in_the_pane_and_a_goes_to_it() {
         let mut app = triage_app(
             vec![member_info("m-1", "app")],
             vec![agent_in("m-1", AgentState::Blocked, 30, asking(bash("ls")))],
@@ -2374,11 +2380,24 @@ mod tests {
         let s = screen(&mut app, 200, 30);
         let footer = s.lines().last().unwrap();
         assert!(footer.contains("enter:type"), "{footer}");
-        assert!(!footer.contains("a:"), "{footer}");
+        assert!(footer.contains("a:answer"), "{footer}");
         app.mode = Mode::Help;
         let s = screen(&mut app, 120, 40);
-        assert!(!s.contains("answer"), "{s}");
-        assert!(!s.lines().any(|l| l.contains("│  a ")), "{s}");
+        assert!(s.contains("answer the next question"), "{s}");
+
+        let agents = |state| {
+            triage_app(
+                vec![member_info("m-1", "app"), member_info("m-2", "web")],
+                vec![
+                    agent_in("m-1", state, 30, asking(bash("ls"))),
+                    agent_in("m-2", state, 30, asking(bash("ls"))),
+                ],
+            )
+        };
+        let s = screen(&mut agents(AgentState::Blocked), 200, 30);
+        assert!(s.lines().last().unwrap().contains("a:answer (2)"), "{s}");
+        let s = screen(&mut agents(AgentState::Working), 200, 30);
+        assert!(!s.lines().last().unwrap().contains("a:"), "{s}");
     }
 
     /// The dashboard with the answer dialog open on `ask`, as drawn.
@@ -4245,15 +4264,7 @@ mod tests {
         ] {
             assert!(footer.contains(hint), "{hint}: {footer}");
         }
-        for hint in [
-            "x:stop",
-            "enter:run",
-            "d:drop",
-            "a:answer",
-            "p:keep",
-            "h/l",
-            "!:",
-        ] {
+        for hint in ["x:stop", "enter:run", "d:drop", "p:keep", "h/l", "!:"] {
             assert!(!footer.contains(hint), "{hint}: {footer}");
         }
         // On a task, stop is `x`.

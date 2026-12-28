@@ -5,7 +5,8 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use tam_proto::{
-    AgentInfo, ChatInfo, MessageInfo, RunInfo, SessionInfo, ShellInfo, ShellPlace, TaskInfo,
+    AgentInfo, AgentState, ChatInfo, MessageInfo, RunInfo, SessionInfo, ShellInfo, ShellPlace,
+    TaskInfo,
 };
 
 use crate::chat::Chat;
@@ -78,7 +79,7 @@ pub enum Mode {
     },
     /// The keys, custom commands included; any key closes it.
     Help,
-    /// The request a member's agent waits on, to answer (`a`).
+    /// The request a member's agent waits on, to answer.
     Answer(AnswerDialog),
     /// The pane has the keyboard: what is typed goes to this agent, until
     /// the leave key (ctrl-] by default, see `keys::LeaveKey`). The dashboard is drawn as in `Normal`.
@@ -676,6 +677,9 @@ pub struct App {
     /// the pane keeps the keyboard until it shows up (see
     /// [`App::check_typing`]).
     pub starting: Option<String>,
+    /// The agent [`App::next_request`] went to last: again from there, it
+    /// goes on to the next one, not back to it.
+    pub request_shown: Option<String>,
     /// The tasks whose new worktrees are being set up (`.tam.toml`, off the
     /// UI thread): the header says so.
     pub setting_up: Vec<String>,
@@ -714,6 +718,7 @@ impl App {
             discovering: false,
             hits: Hits::default(),
             starting: None,
+            request_shown: None,
             setting_up: Vec::new(),
             quit_asked: false,
             notices: Vec::new(),
@@ -1235,7 +1240,7 @@ impl App {
 
     /// Where an agent's info is kept: the member or chat it runs for (agent
     /// ids are member and chat ids).
-    fn agent_slot(&mut self, id: &str) -> Option<&mut Option<AgentInfo>> {
+    pub(super) fn agent_slot(&mut self, id: &str) -> Option<&mut Option<AgentInfo>> {
         if let Some(member) = self.tasks.iter_mut().find_map(|t| t.member_mut(id)) {
             return Some(&mut member.agent_info);
         }
@@ -1261,6 +1266,60 @@ impl App {
             Some((_, member)) => member.agent_info.as_ref(),
             None => self.find_chat(id).and_then(|c| c.agent.as_ref()),
         }
+    }
+
+    /// The agents of every task and chat (also those the filter hides) that
+    /// wait on an answer, a question or a permission: the one that has
+    /// waited the longest first.
+    pub fn requests(&self) -> Vec<&AgentInfo> {
+        let members = self.tasks.iter().flat_map(|t| &t.members);
+        let mut agents: Vec<&AgentInfo> = members
+            .filter_map(|m| m.agent_info.as_ref())
+            .chain(self.chats.iter().filter_map(|c| c.agent.as_ref()))
+            .filter(|a| matches!(a.state, AgentState::Blocked | AgentState::Question))
+            .collect();
+        agents.sort_by_key(|a| a.state_since.unwrap_or(u64::MAX));
+        agents
+    }
+
+    /// Select the agent that has waited the longest on an answer, and give
+    /// its pane the keyboard: its own dialog is answered there. Pressed on
+    /// the one it went to last, still waiting (skipped, or its approved tool
+    /// still runs), it goes on to the next, round. `false`: none waits.
+    pub fn next_request(&mut self) -> bool {
+        let requests = self.requests();
+        let last = self.request_shown.as_deref();
+        let here = self
+            .focused()
+            .filter(|f| last == Some(f.id()))
+            .and_then(|f| requests.iter().position(|a| a.id == f.id()));
+        let next = here.map_or(0, |i| (i + 1) % requests.len());
+        let Some(id) = requests.get(next).map(|a| a.id.clone()) else {
+            return false;
+        };
+        let (pick, focus) = match self.find_member(&id) {
+            Some((task, _)) => (
+                Pick::Task(task.name.clone()),
+                Some(Focus {
+                    task: task.name.clone(),
+                    member: id.clone(),
+                }),
+            ),
+            None => (Pick::Chat(id.clone()), None),
+        };
+        if !self.visible_entries().iter().any(|e| e.pick() == pick) {
+            self.filter.clear();
+            self.filter_active = false;
+        }
+        self.select(&pick);
+        if focus.is_some() {
+            self.focus = focus;
+        }
+        self.request_shown = Some(id.clone());
+        // The dialog is on the live screen.
+        self.peek.from = None;
+        self.mode = Mode::Terminal { agent: id };
+        true
     }
 
     /// Update the agent info of the member or chat it runs for.

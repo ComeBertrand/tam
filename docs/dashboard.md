@@ -52,6 +52,7 @@ Shells (your `$SHELL`, run by the daemon) have rows too, named `Shell #1`, `Shel
 | `j` / `k` | Move (from the chats down to the tasks, through the shells) |
 | `gg` / `G` | Go to the first / last entry |
 | `enter` | Give the pane the keyboard: what you type goes to the agent, started first in its current session if it is not running; `ctrl-]` comes back to the list (see [The pane](#the-pane)). On a `gone` task, asks whether to recreate its worktree |
+| `a` | Answer: go to the agent (of any task or chat, one the filter hides too) that has waited the longest on a question or a permission, and give its pane the keyboard. Once answered, `ctrl-]` then `a` goes to the next one, or past one you leave unanswered |
 | `f`, `shift-enter` | Open the agent's terminal on the whole screen, starting it as `enter` does; `ctrl-]` detaches and returns to the dashboard. `shift-enter` works in terminals that tell it from `enter`: kitty, and others with its keyboard protocol |
 | `h` / `l`, `←` / `→` | Show another member of the task in the pane |
 | `v` | Scroll through the agent's history (see [Scrolling](#scrolling)), or read it in nvim (see [Reading in nvim](#reading-in-nvim)) |

@@ -386,9 +386,15 @@ adopt). `tam-cli` depends on all three.
   outlive it). MCP elicitation has nothing to
   answer from a client: attach, or `tam msg`. No CLI command answers (an
   approval path agents could call is #29's). The dashboard's dialog
-  (`tui/answer.rs`, `Mode::Answer`) has no key since #98: `a` opened it
-  until `enter` typed into the pane, where the agent's own dialog is
-  answered. Kept for another way in (#69): `open_answer` is
+  (`tui/answer.rs`, `Mode::Answer`) has no key since #98: the agent's own
+  dialog is answered, in the pane. `a` goes there (#115,
+  `App::next_request`): the agent `blocked` or on a `question` for the
+  longest (`App::requests`: every task and chat, the filter emptied if it
+  hides it) is selected, its member focused, and its pane has the keyboard
+  at the live screen. Pressed again on the one it went to last, still
+  waiting (`request_shown`), it goes on to the next. Never on by itself once
+  answered: keys still coming would answer another agent's. The dialog is
+  kept for another way in (#69): `open_answer` is
   `#[allow(dead_code)]` (its tests call it). It opens on the focused member's
   `detail.ask` as it is then and keeps it: the dialog answers that id only;
   `App::answer_stale` (the member's ask is another or none) makes any key
@@ -396,8 +402,7 @@ adopt). `tam-cli` depends on all three.
   render: an opening key and `y` in one input batch) do nothing; `enter` never
   allows. Permission/plan: `y`, `n` then an optional reason (`TextInput`).
   Questions: one at a time, a row to type one's own answer, a review step
-  with several. A refused answer opens a notice. `a` stays a reserved key
-  (nothing takes it meanwhile).
+  with several. A refused answer opens a notice.
   The dashboard sends no message itself: attach and type, or `tam msg`.
 - **Peers and discovery** — an agent knows its task from its environment:
   `$TAM_AGENT_ID` (its member id, the only stable handle) and `$TAM_SOCKET`;
@@ -1046,7 +1051,7 @@ adopt). `tam-cli` depends on all three.
   What does not apply: worktree creation, reconciliation and health, repair,
   adopt, drop, brief and task directory, `TaskAccess` (`member_access` is
   members only), merge and split, the start note (`session_note` is members
-  only). Answers (`a`), screen, keys, attach and the inbox go by agent id:
+  only). Answers, screen, keys, attach and the inbox go by agent id:
   unchanged. Messages: `SendMessage.to` takes a chat's id or name after every
   other kind of target (`Ledger::resolve_recipient`: a target naming a task
   never reaches a chat); messages label a chat by its id (`message_label`:
@@ -1485,13 +1490,13 @@ cargo test
   trailing blank rows, the alternate screen), the daemon's `shells.rs`
   (`Scrollback` plain and formatted from a real shell), `tam-proto`
   (both flags off the wire when false, an unknown field ignored),
-  `mod.rs` (`a` doing nothing, the answer dialog through `open_answer`;
+  `mod.rs` (`a` going to what waits, oldest first, the answer dialog through `open_answer`;
   ctrl-b/ctrl-f in scroll mode and not in the list, a leave key of ctrl-f;
   `v` in each mode, every key but the leave key nvim's, the wheel and a
   drag on nvim's screen, the leave key, a click, the agent exiting;
   `start_editor` with stand-ins: the start line and size, `:q`, a non-zero
   exit, exit 75 typing, a missing program's notice; `type_from_editor`),
-  `ui.rs` (no `a`, the page keys in the
+  `ui.rs` (`a` only while one waits, the page keys in the
   hints, nvim's chip, title, footer, help and colour, every mode),
   `log.rs` (keys into nvim counted, never named). The whole chain (the
   daemon's formatted reply, `v`, nvim's colours on the dashboard's

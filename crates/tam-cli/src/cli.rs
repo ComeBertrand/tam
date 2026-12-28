@@ -24,7 +24,8 @@ pub enum Commands {
         /// Task name, also the name of its branch
         name: String,
 
-        /// Branch from a specific ref (default: the repository's default branch)
+        /// Branch from a specific ref (default: the repository's default branch,
+        /// origin's when the local one is only behind it)
         #[arg(short, long)]
         source: Option<String>,
 

@@ -702,8 +702,11 @@ adopt). `tam-cli` depends on all three.
   member first (main checkout, directory free and not shared, branch not checked
   out elsewhere, start point present: `worktree::check_add`), then create them
   in order (`worktree::add`: local branch, else `origin/<branch>`, else a new
-  branch from `source` or the default one; it reports whether it created the
-  branch, and what git leaves when it fails: the worktree on a failing
+  branch from `source` or the default one: `origin/<default>` when the local
+  one is strictly behind it or missing, else the local one
+  (`worktree::default_start`, #113; `--no-track`; diverged:
+  `diverged_default`, which the client says, `repos::diverged_notes`); it
+  reports whether it created the branch, and what git leaves when it fails: the worktree on a failing
   `post-checkout` hook, the branch alone when the directory cannot be
   created). A failure, or a ledger write that fails (a drop may
   claim a joined task meanwhile: checked again), undoes what was created

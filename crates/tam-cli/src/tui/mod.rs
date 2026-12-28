@@ -2244,8 +2244,12 @@ async fn do_new_task(
     if wt_config.auto_init && !commands_approved(app, roots.iter().map(PathBuf::as_path), then()) {
         return Ok(());
     }
+    let mut notes = Vec::new();
     let created = match repos::new_members(roots, name, &wt_config) {
-        Ok(members) => client.create_members(name, members, None, join).await,
+        Ok(members) => {
+            notes = repos::diverged_notes(&members);
+            client.create_members(name, members, None, join).await
+        }
         Err(e) => Err(e),
     };
     let task = match created {
@@ -2269,6 +2273,7 @@ async fn do_new_task(
             format!("Added+started {}", labels.join(", "))
         }
     };
+    let what = [vec![what], notes].concat().join("; ");
     if wt_config.auto_init {
         set_up(app, name, members, Some(what), setups);
     } else {

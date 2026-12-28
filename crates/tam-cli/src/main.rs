@@ -810,7 +810,14 @@ async fn new_members(
         approve::ensure(roots.iter().map(PathBuf::as_path))?;
     }
     let members = repos::new_members(&roots, name, &wt_config)?;
+    let notes = match source {
+        Some(_) => Vec::new(),
+        None => repos::diverged_notes(&members),
+    };
     let task = client.create_members(name, members, source, join).await?;
+    for note in notes {
+        eprintln!("Note: {note} (-s REF starts it elsewhere)");
+    }
     // They joined last, in order.
     let new = task.members[task.members.len().saturating_sub(roots.len())..].to_vec();
 

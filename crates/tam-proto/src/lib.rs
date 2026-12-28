@@ -860,8 +860,8 @@ pub enum Request {
     /// members of a new task `task`, or with `join` new members of the
     /// existing task `task`. A branch is checked out if it exists, locally
     /// or on `origin`, else created from `source` (default: the
-    /// repository's default branch). The daemon does not fetch: the client
-    /// does, beforehand.
+    /// repository's default branch, `origin`'s when the local one is only
+    /// behind it). The daemon does not fetch: the client does, beforehand.
     ///
     /// All or nothing: every worktree is checked before the first is
     /// created; when one cannot be created after all, those created before

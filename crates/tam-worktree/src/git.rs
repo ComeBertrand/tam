@@ -226,7 +226,19 @@ pub fn worktree_add(dir: &Path, target: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Add a worktree with a new branch.
+/// How many commits only `a` has, and only `b` has.
+pub fn commits_apart(dir: &Path, a: &str, b: &str) -> Result<(u32, u32)> {
+    let range = format!("{a}...{b}");
+    let counts = git(dir, &["rev-list", "--left-right", "--count", &range])?;
+    let mut counts = counts.split_whitespace().map(str::parse::<u32>);
+    match (counts.next(), counts.next()) {
+        (Some(Ok(a)), Some(Ok(b))) => Ok((a, b)),
+        _ => bail!("cannot compare {a} and {b}"),
+    }
+}
+
+/// Add a worktree with a new branch. It tracks nothing, also when it starts
+/// from a remote branch: it is not that branch.
 pub fn worktree_add_new_branch(
     dir: &Path,
     target: &Path,
@@ -238,6 +250,7 @@ pub fn worktree_add_new_branch(
         &[
             "worktree",
             "add",
+            "--no-track",
             "-b",
             branch,
             &target.to_string_lossy(),

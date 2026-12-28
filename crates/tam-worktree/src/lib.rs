@@ -6,6 +6,7 @@
 //! running setup commands). It has no dependency on agents, daemons, or TAM-specific
 //! concepts and can be used standalone.
 
+pub mod approval;
 pub mod config;
 pub mod discovery;
 pub mod git;

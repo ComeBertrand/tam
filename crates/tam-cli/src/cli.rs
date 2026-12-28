@@ -158,6 +158,18 @@ pub enum Commands {
         join: Option<String>,
     },
 
+    /// Approve the commands a repository's .tam.toml runs in new worktrees
+    ///
+    /// Needed for a .tam.toml git tracks: a pull can change it. Shows the
+    /// commands and asks, once until they change. tam new, tam repair and the
+    /// dashboard ask too. Without a terminal, or from an agent, tam new and
+    /// tam repair refuse and create nothing.
+    Approve {
+        /// Repository: a path, or a project name as tam ls shows it
+        /// (default: the current one)
+        repo: Option<String>,
+    },
+
     /// Recreate the worktree of a task (or of one member: TASK/MEMBER) that
     /// was deleted outside tam, on its branch
     Repair {

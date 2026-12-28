@@ -386,9 +386,15 @@ adopt). `tam-cli` depends on all three.
   outlive it). MCP elicitation has nothing to
   answer from a client: attach, or `tam msg`. No CLI command answers (an
   approval path agents could call is #29's). The dashboard's dialog
-  (`tui/answer.rs`, `Mode::Answer`) has no key since #98: `a` opened it
-  until `enter` typed into the pane, where the agent's own dialog is
-  answered. Kept for another way in (#69): `open_answer` is
+  (`tui/answer.rs`, `Mode::Answer`) has no key since #98: the agent's own
+  dialog is answered, in the pane. `a` goes there (#115,
+  `App::next_request`): the agent `blocked` or on a `question` for the
+  longest (`App::requests`: every task and chat, the filter emptied if it
+  hides it) is selected, its member focused, and its pane has the keyboard
+  at the live screen. Pressed again on the one it went to last, still
+  waiting (`request_shown`), it goes on to the next. Never on by itself once
+  answered: keys still coming would answer another agent's. The dialog is
+  kept for another way in (#69): `open_answer` is
   `#[allow(dead_code)]` (its tests call it). It opens on the focused member's
   `detail.ask` as it is then and keeps it: the dialog answers that id only;
   `App::answer_stale` (the member's ask is another or none) makes any key
@@ -396,8 +402,7 @@ adopt). `tam-cli` depends on all three.
   render: an opening key and `y` in one input batch) do nothing; `enter` never
   allows. Permission/plan: `y`, `n` then an optional reason (`TextInput`).
   Questions: one at a time, a row to type one's own answer, a review step
-  with several. A refused answer opens a notice. `a` stays a reserved key
-  (nothing takes it meanwhile).
+  with several. A refused answer opens a notice.
   The dashboard sends no message itself: attach and type, or `tam msg`.
 - **Peers and discovery** — an agent knows its task from its environment:
   `$TAM_AGENT_ID` (its member id, the only stable handle) and `$TAM_SOCKET`;
@@ -489,7 +494,12 @@ adopt). `tam-cli` depends on all three.
   `MessageSent`/`MessageDelivered`). `tui/branch.rs` asks git, read-only
   with `GIT_OPTIONAL_LOCKS=0`, off the UI thread, one worktree at a time
   (`App::branch_due`: the focused member every 10s, the others every 60s for
-  the task list, any after its state changes). `h`/`l` like `←`/`→`.
+  the task list, any after its state changes). `BranchState::merged`
+  (`branch::is_merged`; the BRANCH cell, the triage): every commit ahead is
+  in the base by patch (`rev-list --cherry-pick`), or none is ahead and the
+  branch's reflog has a commit since its last reset or `checkout -B` (a branch just created
+  is an ancestor too). Squash merges are not seen; only shown, never used by
+  drop. `h`/`l` like `←`/`→`.
   `v` scrolls the pane (`Mode::Scroll { agent }`, `handle_scroll_key`;
   `[tui] scroll_mode = "nvim"` reads it in nvim instead: see Reading the
   pane in nvim):
@@ -633,6 +643,29 @@ adopt). `tam-cli` depends on all three.
   `show_notice`), keys dropped until typing pauses so that a held one does
   not close it. `q` meanwhile asks for a second one (`App::may_quit`): the
   commands still to run and the agents' start go with the dashboard.
+- **Approval of `.tam.toml` commands (#115)** — `tam_worktree::approval`: the
+  commands of a `.tam.toml` git tracks (`ls-files`, any case; git unable to
+  tell counts as tracked) run only once the user approved them; an
+  untracked file is the user's own, never asked about. An approval is a file
+  `$XDG_DATA_HOME/tam/approvals/<sha256 of the main checkout and the
+  commands>`: once per content, no list to rewrite. Asked before anything is
+  created, with `auto_init` only: `approve::ensure` in `tam new` and `tam
+  repair` (`tam-cli/src/approve.rs`; also `tam approve [REPO]`), refused
+  without a terminal or with `TAM_AGENT_ID` set (a guard: an agent runs as
+  the user); `commands_approved` in `do_new_task`/`repair_task` opens
+  `Mode::ConfirmCommands` (`y` only, once drawn and only if every command
+  was shown whole: `CommandsDialog::shown`), whose `Action::Approve` records
+  it and runs them again. `init::run` checks again what it is about to run.
+  Commands are shown with control and invisible characters escaped
+  (`Pending::lines`), and never logged by the dashboard. Clients only: the
+  daemon runs no init.
+- **`include` stays in the worktree (#115)** — `init.rs`:
+  `load_project_config` refuses a pattern that is absolute or has `..`
+  (tracked file or not), so every caller of `approval::pending` does before
+  it creates anything; `copy_include_files` skips a file that a symlink of
+  the branch leads out of the worktree (`lands_inside`, dangling links too:
+  `fs::copy` onto the source itself empties it). A link of the user's in the
+  main checkout is still copied as the file it points to.
 - **Printing** — every `tam-cli` module prints through `println!`/`eprintln!`
   redefined at the crate root (`output.rs`, #38): a closed stdout (`tam ps |
   head -1`) exits 0 quietly instead of panicking. Not `SIGPIPE`'s default: it
@@ -1025,7 +1058,7 @@ adopt). `tam-cli` depends on all three.
   What does not apply: worktree creation, reconciliation and health, repair,
   adopt, drop, brief and task directory, `TaskAccess` (`member_access` is
   members only), merge and split, the start note (`session_note` is members
-  only). Answers (`a`), screen, keys, attach and the inbox go by agent id:
+  only). Answers, screen, keys, attach and the inbox go by agent id:
   unchanged. Messages: `SendMessage.to` takes a chat's id or name after every
   other kind of target (`Ledger::resolve_recipient`: a target naming a task
   never reaches a chat); messages label a chat by its id (`message_label`:
@@ -1437,6 +1470,15 @@ cargo test
   set-up and a repair: by hand in the sandbox, the dashboard under `script
   -qfc`, commands echoing a marker on both streams, the marker not in the
   log.
+- `include`: `init.rs` (patterns refused, symlinks out of the worktree, a
+  dangling one and a loop skipped, one inside followed), the CLI's
+  `approve.rs` (`tam new` refused, nothing created).
+- Approval: `approval.rs` (tracked or not, once per content, git unable to
+  tell, escapes shown), `init.rs` (the guard), the CLI's `approve.rs` (one
+  test, the real `tam` without a terminal: `new` and `repair` refused with
+  nothing created, then approved, a change asked again, an untracked file
+  not), `mod.rs`/`ui.rs` (the dialog's keys, commands too long to show).
+  The question on a terminal: by hand in the sandbox, under `script -qfc`.
 - Scrolling and nvim (#98): `peek.rs` (pages: the pane less two lines,
   stopping at the oldest line and live), `config.rs` (`scroll_mode`,
   `nvim-plain`), `editor.rs` (stand-ins for nvim, `sh -c SCRIPT nvim
@@ -1458,13 +1500,13 @@ cargo test
   trailing blank rows, the alternate screen), the daemon's `shells.rs`
   (`Scrollback` plain and formatted from a real shell), `tam-proto`
   (both flags off the wire when false, an unknown field ignored),
-  `mod.rs` (`a` doing nothing, the answer dialog through `open_answer`;
+  `mod.rs` (`a` going to what waits, oldest first, the answer dialog through `open_answer`;
   ctrl-b/ctrl-f in scroll mode and not in the list, a leave key of ctrl-f;
   `v` in each mode, every key but the leave key nvim's, the wheel and a
   drag on nvim's screen, the leave key, a click, the agent exiting;
   `start_editor` with stand-ins: the start line and size, `:q`, a non-zero
   exit, exit 75 typing, a missing program's notice; `type_from_editor`),
-  `ui.rs` (no `a`, the page keys in the
+  `ui.rs` (`a` only while one waits, the page keys in the
   hints, nvim's chip, title, footer, help and colour, every mode),
   `log.rs` (keys into nvim counted, never named). The whole chain (the
   daemon's formatted reply, `v`, nvim's colours on the dashboard's

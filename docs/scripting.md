@@ -27,7 +27,7 @@ Claude Code and pi both ask whether to trust a folder they do not know yet, and 
 | Exit status | Meaning | `error.kind` |
 |---|---|---|
 | 0 | Done | |
-| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge or split refused; `tam close` not confirmed | `failed`, `unreachable`, `no_result` |
+| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge or split refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed | `failed`, `unreachable`, `no_result` |
 | 2 | Invalid arguments (reported as text by the argument parser) | |
 | 3 | No such task, member, chat or open shell; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
 | 4 | `tam wait` timed out | `timeout` |

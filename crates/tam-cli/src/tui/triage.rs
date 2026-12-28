@@ -288,6 +288,12 @@ fn branch_facts(state: &BranchState) -> Vec<Vec<Span<'static>>> {
             (ahead, behind) => format!("{ahead} ahead, {behind} behind {base}"),
         })]);
     }
+    if let (true, Some(base)) = (state.merged, &state.base) {
+        parts.push(vec![Span::styled(
+            format!("merged into {base}"),
+            Style::new().fg(t.ok),
+        )]);
+    }
     if state.files > 0 {
         let files = if state.files == 1 { "file" } else { "files" };
         parts.push(vec![

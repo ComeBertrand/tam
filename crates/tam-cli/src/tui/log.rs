@@ -297,6 +297,7 @@ pub fn mode_name(app: &App) -> &'static str {
         Mode::ConfirmDropTask { .. } => "confirm_drop",
         Mode::ConfirmForceDrop { .. } => "confirm_force_drop",
         Mode::Notice { .. } => "notice",
+        Mode::ConfirmCommands(_) => "approve_commands",
         Mode::ConfirmRepairOrDrop { .. } => "repair_or_drop",
         Mode::Help => "help",
         Mode::Answer(_) => "answer",
@@ -438,6 +439,11 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
         Action::CustomCommand { name, id, .. } => {
             ("custom_command", json!({ "command": name, "target": id }))
         }
+        // The commands themselves stay out of the log.
+        Action::Approve { pending, .. } => (
+            "approve",
+            json!({ "repos": pending.iter().map(|p| &p.repo).collect::<Vec<_>>() }),
+        ),
         Action::RepairTask { name } => ("repair", json!({ "target": name })),
         Action::ScrollPeek(scroll) => (
             "scroll",
@@ -742,6 +748,16 @@ mod tests {
         let (name, fields) = describe(&answer).unwrap();
         assert_eq!(name, "answer");
         assert_eq!(fields["answer"], "deny_with_reason");
+        assert!(!Value::Object(fields).to_string().contains("SECRET"));
+        let approve = Action::Approve {
+            pending: vec![tam_worktree::approval::Pending {
+                repo: "/src/api".into(),
+                commands: vec!["SECRET".into()],
+            }],
+            then: super::super::Approved::Repair { name: "x".into() },
+        };
+        let (_, fields) = describe(&approve).unwrap();
+        assert_eq!(fields["repos"][0], "/src/api");
         assert!(!Value::Object(fields).to_string().contains("SECRET"));
         let copy = Action::Copy {
             text: "SECRET".into(),

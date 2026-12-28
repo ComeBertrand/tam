@@ -1,4 +1,4 @@
-//! The answer dialog (`a`): the request a member's agent waits on, in full,
+//! The answer dialog: the request a member's agent waits on, in full,
 //! and the keys that answer it from the dashboard (`Request::Answer`; the
 //! daemon's side is `tam_daemon::answer`).
 //!

@@ -206,6 +206,8 @@ include = [".env", ".claude/**"]    # untracked files copied into each new workt
 commands = ["npm install"]          # then run there
 ```
 
+The commands of a `.tam.toml` tracked by git run once you [approved them](docs/configuration.md#approving-the-commands).
+
 Every option is in [docs/configuration.md](docs/configuration.md).
 
 ## Commands
@@ -224,6 +226,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam shell [NAME]` | Open a shell in a task's worktree |
 | `tam wait NAME` / `tam result NAME` | Wait until agents stop working / print their last response |
 | `tam adopt`, `tam repair` | Make a worktree created by hand a task / recreate a deleted one |
+| `tam approve` | Approve the commands a repository's `.tam.toml` runs in new worktrees |
 | `tam merge`, `tam split` | Move members between tasks |
 
 NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `run`, `stop` and `attach` act on the task whose worktree you are in. `tam help COMMAND` gives the details.

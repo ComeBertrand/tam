@@ -26,6 +26,7 @@ use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tam_proto::{ServerMessage, ShellInfo, ShellPlace};
+use tam_worktree::approval::{self, Pending};
 
 use crate::chat::{self as chats, Chat, Closes};
 use crate::client::{self, Client, DropOutcome};
@@ -36,8 +37,8 @@ use tam_proto::SessionChoice;
 
 use self::answer::{AnswerDialog, Outcome};
 use self::app::{
-    App, Focused, MemberChoice, Mode, Pick, PickerItem, PickerState, Purpose, SessionPicker,
-    TaskDetail, HERE, NEW_SESSION,
+    App, Approved, CommandsDialog, Focused, MemberChoice, Mode, Pick, PickerItem, PickerState,
+    Purpose, SessionPicker, TaskDetail, HERE, NEW_SESSION,
 };
 use self::input::TextInput;
 use self::keys::LeaveKey;
@@ -144,6 +145,12 @@ enum Action {
         id: String,
         dir: PathBuf,
         provider: String,
+    },
+    /// Record the user's approval of these `.tam.toml` commands, then do
+    /// what waited for it.
+    Approve {
+        pending: Vec<Pending>,
+        then: Approved,
     },
     /// Recreate the task's gone worktrees that can be.
     RepairTask {
@@ -652,6 +659,19 @@ async fn run_loop(
                     },
                     Action::RepairTask { name } => {
                         repair_task(client, app, &name, &setup_tx).await;
+                        screen_moved = true;
+                    }
+                    Action::Approve { pending, then } => {
+                        if approve_commands(app, &pending) {
+                            match then {
+                                Approved::NewTask { name, dirs } => {
+                                    do_new_task(client, app, &name, &dirs, &setup_tx).await?;
+                                }
+                                Approved::Repair { name } => {
+                                    repair_task(client, app, &name, &setup_tx).await;
+                                }
+                            }
+                        }
                     }
                     Action::ScrollPeek(scroll) => {
                         app.peek.scroll(scroll);
@@ -771,6 +791,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         Mode::ConfirmDropTask { .. } => handle_confirm_drop_key(key, app),
         Mode::ConfirmForceDrop { .. } => handle_confirm_force_drop_key(key, app),
         Mode::ConfirmRepairOrDrop { .. } => handle_repair_or_drop_key(key, app),
+        Mode::ConfirmCommands(_) => handle_commands_key(key, app),
         Mode::Notice { .. } | Mode::Help => {
             app.mode = Mode::Normal;
             Action::None
@@ -966,9 +987,14 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             },
             _ => Action::None,
         },
-        // `a` opened the answer dialog (`open_answer`) until enter typed
-        // into the pane: what an agent asks is answered in its own dialog
-        // there. It stays reserved (`config::RESERVED_KEYS`).
+        // Only on this key, never by itself once a request is answered: the
+        // keys still coming would answer another agent's.
+        (KeyCode::Char('a'), KeyModifiers::NONE) => {
+            if !app.next_request() {
+                app.set_status("No agent waits on an answer".into(), Duration::from_secs(3));
+            }
+            Action::None
+        }
         (KeyCode::Char('?'), _) => {
             app.mode = Mode::Help;
             Action::None
@@ -1698,6 +1724,72 @@ fn repair_or_drop_dialog(task: &Task, member: Option<MemberChoice>) -> Mode {
     }
 }
 
+/// `y`: approve the commands and go on; anything else cancels. Not before
+/// they were drawn (keys typed ahead), nor `y` when they did not all fit.
+fn handle_commands_key(key: KeyEvent, app: &mut App) -> Action {
+    let Mode::ConfirmCommands(dialog) = &app.mode else {
+        return Action::None;
+    };
+    let yes = key.code == KeyCode::Char('y');
+    match dialog.shown {
+        None => return Action::None,
+        Some(false) if yes => return Action::None,
+        Some(_) => {}
+    }
+    let Mode::ConfirmCommands(dialog) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+        unreachable!("in the commands' dialog");
+    };
+    if !yes {
+        app.set_status(
+            "Not approved: nothing was created".into(),
+            Duration::from_secs(3),
+        );
+        return Action::None;
+    }
+    Action::Approve {
+        pending: dialog.pending,
+        then: dialog.then,
+    }
+}
+
+/// Record the approval; a failure opens a notice, and nothing goes on.
+fn approve_commands(app: &mut App, pending: &[Pending]) -> bool {
+    match pending.iter().try_for_each(approval::approve) {
+        Ok(()) => true,
+        Err(e) => {
+            app.mode = Mode::Notice {
+                title: "Approval Failed".into(),
+                lines: vec![format!("{e:#}")],
+            };
+            false
+        }
+    }
+}
+
+/// Whether the `.tam.toml` commands of these repositories may run in new
+/// worktrees; else the dialog that asks is open (or a notice says why they
+/// cannot be read), and the caller creates nothing: `then` does, once they
+/// are approved.
+fn commands_approved<'a>(
+    app: &mut App,
+    repos: impl IntoIterator<Item = &'a Path>,
+    then: Approved,
+) -> bool {
+    app.mode = match crate::approve::pending(repos) {
+        Ok(pending) if pending.is_empty() => return true,
+        Ok(pending) => Mode::ConfirmCommands(CommandsDialog {
+            pending,
+            then,
+            shown: None,
+        }),
+        Err(e) => Mode::Notice {
+            title: "Set-up Failed".into(),
+            lines: format!("{e:#}").lines().map(str::to_string).collect(),
+        },
+    };
+    false
+}
+
 /// `r`: recreate the worktrees that can be; `y`: drop, keeping the branches;
 /// `b` (with a worktree in place): drop and delete the branches; `m` (in a
 /// task with several members): drop the focused member alone, keeping its
@@ -1732,9 +1824,9 @@ fn handle_repair_or_drop_key(key: KeyEvent, app: &mut App) -> Action {
 /// now (the dialog keeps it: the one it answers), or why there is none to
 /// answer from here.
 ///
-/// No key opens it any more (`a` did, until #98: enter types into the
-/// agent's own dialog). Kept, with the daemon's answer path, for another
-/// way in (#69: a chat answering for a task); the tests open it.
+/// No key opens it: `a` goes to the agent's own dialog (`App::next_request`).
+/// Kept, with the daemon's answer path, for another way in (#69: a chat
+/// answering for a task); the tests open it.
 #[allow(dead_code)]
 fn open_answer(app: &mut App) {
     // A shell asks nothing.
@@ -2145,6 +2237,13 @@ async fn do_new_task(
 
     // The task shows up (or changes) through the daemon's events.
     let wt_config = tam_worktree::config::load_config()?;
+    let then = || Approved::NewTask {
+        name: name.to_string(),
+        dirs: dirs.to_vec(),
+    };
+    if wt_config.auto_init && !commands_approved(app, roots.iter().map(PathBuf::as_path), then()) {
+        return Ok(());
+    }
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => client.create_members(name, members, None, join).await,
         Err(e) => Err(e),
@@ -2858,12 +2957,21 @@ async fn repair_task(client: &mut Client, app: &mut App, name: &str, setups: &Se
     let Some(task) = app.tasks.iter().find(|t| t.name == name) else {
         return;
     };
-    let members: Vec<(String, String)> = task
-        .unhealthy_members()
-        .filter(|m| crate::health::repairable(&m.info))
+    let repairable = || {
+        task.unhealthy_members()
+            .filter(|m| crate::health::repairable(&m.info))
+    };
+    let members: Vec<(String, String)> = repairable()
         .map(|m| (m.id().to_string(), task.member_label(m)))
         .collect();
+    let repos: Vec<PathBuf> = repairable()
+        .filter_map(|m| m.info.repo_root.clone())
+        .collect();
     let auto_init = tam_worktree::config::load_config().is_ok_and(|c| c.auto_init);
+    let then = Approved::Repair { name: name.into() };
+    if auto_init && !commands_approved(app, repos.iter().map(PathBuf::as_path), then) {
+        return;
+    }
     let mut failures = Vec::new();
     let mut recreated = Vec::new();
     for (id, label) in &members {
@@ -2895,6 +3003,57 @@ mod tests {
 
     fn press(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn commands_are_approved_only_once_shown_and_only_by_y() {
+        let config = Config::default();
+        let pending = vec![Pending {
+            repo: "/src/api".into(),
+            commands: vec!["make".into()],
+        }];
+        let then = Approved::NewTask {
+            name: "feat".into(),
+            dirs: vec!["/src/api".into()],
+        };
+        let asking = |shown| {
+            let mut app = App::new();
+            app.mode = Mode::ConfirmCommands(CommandsDialog {
+                pending: pending.clone(),
+                then: then.clone(),
+                shown,
+            });
+            app
+        };
+        // Typed ahead of its first draw, or not all shown: still asking.
+        for shown in [None, Some(false)] {
+            let mut app = asking(shown);
+            let action = handle_key_event(press('y'), &mut app, &config);
+            assert!(matches!(action, Action::None));
+            assert!(matches!(app.mode, Mode::ConfirmCommands(_)));
+        }
+        let mut app = asking(Some(true));
+        let action = handle_key_event(press('y'), &mut app, &config);
+        assert!(matches!(app.mode, Mode::Normal));
+        let Action::Approve {
+            pending: approved,
+            then: next,
+        } = action
+        else {
+            panic!("y approves");
+        };
+        assert_eq!((approved, next), (pending.clone(), then.clone()));
+        // Anything else cancels, enter too.
+        for key in [
+            press('n'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ] {
+            let mut app = asking(Some(true));
+            let action = handle_key_event(key, &mut app, &config);
+            assert!(matches!(action, Action::None));
+            assert!(matches!(app.mode, Mode::Normal));
+        }
     }
 
     fn confirming(name: &str) -> App {
@@ -4227,6 +4386,76 @@ mod tests {
         app.sync_focus();
     }
 
+    fn agent_mut<'a>(app: &'a mut App, id: &str) -> &'a mut tam_proto::AgentInfo {
+        app.agent_slot(id).and_then(Option::as_mut).expect("agent")
+    }
+
+    #[test]
+    fn a_goes_to_what_has_waited_the_longest_then_to_the_next() {
+        use tam_proto::AgentState::{Blocked, Question, Ready, Working};
+        let config = Config::default();
+        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked), ("m-3", Ready)]);
+        app.set_chats(vec![Chat::new(
+            chat_info("c-1", "Chat"),
+            &[agent_info("c-1", Question)],
+        )]);
+        agent_mut(&mut app, "m-2").state_since = Some(10);
+        agent_mut(&mut app, "c-1").state_since = Some(20);
+        app.selected = 0;
+        app.sync_focus();
+        app.peek.from = Some(3);
+        let typing = |app: &App| match &app.mode {
+            Mode::Terminal { agent } => Some(agent.clone()),
+            _ => None,
+        };
+        let a = |app: &mut App| {
+            assert!(matches!(
+                handle_key_event(press('a'), app, &config),
+                Action::None
+            ));
+        };
+        let back = |app: &mut App| {
+            let leave = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL);
+            handle_key_event(leave, app, &config);
+        };
+
+        // The oldest, though a filter hides it: its member focused, its pane
+        // typed into at the live screen.
+        app.filter = TextInput::from("Chat");
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("m-2"));
+        assert_eq!(app.pick(), Some(Pick::Task("feat".into())));
+        assert_eq!(app.focused().map(|f| f.id()), Some("m-2"));
+        assert!(app.filter.is_empty());
+        assert_eq!(app.peek.from, None);
+        // Typing, `a` is the agent's.
+        let action = handle_key_event(press('a'), &mut app, &config);
+        assert!(matches!(action, Action::Keys(keys) if keys == b"a"));
+
+        // Left without an answer: the next one, then round.
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("c-1"));
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("m-2"));
+
+        // Answered: the pane keeps the keyboard, no other agent takes it.
+        agent_mut(&mut app, "m-2").state = Working;
+        app.check_typing();
+        assert_eq!(typing(&app).as_deref(), Some("m-2"));
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app).as_deref(), Some("c-1"));
+
+        agent_mut(&mut app, "c-1").state = Working;
+        back(&mut app);
+        a(&mut app);
+        assert_eq!(typing(&app), None);
+        assert_eq!(app.pick(), Some(Pick::Chat("c-1".into())));
+        assert_eq!(app.status_message(), Some("No agent waits on an answer"));
+    }
+
     #[test]
     fn the_selection_goes_from_the_chats_to_the_tasks() {
         let config = Config::default();
@@ -4699,20 +4928,6 @@ mod tests {
         handle_key_event(press('/'), &mut app, &config);
         handle_key_event(ctrl('w'), &mut app, &config);
         assert!(!app.filter_active);
-    }
-
-    #[test]
-    fn a_opens_nothing_any_more() {
-        use tam_proto::AgentState::{Blocked, Working};
-        let mut app = two_member_app(&[("m-1", Working), ("m-2", Blocked)]);
-        app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
-        app.sync_focus();
-        set_ask(&mut app, "m-2", Some(bash_ask("ask-1")));
-        // The agent's own dialog is answered by typing into it (enter).
-        let action = handle_key_event(press('a'), &mut app, &Config::default());
-        assert!(matches!(action, Action::None));
-        assert!(matches!(app.mode, Mode::Normal));
-        assert_eq!(app.status_message(), None);
     }
 
     /// The answer dialog (no key opens it: `open_answer` is kept for
@@ -5605,16 +5820,12 @@ mod tests {
         ));
         app.mode = Mode::Normal;
 
-        // What a shell does not have: no answer or keep.
+        // `p` keeps a chat: nothing on a shell.
         select(&mut app, shell_pick("sh-a1"));
-        for c in ['a', 'p'] {
-            assert!(
-                matches!(handle_key_event(press(c), &mut app, &config), Action::None),
-                "{c}"
-            );
-            assert!(matches!(app.mode, Mode::Normal), "{c}");
-            assert!(app.status_message().is_none(), "{c}");
-        }
+        let action = handle_key_event(press('p'), &mut app, &config);
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status_message().is_none());
     }
 
     #[test]

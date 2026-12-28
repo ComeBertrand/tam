@@ -2,10 +2,10 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::git;
+use crate::{approval, git};
 
 #[derive(Debug, Deserialize, Default)]
 struct ProjectConfigFile {
@@ -41,7 +41,8 @@ pub struct ProjectInit {
     pub commands: Vec<String>,
 }
 
-/// Load project init config from `.tam.toml`.
+/// Load project init config from `.tam.toml`. Refused when an `include`
+/// names something outside the repository.
 pub fn load_project_config(repo_root: &Path) -> Result<ProjectInit> {
     let config_path = repo_root.join(".tam.toml");
 
@@ -55,10 +56,62 @@ pub fn load_project_config(repo_root: &Path) -> Result<ProjectInit> {
         .with_context(|| format!("failed to parse {}", config_path.display()))?;
 
     let init = file.init.unwrap_or_default();
+    let include = init.include.unwrap_or_default();
+    if let Some(pattern) = include.iter().find(|p| !stays_inside(p)) {
+        bail!(
+            "{}: include {pattern:?} leads outside the repository: only a path relative to its \
+             root, without '..', can be copied",
+            config_path.display()
+        );
+    }
     Ok(ProjectInit {
-        include: init.include.unwrap_or_default(),
+        include,
         commands: init.commands.unwrap_or_default(),
     })
+}
+
+/// Whether an `include` pattern is a relative path without `..`.
+fn stays_inside(pattern: &str) -> bool {
+    Path::new(pattern)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Whether writing to `file` under `root` lands under `root`, following the
+/// symlinks on the way, dangling ones too (`canonicalize` cannot tell for
+/// those, and a write creates what they point to).
+fn lands_inside(root: &Path, file: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    let parts = |path: &Path| -> Vec<PathBuf> {
+        let parts = path.components().rev();
+        parts.map(|c| PathBuf::from(c.as_os_str())).collect()
+    };
+    let mut path = root.clone();
+    // Still to walk, the next one last.
+    let mut left = parts(file);
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        if part == Path::new("..") {
+            path.pop();
+            continue;
+        }
+        // Absolute, it replaces the path.
+        let next = path.join(&part);
+        match fs::read_link(&next) {
+            Ok(link) => {
+                links += 1;
+                // A loop.
+                if links > 40 {
+                    return false;
+                }
+                left.extend(parts(&link));
+            }
+            Err(_) => path = next,
+        }
+    }
+    path.starts_with(&root)
 }
 
 /// Expand a pattern relative to a directory, supporting globs.
@@ -122,7 +175,9 @@ fn collect_files(base: &Path, dir: &Path, glob: &globset::GlobMatcher) -> Result
     Ok(results)
 }
 
-/// Copy include files from source to target directory.
+/// Copy include files from source to target directory. One that a symlink of
+/// the target's branch leads out of it is skipped: the copy would overwrite
+/// a file elsewhere, often the source itself (which empties it).
 fn copy_include_files(
     source: &Path,
     target: &Path,
@@ -132,6 +187,15 @@ fn copy_include_files(
     for pattern in patterns {
         let files = expand_pattern(source, pattern);
         for file in &files {
+            if !lands_inside(target, file) {
+                if report == Report::Stderr {
+                    eprintln!(
+                        "skipped {}: a symlink leads it outside the worktree",
+                        file.display()
+                    );
+                }
+                continue;
+            }
             let src = source.join(file);
             let dst = target.join(file);
             if let Some(parent) = dst.parent() {
@@ -245,10 +309,10 @@ fn plain(line: &str) -> String {
 
 /// Run init for the given target directory.
 ///
-/// Resolves the working tree toplevel, then reads `.tam.toml` (or legacy fallbacks)
-/// from the main repo root. If the toplevel is a worktree (different from the main repo),
-/// copies include files. Then runs commands. What it does, and what the
-/// commands print, goes to stderr.
+/// Reads `.tam.toml` from the main repo root. Fails, with nothing copied or
+/// run, when its commands need an approval they do not have (see
+/// [`approval`]). In a worktree, copies the include files; then runs the
+/// commands. What it does, and what the commands print, goes to stderr.
 pub fn run(target: &Path) -> Result<()> {
     init(target, Report::Stderr)
 }
@@ -270,6 +334,15 @@ fn init(target: &Path, report: Report) -> Result<()> {
             eprintln!("nothing to do: no [init] config in .tam.toml");
         }
         return Ok(());
+    }
+
+    // Callers ask before creating the worktree; checked again here because
+    // the file may have changed since.
+    if let Some(pending) = approval::pending_commands(&repo_root, &config.commands)? {
+        bail!(
+            "the commands of {} are not approved: nothing was run (tam approve shows them and asks)",
+            pending.repo.join(".tam.toml").display()
+        );
     }
 
     // Copy include files only when toplevel differs from repo root (i.e. we're in a worktree)
@@ -427,6 +500,67 @@ mod tests {
             fs::read_to_string(target.join("config/local.toml")).unwrap(),
             "[db]\nhost=localhost"
         );
+    }
+
+    #[test]
+    fn an_include_outside_the_repository_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let load = |pattern: &str| {
+            let config = format!("[init]\ninclude = ['ok', '{pattern}']\n");
+            fs::write(tmp.path().join(".tam.toml"), config).unwrap();
+            load_project_config(tmp.path())
+        };
+        for pattern in ["/home/me/.bashrc", "/etc/*", "../x", "a/../../x", "*/../x"] {
+            let error = load(pattern).unwrap_err().to_string();
+            assert!(error.contains(pattern), "{error}");
+        }
+        for pattern in ["./.env", "..env", ".claude/**", "a..b/c", "."] {
+            assert!(load(pattern).is_ok(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_symlink_never_leads_a_copy_outside_the_worktree() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+        for dir in [&home, &source.join("shared"), &target.join("shared")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(home.join("rc"), "mine").unwrap();
+        // The branch's links, in both checkouts: a directory and a file
+        // elsewhere, one that points nowhere yet, a loop, and one inside.
+        for checkout in [&source, &target] {
+            symlink(&home, checkout.join("dir")).unwrap();
+            symlink(home.join("rc"), checkout.join("file")).unwrap();
+            symlink("../../home/new", checkout.join("shared/dangling")).unwrap();
+            symlink("loop", checkout.join("loop")).unwrap();
+            symlink("shared/env", checkout.join("inside")).unwrap();
+        }
+        fs::write(source.join("shared/env"), "A=1").unwrap();
+        // The user's own link, not in the branch: its content is copied.
+        symlink(home.join("rc"), source.join("own")).unwrap();
+
+        let copy = |pattern: &str| {
+            copy_include_files(&source, &target, &[pattern.into()], Report::Error).unwrap();
+        };
+        for pattern in ["dir/rc", "dir", "file", "fil*", "loop"] {
+            copy(pattern);
+            assert_eq!(fs::read_to_string(home.join("rc")).unwrap(), "mine");
+        }
+        fs::remove_file(source.join("shared/dangling")).unwrap();
+        fs::write(source.join("shared/dangling"), "x").unwrap();
+        copy("shared/dangling");
+        assert!(!home.join("new").exists());
+
+        copy("inside");
+        assert_eq!(
+            fs::read_to_string(target.join("shared/env")).unwrap(),
+            "A=1"
+        );
+        copy("own");
+        assert_eq!(fs::read_to_string(target.join("own")).unwrap(), "mine");
     }
 
     #[test]
@@ -627,7 +761,8 @@ mod tests {
         )
         .unwrap();
         fs::write(repo.join(".env"), "DB_HOST=localhost").unwrap();
-        git_cmd(&repo, &["add", "."]);
+        // Not the .tam.toml: tracked, its commands would need approval.
+        git_cmd(&repo, &["add", ".env"]);
         git_cmd(&repo, &["commit", "-m", "add config"]);
 
         // Create a worktree
@@ -665,7 +800,8 @@ mod tests {
         )
         .unwrap();
         fs::write(repo.join(".env"), "DB_HOST=localhost").unwrap();
-        git_cmd(&repo, &["add", "."]);
+        // Not the .tam.toml: tracked, its commands would need approval.
+        git_cmd(&repo, &["add", ".env"]);
         git_cmd(&repo, &["commit", "-m", "add config"]);
 
         // Run init on the main repo itself
@@ -683,5 +819,24 @@ mod tests {
 
         // Should silently succeed with no config file
         run(&repo).unwrap();
+    }
+
+    #[test]
+    fn tracked_commands_not_approved_are_not_run() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("myproject");
+        init_repo(&repo);
+        fs::write(
+            repo.join(".tam.toml"),
+            "[init]\ninclude = [\".env\"]\ncommands = [\"echo done > .init_marker\"]\n",
+        )
+        .unwrap();
+        git_cmd(&repo, &["add", ".tam.toml"]);
+
+        // Looks in the user's real approvals: none is for this temporary
+        // path.
+        let error = run(&repo).unwrap_err().to_string();
+        assert!(error.contains("not approved"), "{error}");
+        assert!(!repo.join(".init_marker").exists());
     }
 }

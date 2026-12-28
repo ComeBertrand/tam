@@ -210,6 +210,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
         Commands::Adopt { path, name, join } => {
             ("adopt", json!({ "path": path, "task": name, "join": join }))
         }
+        Commands::Approve { repo } => ("approve", json!({ "repo": repo })),
         Commands::Repair { name } => ("repair", json!({ "target": name })),
         Commands::Ps { json } => ("ps", json!({ "json": json })),
         Commands::Ls {

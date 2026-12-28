@@ -12,7 +12,8 @@ use crate::config::ScrollMode;
 use crate::task::TaskStatus;
 
 use super::app::{
-    App, Focused, MemberChoice, Mode, Order, PickerState, Purpose, SessionPicker, NEW_SESSION,
+    App, CommandsDialog, Focused, MemberChoice, Mode, Order, PickerState, Purpose, SessionPicker,
+    NEW_SESSION,
 };
 use super::editor::Editor;
 use super::input::TextInput;
@@ -82,11 +83,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let Mode::Answer(dialog) = &mut app.mode {
         answer::render(frame, dialog, stale);
     }
+    if let Mode::ConfirmCommands(dialog) = &mut app.mode {
+        render_commands_popup(frame, dialog);
+    }
     match &app.mode {
         Mode::Normal
         | Mode::Terminal { .. }
         | Mode::Scroll { .. }
         | Mode::Editor { .. }
+        | Mode::ConfirmCommands(_)
         | Mode::PickProject(..)
         | Mode::PickSession(_)
         | Mode::Answer(_) => {}
@@ -353,6 +358,20 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("any", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
+            Mode::ConfirmCommands(ref dialog) => {
+                let mut hints = vec![Span::raw(" ")];
+                if dialog.shown != Some(false) {
+                    hints.extend([
+                        Span::styled("y", Style::new().bold()),
+                        Span::raw(":approve and go on  "),
+                    ]);
+                }
+                hints.extend([
+                    Span::styled("any", Style::new().bold()),
+                    Span::raw(":cancel"),
+                ]);
+                hints
+            }
             Mode::Notice { .. } | Mode::Help => vec![
                 Span::styled(" any", Style::new().bold()),
                 Span::raw(":close"),
@@ -525,6 +544,11 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
     if selected.is_some() {
         let drop = if gone { "recreate/drop" } else { "drop" };
         hints.push(("d", drop.into(), 1));
+    }
+    match app.requests().len() {
+        0 => {}
+        1 => hints.push(("a", "answer".into(), 1)),
+        n => hints.push(("a", format!("answer ({n})"), 1)),
     }
     hints.push(("t", "new task".into(), 2));
     if free('c') {
@@ -1306,6 +1330,7 @@ fn item_help(app: &App) -> Vec<(String, String)> {
     let mut keys = vec![
         entry("j/k ↑/↓", "select"),
         entry("enter", &format!("run, type ({} back)", app.leave.name())),
+        entry("a", "answer the next question"),
         entry("f", "full screen (⇧enter)"),
         yielding('x', "stop / close a shell"),
         entry("d", "drop / close a chat or shell"),
@@ -1636,6 +1661,79 @@ fn render_repair_or_drop_popup(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Asks to approve the commands new worktrees would run: all of them, each
+/// whole. Where they do not fit, it says how to approve them instead.
+fn render_commands_popup(frame: &mut Frame, dialog: &mut CommandsDialog) {
+    let screen = frame.area();
+    let room = usize::from(screen.width.min(100).saturating_sub(6)).max(1);
+    let bold = Style::new().bold();
+    let commands = crate::approve::lines(&dialog.pending);
+    let mut lines = vec![Line::raw(
+        "They run in the new worktree, and come from the repository:",
+    )];
+    lines.push(Line::raw(""));
+    lines.extend(
+        commands
+            .iter()
+            .flat_map(|line| hard_wrap(line, room))
+            .map(|line| Line::styled(line, bold)),
+    );
+    lines.push(Line::raw(""));
+    lines.push(Line::raw(
+        "Approved once, until they change. Nothing is created before.",
+    ));
+    // +4 for border and padding. `y` is offered only when nothing is cut.
+    let fits =
+        lines.len() + 4 <= usize::from(screen.height) && lines.iter().all(|l| l.width() <= room);
+    dialog.shown = Some(fits);
+    if !fits {
+        lines = vec![
+            Line::raw("Too long to show here. In a terminal:"),
+            Line::raw(""),
+        ];
+        lines.extend(
+            dialog
+                .pending
+                .iter()
+                .map(|p| Line::styled(format!("tam approve {}", p.repo.display()), bold)),
+        );
+    }
+    let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 6;
+    let area = screen.centered(
+        Constraint::Length(width.min(screen.width)),
+        Constraint::Length((lines.len() as u16 + 4).min(screen.height)),
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(theme::get().popup())
+        .border_style(Style::new().fg(theme::get().warn))
+        .title(" Approve Commands ")
+        .title_style(Style::new().bold().fg(theme::get().warn))
+        .padding(Padding::new(2, 2, 1, 1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// `text` cut in rows of at most `width` columns, every character kept.
+fn hard_wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let mut buf = [0; 4];
+        let columns = Span::raw(&*c.encode_utf8(&mut buf)).width();
+        if used + columns > width && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("a row").push(c);
+        used += columns;
+    }
+    rows
 }
 
 /// A message in a popup, wrapped to fit (at most 100 columns wide).
@@ -2274,7 +2372,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_answered_in_the_pane_no_a_key_says_otherwise() {
+    fn a_request_is_answered_in_the_pane_and_a_goes_to_it() {
         let mut app = triage_app(
             vec![member_info("m-1", "app")],
             vec![agent_in("m-1", AgentState::Blocked, 30, asking(bash("ls")))],
@@ -2282,11 +2380,24 @@ mod tests {
         let s = screen(&mut app, 200, 30);
         let footer = s.lines().last().unwrap();
         assert!(footer.contains("enter:type"), "{footer}");
-        assert!(!footer.contains("a:"), "{footer}");
+        assert!(footer.contains("a:answer"), "{footer}");
         app.mode = Mode::Help;
         let s = screen(&mut app, 120, 40);
-        assert!(!s.contains("answer"), "{s}");
-        assert!(!s.lines().any(|l| l.contains("│  a ")), "{s}");
+        assert!(s.contains("answer the next question"), "{s}");
+
+        let agents = |state| {
+            triage_app(
+                vec![member_info("m-1", "app"), member_info("m-2", "web")],
+                vec![
+                    agent_in("m-1", state, 30, asking(bash("ls"))),
+                    agent_in("m-2", state, 30, asking(bash("ls"))),
+                ],
+            )
+        };
+        let s = screen(&mut agents(AgentState::Blocked), 200, 30);
+        assert!(s.lines().last().unwrap().contains("a:answer (2)"), "{s}");
+        let s = screen(&mut agents(AgentState::Working), 200, 30);
+        assert!(!s.lines().last().unwrap().contains("a:"), "{s}");
     }
 
     /// The dashboard with the answer dialog open on `ask`, as drawn.
@@ -2890,6 +3001,65 @@ mod tests {
                 .insert(id.into(), branch_of(ahead, behind, dirty));
         }
         app
+    }
+
+    #[test]
+    fn a_merged_branch_says_so() {
+        let mut app = triage_app(vec![member_info("m-1", "app")], vec![]);
+        for (ahead, cell) in [(0, "merged"), (2, "↑2 merged")] {
+            app.branches.insert(
+                "m-1".into(),
+                observed(BranchState {
+                    base: Some("origin/main".into()),
+                    ahead,
+                    merged: true,
+                    ..Default::default()
+                }),
+            );
+            let s = screen(&mut app, 200, 30);
+            assert!(s.contains(cell), "{s}");
+            assert!(s.contains("merged into origin/main"), "{s}");
+        }
+        app.branches.insert("m-1".into(), branch_of(2, 0, 0));
+        let s = screen(&mut app, 200, 30);
+        assert!(!s.contains("merged"), "{s}");
+    }
+
+    fn commands_dialog(commands: &[&str]) -> CommandsDialog {
+        CommandsDialog {
+            pending: vec![tam_worktree::approval::Pending {
+                repo: "/src/api".into(),
+                commands: commands.iter().map(|c| c.to_string()).collect(),
+            }],
+            then: crate::tui::Approved::Repair { name: "x".into() },
+            shown: None,
+        }
+    }
+
+    #[test]
+    fn commands_to_approve_are_shown_whole_or_not_offered() {
+        let shown = |app: &App| match &app.mode {
+            Mode::ConfirmCommands(dialog) => dialog.shown,
+            _ => panic!("the dialog"),
+        };
+        let mut app = dashboard();
+        let long = format!("curl {} | sh # the-end", "x".repeat(150));
+        app.mode = Mode::ConfirmCommands(commands_dialog(&["npm install", &long]));
+        let s = screen(&mut app, 120, 30);
+        show("approve", &s);
+        for text in ["/src/api/.tam.toml", "$ npm install", "the-end"] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        assert_eq!(shown(&app), Some(true));
+        assert!(s.lines().last().unwrap().contains("y:approve"), "{s}");
+
+        // Too many for the screen: approved elsewhere.
+        app.mode = Mode::ConfirmCommands(commands_dialog(&["make"; 40]));
+        screen(&mut app, 120, 30);
+        assert_eq!(shown(&app), Some(false));
+        let s = screen(&mut app, 120, 30);
+        assert!(s.contains("tam approve /src/api"), "{s}");
+        assert!(!s.contains("y:approve"), "{s}");
     }
 
     /// The dashboard with its pane open on the selected task.
@@ -4094,15 +4264,7 @@ mod tests {
         ] {
             assert!(footer.contains(hint), "{hint}: {footer}");
         }
-        for hint in [
-            "x:stop",
-            "enter:run",
-            "d:drop",
-            "a:answer",
-            "p:keep",
-            "h/l",
-            "!:",
-        ] {
+        for hint in ["x:stop", "enter:run", "d:drop", "p:keep", "h/l", "!:"] {
             assert!(!footer.contains(hint), "{hint}: {footer}");
         }
         // On a task, stop is `x`.
@@ -4400,6 +4562,7 @@ mod tests {
                         label: "unit-pricing/frontend".into(),
                     }),
                 },
+                Mode::ConfirmCommands(commands_dialog(&["npm install"])),
                 Mode::Notice {
                     title: "Drop Failed".into(),
                     lines: vec!["a reason".into()],

@@ -12,7 +12,8 @@ use crate::config::ScrollMode;
 use crate::task::TaskStatus;
 
 use super::app::{
-    App, Focused, MemberChoice, Mode, Order, PickerState, Purpose, SessionPicker, NEW_SESSION,
+    App, CommandsDialog, Focused, MemberChoice, Mode, Order, PickerState, Purpose, SessionPicker,
+    NEW_SESSION,
 };
 use super::editor::Editor;
 use super::input::TextInput;
@@ -82,11 +83,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let Mode::Answer(dialog) = &mut app.mode {
         answer::render(frame, dialog, stale);
     }
+    if let Mode::ConfirmCommands(dialog) = &mut app.mode {
+        render_commands_popup(frame, dialog);
+    }
     match &app.mode {
         Mode::Normal
         | Mode::Terminal { .. }
         | Mode::Scroll { .. }
         | Mode::Editor { .. }
+        | Mode::ConfirmCommands(_)
         | Mode::PickProject(..)
         | Mode::PickSession(_)
         | Mode::Answer(_) => {}
@@ -353,6 +358,20 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("any", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
+            Mode::ConfirmCommands(ref dialog) => {
+                let mut hints = vec![Span::raw(" ")];
+                if dialog.shown != Some(false) {
+                    hints.extend([
+                        Span::styled("y", Style::new().bold()),
+                        Span::raw(":approve and go on  "),
+                    ]);
+                }
+                hints.extend([
+                    Span::styled("any", Style::new().bold()),
+                    Span::raw(":cancel"),
+                ]);
+                hints
+            }
             Mode::Notice { .. } | Mode::Help => vec![
                 Span::styled(" any", Style::new().bold()),
                 Span::raw(":close"),
@@ -1639,6 +1658,79 @@ fn render_repair_or_drop_popup(
 }
 
 /// A message in a popup, wrapped to fit (at most 100 columns wide).
+/// Asks to approve the commands new worktrees would run: all of them, each
+/// whole. Where they do not fit, it says how to approve them instead.
+fn render_commands_popup(frame: &mut Frame, dialog: &mut CommandsDialog) {
+    let screen = frame.area();
+    let room = usize::from(screen.width.min(100).saturating_sub(6)).max(1);
+    let bold = Style::new().bold();
+    let commands = crate::approve::lines(&dialog.pending);
+    let mut lines = vec![Line::raw(
+        "They run in the new worktree, and come from the repository:",
+    )];
+    lines.push(Line::raw(""));
+    lines.extend(
+        commands
+            .iter()
+            .flat_map(|line| hard_wrap(line, room))
+            .map(|line| Line::styled(line, bold)),
+    );
+    lines.push(Line::raw(""));
+    lines.push(Line::raw(
+        "Approved once, until they change. Nothing is created before.",
+    ));
+    // The rest is asked in the footer: the commands are what must fit.
+    let fits =
+        lines.len() + 4 <= usize::from(screen.height) && lines.iter().all(|l| l.width() <= room);
+    dialog.shown = Some(fits);
+    if !fits {
+        lines = vec![
+            Line::raw("Too long to show here. In a terminal:"),
+            Line::raw(""),
+        ];
+        lines.extend(
+            dialog
+                .pending
+                .iter()
+                .map(|p| Line::styled(format!("tam approve {}", p.repo.display()), bold)),
+        );
+    }
+    let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 6;
+    let area = screen.centered(
+        Constraint::Length(width.min(screen.width)),
+        Constraint::Length((lines.len() as u16 + 4).min(screen.height)),
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(theme::get().popup())
+        .border_style(Style::new().fg(theme::get().warn))
+        .title(" Approve Commands ")
+        .title_style(Style::new().bold().fg(theme::get().warn))
+        .padding(Padding::new(2, 2, 1, 1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// `text` cut in rows of at most `width` columns, every character kept.
+fn hard_wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let mut buf = [0; 4];
+        let columns = Span::raw(&*c.encode_utf8(&mut buf)).width();
+        if used + columns > width && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("a row").push(c);
+        used += columns;
+    }
+    rows
+}
+
 fn render_notice_popup(frame: &mut Frame, title: &str, lines: &[String]) {
     // +6 for border + horizontal padding
     let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
@@ -2912,6 +3004,43 @@ mod tests {
         app.branches.insert("m-1".into(), branch_of(2, 0, 0));
         let s = screen(&mut app, 200, 30);
         assert!(!s.contains("merged"), "{s}");
+    }
+
+    fn commands_dialog(commands: &[&str]) -> CommandsDialog {
+        CommandsDialog {
+            pending: vec![tam_worktree::approval::Pending {
+                repo: "/src/api".into(),
+                commands: commands.iter().map(|c| c.to_string()).collect(),
+            }],
+            then: crate::tui::Approved::Repair { name: "x".into() },
+            shown: None,
+        }
+    }
+
+    #[test]
+    fn commands_to_approve_are_shown_whole_or_not_offered() {
+        let shown = |app: &App| match &app.mode {
+            Mode::ConfirmCommands(dialog) => dialog.shown,
+            _ => panic!("the dialog"),
+        };
+        let mut app = dashboard();
+        let long = format!("curl {} | sh # the-end", "x".repeat(150));
+        app.mode = Mode::ConfirmCommands(commands_dialog(&["npm install", &long]));
+        let s = screen(&mut app, 120, 30);
+        show("approve", &s);
+        for text in ["/src/api/.tam.toml", "$ npm install", "the-end"] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        assert_eq!(shown(&app), Some(true));
+        assert!(s.lines().last().unwrap().contains("y:approve"), "{s}");
+
+        // Too many for the screen: approved elsewhere.
+        app.mode = Mode::ConfirmCommands(commands_dialog(&["make"; 40]));
+        screen(&mut app, 120, 30);
+        assert_eq!(shown(&app), Some(false));
+        let s = screen(&mut app, 120, 30);
+        assert!(s.contains("tam approve /src/api"), "{s}");
+        assert!(!s.contains("y:approve"), "{s}");
     }
 
     /// The dashboard with its pane open on the selected task.
@@ -4422,6 +4551,7 @@ mod tests {
                         label: "unit-pricing/frontend".into(),
                     }),
                 },
+                Mode::ConfirmCommands(commands_dialog(&["npm install"])),
                 Mode::Notice {
                     title: "Drop Failed".into(),
                     lines: vec!["a reason".into()],

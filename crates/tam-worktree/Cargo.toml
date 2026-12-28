@@ -17,5 +17,6 @@ colored = { workspace = true }
 dirs = { workspace = true }
 globset = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 tempfile = "3"
 toml = { workspace = true }

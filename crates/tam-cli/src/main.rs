@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
@@ -23,6 +24,7 @@ macro_rules! eprintln {
     };
 }
 
+mod approve;
 mod brief;
 mod chat;
 mod cli;
@@ -352,6 +354,8 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
 
+        Commands::Approve { repo } => approve::run(repo.as_deref())?,
+
         Commands::Repair { name } => {
             let mut client = client::Client::connect().await?;
             // Fresh health, to know which worktrees are gone.
@@ -377,6 +381,11 @@ async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let wt_config = tam_worktree::config::load_config()?;
+            if wt_config.auto_init {
+                // The others are refused below, with why.
+                let recreated = members.iter().filter(|m| health::repairable(m));
+                approve::ensure(recreated.filter_map(|m| m.repo_root.as_deref()))?;
+            }
             let mut failed = false;
             for member in &members {
                 let label = task.member_label(member);
@@ -797,6 +806,9 @@ async fn new_members(
     let cwd = std::fs::canonicalize(".")?;
     let wt_config = tam_worktree::config::load_config()?;
     let roots = repos::resolve(repos, &cwd, || repos::discover(&wt_config))?;
+    if wt_config.auto_init {
+        approve::ensure(roots.iter().map(PathBuf::as_path))?;
+    }
     let members = repos::new_members(&roots, name, &wt_config)?;
     let task = client.create_members(name, members, source, join).await?;
     // They joined last, in order.

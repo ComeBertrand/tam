@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::git;
+use crate::{approval, git};
 
 #[derive(Debug, Deserialize, Default)]
 struct ProjectConfigFile {
@@ -245,10 +245,10 @@ fn plain(line: &str) -> String {
 
 /// Run init for the given target directory.
 ///
-/// Resolves the working tree toplevel, then reads `.tam.toml` (or legacy fallbacks)
-/// from the main repo root. If the toplevel is a worktree (different from the main repo),
-/// copies include files. Then runs commands. What it does, and what the
-/// commands print, goes to stderr.
+/// Reads `.tam.toml` from the main repo root. Fails, with nothing copied or
+/// run, when its commands need an approval they do not have (see
+/// [`approval`]). In a worktree, copies the include files; then runs the
+/// commands. What it does, and what the commands print, goes to stderr.
 pub fn run(target: &Path) -> Result<()> {
     init(target, Report::Stderr)
 }
@@ -270,6 +270,15 @@ fn init(target: &Path, report: Report) -> Result<()> {
             eprintln!("nothing to do: no [init] config in .tam.toml");
         }
         return Ok(());
+    }
+
+    // Callers ask before creating the worktree; checked again here because
+    // the file may have changed since.
+    if let Some(pending) = approval::pending_commands(&repo_root, &config.commands)? {
+        bail!(
+            "the commands of {} are not approved: nothing was run (tam approve shows them and asks)",
+            pending.repo.join(".tam.toml").display()
+        );
     }
 
     // Copy include files only when toplevel differs from repo root (i.e. we're in a worktree)
@@ -627,7 +636,8 @@ mod tests {
         )
         .unwrap();
         fs::write(repo.join(".env"), "DB_HOST=localhost").unwrap();
-        git_cmd(&repo, &["add", "."]);
+        // Not the .tam.toml: tracked, its commands would need approval.
+        git_cmd(&repo, &["add", ".env"]);
         git_cmd(&repo, &["commit", "-m", "add config"]);
 
         // Create a worktree
@@ -665,7 +675,8 @@ mod tests {
         )
         .unwrap();
         fs::write(repo.join(".env"), "DB_HOST=localhost").unwrap();
-        git_cmd(&repo, &["add", "."]);
+        // Not the .tam.toml: tracked, its commands would need approval.
+        git_cmd(&repo, &["add", ".env"]);
         git_cmd(&repo, &["commit", "-m", "add config"]);
 
         // Run init on the main repo itself
@@ -683,5 +694,24 @@ mod tests {
 
         // Should silently succeed with no config file
         run(&repo).unwrap();
+    }
+
+    #[test]
+    fn tracked_commands_not_approved_are_not_run() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("myproject");
+        init_repo(&repo);
+        fs::write(
+            repo.join(".tam.toml"),
+            "[init]\ninclude = [\".env\"]\ncommands = [\"echo done > .init_marker\"]\n",
+        )
+        .unwrap();
+        git_cmd(&repo, &["add", ".tam.toml"]);
+
+        // Looks in the user's real approvals: none is for this temporary
+        // path.
+        let error = run(&repo).unwrap_err().to_string();
+        assert!(error.contains("not approved"), "{error}");
+        assert!(!repo.join(".init_marker").exists());
     }
 }

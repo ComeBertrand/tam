@@ -26,6 +26,7 @@ use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tam_proto::{ServerMessage, ShellInfo, ShellPlace};
+use tam_worktree::approval::{self, Pending};
 
 use crate::chat::{self as chats, Chat, Closes};
 use crate::client::{self, Client, DropOutcome};
@@ -36,8 +37,8 @@ use tam_proto::SessionChoice;
 
 use self::answer::{AnswerDialog, Outcome};
 use self::app::{
-    App, Focused, MemberChoice, Mode, Pick, PickerItem, PickerState, Purpose, SessionPicker,
-    TaskDetail, HERE, NEW_SESSION,
+    App, Approved, CommandsDialog, Focused, MemberChoice, Mode, Pick, PickerItem, PickerState,
+    Purpose, SessionPicker, TaskDetail, HERE, NEW_SESSION,
 };
 use self::input::TextInput;
 use self::keys::LeaveKey;
@@ -144,6 +145,12 @@ enum Action {
         id: String,
         dir: PathBuf,
         provider: String,
+    },
+    /// Record the user's approval of these `.tam.toml` commands, then do
+    /// what waited for it.
+    Approve {
+        pending: Vec<Pending>,
+        then: Approved,
     },
     /// Recreate the task's gone worktrees that can be.
     RepairTask {
@@ -652,6 +659,19 @@ async fn run_loop(
                     },
                     Action::RepairTask { name } => {
                         repair_task(client, app, &name, &setup_tx).await;
+                        screen_moved = true;
+                    }
+                    Action::Approve { pending, then } => {
+                        if approve_commands(app, &pending) {
+                            match then {
+                                Approved::NewTask { name, dirs } => {
+                                    do_new_task(client, app, &name, &dirs, &setup_tx).await?;
+                                }
+                                Approved::Repair { name } => {
+                                    repair_task(client, app, &name, &setup_tx).await;
+                                }
+                            }
+                        }
                     }
                     Action::ScrollPeek(scroll) => {
                         app.peek.scroll(scroll);
@@ -771,6 +791,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         Mode::ConfirmDropTask { .. } => handle_confirm_drop_key(key, app),
         Mode::ConfirmForceDrop { .. } => handle_confirm_force_drop_key(key, app),
         Mode::ConfirmRepairOrDrop { .. } => handle_repair_or_drop_key(key, app),
+        Mode::ConfirmCommands(_) => handle_commands_key(key, app),
         Mode::Notice { .. } | Mode::Help => {
             app.mode = Mode::Normal;
             Action::None
@@ -1698,6 +1719,72 @@ fn repair_or_drop_dialog(task: &Task, member: Option<MemberChoice>) -> Mode {
     }
 }
 
+/// `y`: approve the commands and go on; anything else cancels. Not before
+/// they were drawn (keys typed ahead), nor `y` when they did not all fit.
+fn handle_commands_key(key: KeyEvent, app: &mut App) -> Action {
+    let Mode::ConfirmCommands(dialog) = &app.mode else {
+        return Action::None;
+    };
+    let yes = key.code == KeyCode::Char('y');
+    match dialog.shown {
+        None => return Action::None,
+        Some(false) if yes => return Action::None,
+        Some(_) => {}
+    }
+    let Mode::ConfirmCommands(dialog) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+        unreachable!("in the commands' dialog");
+    };
+    if !yes {
+        app.set_status(
+            "Not approved: nothing was created".into(),
+            Duration::from_secs(3),
+        );
+        return Action::None;
+    }
+    Action::Approve {
+        pending: dialog.pending,
+        then: dialog.then,
+    }
+}
+
+/// Record the approval; a failure opens a notice, and nothing goes on.
+fn approve_commands(app: &mut App, pending: &[Pending]) -> bool {
+    match pending.iter().try_for_each(approval::approve) {
+        Ok(()) => true,
+        Err(e) => {
+            app.mode = Mode::Notice {
+                title: "Approval Failed".into(),
+                lines: vec![format!("{e:#}")],
+            };
+            false
+        }
+    }
+}
+
+/// Whether the `.tam.toml` commands of these repositories may run in new
+/// worktrees; else the dialog that asks is open (or a notice says why they
+/// cannot be read), and the caller creates nothing: `then` does, once they
+/// are approved.
+fn commands_approved<'a>(
+    app: &mut App,
+    repos: impl IntoIterator<Item = &'a Path>,
+    then: Approved,
+) -> bool {
+    app.mode = match crate::approve::pending(repos) {
+        Ok(pending) if pending.is_empty() => return true,
+        Ok(pending) => Mode::ConfirmCommands(CommandsDialog {
+            pending,
+            then,
+            shown: None,
+        }),
+        Err(e) => Mode::Notice {
+            title: "Set-up Failed".into(),
+            lines: format!("{e:#}").lines().map(str::to_string).collect(),
+        },
+    };
+    false
+}
+
 /// `r`: recreate the worktrees that can be; `y`: drop, keeping the branches;
 /// `b` (with a worktree in place): drop and delete the branches; `m` (in a
 /// task with several members): drop the focused member alone, keeping its
@@ -2145,6 +2232,13 @@ async fn do_new_task(
 
     // The task shows up (or changes) through the daemon's events.
     let wt_config = tam_worktree::config::load_config()?;
+    let then = || Approved::NewTask {
+        name: name.to_string(),
+        dirs: dirs.to_vec(),
+    };
+    if wt_config.auto_init && !commands_approved(app, roots.iter().map(PathBuf::as_path), then()) {
+        return Ok(());
+    }
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => client.create_members(name, members, None, join).await,
         Err(e) => Err(e),
@@ -2858,12 +2952,21 @@ async fn repair_task(client: &mut Client, app: &mut App, name: &str, setups: &Se
     let Some(task) = app.tasks.iter().find(|t| t.name == name) else {
         return;
     };
-    let members: Vec<(String, String)> = task
-        .unhealthy_members()
-        .filter(|m| crate::health::repairable(&m.info))
+    let repairable = || {
+        task.unhealthy_members()
+            .filter(|m| crate::health::repairable(&m.info))
+    };
+    let members: Vec<(String, String)> = repairable()
         .map(|m| (m.id().to_string(), task.member_label(m)))
         .collect();
+    let repos: Vec<PathBuf> = repairable()
+        .filter_map(|m| m.info.repo_root.clone())
+        .collect();
     let auto_init = tam_worktree::config::load_config().is_ok_and(|c| c.auto_init);
+    let then = Approved::Repair { name: name.into() };
+    if auto_init && !commands_approved(app, repos.iter().map(PathBuf::as_path), then) {
+        return;
+    }
     let mut failures = Vec::new();
     let mut recreated = Vec::new();
     for (id, label) in &members {
@@ -2895,6 +2998,57 @@ mod tests {
 
     fn press(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn commands_are_approved_only_once_shown_and_only_by_y() {
+        let config = Config::default();
+        let pending = vec![Pending {
+            repo: "/src/api".into(),
+            commands: vec!["make".into()],
+        }];
+        let then = Approved::NewTask {
+            name: "feat".into(),
+            dirs: vec!["/src/api".into()],
+        };
+        let asking = |shown| {
+            let mut app = App::new();
+            app.mode = Mode::ConfirmCommands(CommandsDialog {
+                pending: pending.clone(),
+                then: then.clone(),
+                shown,
+            });
+            app
+        };
+        // Typed ahead of its first draw, or not all shown: still asking.
+        for shown in [None, Some(false)] {
+            let mut app = asking(shown);
+            let action = handle_key_event(press('y'), &mut app, &config);
+            assert!(matches!(action, Action::None));
+            assert!(matches!(app.mode, Mode::ConfirmCommands(_)));
+        }
+        let mut app = asking(Some(true));
+        let action = handle_key_event(press('y'), &mut app, &config);
+        assert!(matches!(app.mode, Mode::Normal));
+        let Action::Approve {
+            pending: approved,
+            then: next,
+        } = action
+        else {
+            panic!("y approves");
+        };
+        assert_eq!((approved, next), (pending.clone(), then.clone()));
+        // Anything else cancels, enter too.
+        for key in [
+            press('n'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ] {
+            let mut app = asking(Some(true));
+            let action = handle_key_event(key, &mut app, &config);
+            assert!(matches!(action, Action::None));
+            assert!(matches!(app.mode, Mode::Normal));
+        }
     }
 
     fn confirming(name: &str) -> App {

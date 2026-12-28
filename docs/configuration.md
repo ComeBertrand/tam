@@ -104,3 +104,15 @@ commands = ["npm install"]
 ```
 
 `tam new` and `tam repair` print what the commands print. The dashboard runs them in the background: its header says `setting up NAME…`, the agents start once they are done, and if a command fails, a notice shows the end of its output (the agents start all the same). The commands have no input there. If you quit the dashboard meanwhile, the command running finishes on its own, but the next ones and the agents do not start, so `q` asks you to press it again.
+
+### Approving the commands
+
+A `.tam.toml` tracked by git comes with the repository, so a pull can add a command to it. Its commands run only once you approved them:
+
+- `tam new`, `tam repair` and the dashboard show the commands and ask, before they create anything. A no creates nothing.
+- You are asked once per repository and content: again when a command changes, not when only `include` does.
+- Without a terminal, or from an agent, `tam new` and `tam repair` create nothing, exit 1 and print the commands. Run `tam approve [REPO]` in a terminal of your own (a tam shell will do), then again what failed. `tam approve` refuses to run for an agent.
+
+A `.tam.toml` git does not track (ignored, or never added) is your own file: no approval is asked. Without `auto_init`, nothing runs, so nothing is asked either.
+
+The approvals are files in `~/.local/share/tam/approvals` (or `$XDG_DATA_HOME/tam/approvals`), each with the repository and the commands approved; delete one to be asked again. They cover the text of the commands only: a script a command runs (`./setup.sh`, `make`) can change without a new question. Nor do they protect you from a program running as you, which could write them.

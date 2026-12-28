@@ -13,6 +13,7 @@ use crate::config::{CustomCommand, ScrollMode};
 use crate::task::{Member, Task, TaskStatus};
 
 use ratatui::layout::Rect;
+use tam_worktree::approval::Pending;
 
 use super::answer::AnswerDialog;
 use super::branch::{self, BranchState, Observation};
@@ -59,6 +60,9 @@ pub enum Mode {
         title: String,
         lines: Vec<String>,
     },
+    /// Asks to approve the `.tam.toml` commands new worktrees would run
+    /// (`tam_worktree::approval`); nothing is created before.
+    ConfirmCommands(CommandsDialog),
     /// A task with a worktree gone or unusable (`lines` say what): recreate
     /// the worktrees that can be (`repairable`), or drop the task. Deleting
     /// branches is offered only when some worktree is `in_place`: a drop keeps
@@ -132,6 +136,25 @@ impl Mode {
             _ => None,
         }
     }
+}
+
+/// Commands to approve, and what waits for it.
+#[derive(Debug, Clone)]
+pub struct CommandsDialog {
+    pub pending: Vec<Pending>,
+    pub then: Approved,
+    /// Whether the last draw showed all of them (`None`: not drawn yet).
+    /// What was not shown cannot be approved.
+    pub shown: Option<bool>,
+}
+
+/// What is done once the commands are approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approved {
+    /// `Action::DoNewTask`.
+    NewTask { name: String, dirs: Vec<PathBuf> },
+    /// `Action::RepairTask`.
+    Repair { name: String },
 }
 
 /// What the repository picker picks for.

@@ -638,6 +638,22 @@ adopt). `tam-cli` depends on all three.
   `show_notice`), keys dropped until typing pauses so that a held one does
   not close it. `q` meanwhile asks for a second one (`App::may_quit`): the
   commands still to run and the agents' start go with the dashboard.
+- **Approval of `.tam.toml` commands (#115)** — `tam_worktree::approval`: the
+  commands of a `.tam.toml` git tracks (`ls-files`, any case; git unable to
+  tell counts as tracked) run only once the user approved them; an
+  untracked file is the user's own, never asked about. An approval is a file
+  `$XDG_DATA_HOME/tam/approvals/<sha256 of the main checkout and the
+  commands>`: once per content, no list to rewrite. Asked before anything is
+  created, with `auto_init` only: `approve::ensure` in `tam new` and `tam
+  repair` (`tam-cli/src/approve.rs`; also `tam approve [REPO]`), refused
+  without a terminal or with `TAM_AGENT_ID` set (a guard: an agent runs as
+  the user); `commands_approved` in `do_new_task`/`repair_task` opens
+  `Mode::ConfirmCommands` (`y` only, once drawn and only if every command
+  was shown whole: `CommandsDialog::shown`), whose `Action::Approve` records
+  it and runs them again. `init::run` checks again what it is about to run.
+  Commands are shown with control and invisible characters escaped
+  (`Pending::lines`), and never logged by the dashboard. Clients only: the
+  daemon runs no init.
 - **Printing** — every `tam-cli` module prints through `println!`/`eprintln!`
   redefined at the crate root (`output.rs`, #38): a closed stdout (`tam ps |
   head -1`) exits 0 quietly instead of panicking. Not `SIGPIPE`'s default: it
@@ -1442,6 +1458,12 @@ cargo test
   set-up and a repair: by hand in the sandbox, the dashboard under `script
   -qfc`, commands echoing a marker on both streams, the marker not in the
   log.
+- Approval: `approval.rs` (tracked or not, once per content, git unable to
+  tell, escapes shown), `init.rs` (the guard), the CLI's `approve.rs` (one
+  test, the real `tam` without a terminal: `new` and `repair` refused with
+  nothing created, then approved, a change asked again, an untracked file
+  not), `mod.rs`/`ui.rs` (the dialog's keys, commands too long to show).
+  The question on a terminal: by hand in the sandbox, under `script -qfc`.
 - Scrolling and nvim (#98): `peek.rs` (pages: the pane less two lines,
   stopping at the oldest line and live), `config.rs` (`scroll_mode`,
   `nvim-plain`), `editor.rs` (stand-ins for nvim, `sh -c SCRIPT nvim

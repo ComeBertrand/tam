@@ -1773,6 +1773,7 @@ dependencies = [
  "dirs",
  "globset",
  "serde",
+ "sha2",
  "tempfile",
  "toml",
 ]

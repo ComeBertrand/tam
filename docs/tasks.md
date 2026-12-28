@@ -52,6 +52,7 @@ tam adopt [PATH]               Make a worktree created outside tam a task
 tam adopt PATH -n NAME         ... named NAME (default: its branch)
 tam adopt PATH --join TASK     ... or a new member of an existing task
 tam repair NAME                Recreate a worktree deleted outside tam
+tam approve [REPO]             Approve the commands REPO's .tam.toml runs in new worktrees
 
 tam merge INTO FROM...         Move the members of tasks FROM into task INTO (FROM tasks go)
 tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (default: its branch)
@@ -62,6 +63,8 @@ NAME is a task name, or TASK/MEMBER for one member of the task.
 ## Creating a task
 
 `tam new` names a repository by a path to it (or to any directory in it), or by its project name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two projects share a name). It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
+
+With `auto_init`, the commands of a `.tam.toml` tracked by git must be approved first, or nothing is created: see [Approving the commands](configuration.md#approving-the-commands).
 
 ## Dropping a task
 

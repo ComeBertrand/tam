@@ -89,7 +89,7 @@ The daemon checks every task's worktree against git (`git worktree list`) when i
 
 ## Snoozing
 
-`tam snooze NAME WHEN` puts a task or a [chat](chats.md) out of the way for a time: `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
+`tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task or a [chat](chats.md) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
 
 - `30m`, `3h`: from now;
 - `tomorrow`, `monday` (the next one), `3d`, `2w`, `2027-01-04`: that day at 9:00, or at a time that follows (`tam snooze fix monday 14:00`);

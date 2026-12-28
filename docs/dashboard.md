@@ -62,6 +62,7 @@ Shells (your `$SHELL`, run by the daemon) have rows too, named `Shell #1`, `Shel
 | `s` | Open a shell: where the selection is (`s` `enter`), or anywhere (see [Shells](#shells)) |
 | `N` | Name the selected chat or shell |
 | `d` | Drop: then `y` keeps the branch, `b` deletes it; in a task with several members, `m` drops the focused member only, `M` with its branch. Work that would be lost is shown for a second confirmation. On a `gone` task, `r` recreates the worktree instead |
+| `z` | Snooze the task or chat, or wake it (see [Snoozing](#snoozing)) |
 | `/` | Filter (see [Filter and prompts](#filter-and-prompts)) |
 | `tab` | Switch between grouped by repository and attention first |
 | `?` | List every key, custom commands included |
@@ -110,6 +111,12 @@ On a chat: `enter` types into it, starting its agent first when none runs (in th
 ## Shells
 
 `s` opens a picker of where a shell can go. Its first item is where the selection is: the worktree of the member the pane shows, a chat's main checkout, or where the selected shell runs (another one there); its name is in the filter already, so `s` `enter` opens a shell there. The name is shown selected: the first character you type (or paste) replaces it, the first backspace clears it, and `←`/`→` keep it to edit. Then come your home (`~`), the directory the dashboard was started in, a path to type (`~/` is home), and the projects and worktrees `t` lists. A shell opens in exactly the directory picked: in a task's worktree it goes below that task, in a main checkout with its repository, anywhere else on its own, named after its directory; from there, `cd` where you like. The new shell is selected and has the keyboard at once. It runs in the environment the dashboard was started from, through `[spawn] wrapper` as an agent does, without `TAM_AGENT_ID`: what you type there is yours. It keeps running when you quit the dashboard, until it exits (`exit`, ctrl-d) or you close it; dropping its task or member closes it, and the drop dialog says how many shells go with it. A daemon restart closes every shell. On a shell: `enter` types into it (`ctrl-]` comes back to the list), `f` and `shift-enter` attach, `v` scrolls its history, `s` `enter` opens another one in the same place, `N` names it (an empty name: its number again; the name is the dashboard's and `tam ps`'s label, kept while the shell runs), `x` and `d` close it after you confirm (what runs in it stops; nothing on disk changes); `p` does nothing. The pane is its screen, titled with its name, where it runs and what it is doing (`Shell #2 · fix-rate-limit · cargo test`, `logs · ~`). A shell that closes while selected leaves the selection on its task.
+
+## Snoozing
+
+`z` puts the selected task or chat out of the list for a time. It asks until when: 3 hours, tomorrow, Monday, no end, or a time you type as `tam snooze` takes it (`2d`, `friday 14:00`). It is back earlier when something new happens: [Snoozing](tasks.md#snoozing) says what does.
+
+What is snoozed is one row, the last of the list in either order: how many, and when the next one comes back. With the selection on it the pane lists them, and `enter` (or `→`, or a click) shows them below it, dimmed, the next to come back first; `enter` or `←` folds them away again. They are not in the header's counts, nor in "need you", and `a` does not go to them. Otherwise a snoozed task or chat is one like any other: `enter` types into its agent (a prompt you type wakes it), its shells are below it, and the filter finds it, folded away or not. `z` on it wakes it.
 
 ## Filter and prompts
 

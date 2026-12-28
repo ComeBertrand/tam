@@ -434,8 +434,8 @@ adopt). `tam-cli` depends on all three.
   (`tui/answer.rs`, `Mode::Answer`) has no key since #98: the agent's own
   dialog is answered, in the pane. `a` goes there (#115,
   `App::next_request`): the agent `blocked` or on a `question` for the
-  longest (`App::requests`: every task and chat, the filter emptied if it
-  hides it) is selected, its member focused, and its pane has the keyboard
+  longest (`App::requests`: every task and chat but the snoozed ones, the
+  filter emptied if it hides it) is selected, its member focused, and its pane has the keyboard
   at the live screen. Pressed again on the one it went to last, still
   waiting (`request_shown`), it goes on to the next. Never on by itself once
   answered: keys still coming would answer another agent's. The dialog is
@@ -775,8 +775,9 @@ adopt). `tam-cli` depends on all three.
   member (`▸` marks `App::focused_member`); such a task's own row has
   its name only, no status (an agent's, so a member's). Below a member (or
   a task of one), a row per shell in its worktree (see Shells in the
-  dashboard). Task, chat and shell
-  rows are selected: `App::selected` indexes `App::visible_entries` (an
+  dashboard). Last, in either order, the snoozed ones' (`Row::Snoozed`: see
+  Snoozes). Task, chat and shell
+  rows, and that one, are selected: `App::selected` indexes `App::visible_entries` (an
   `app::Entry` each), found again after a change by `app::Pick` (a chat's
   or shell's id, a task's name: never a label); `App::table_offset` keeps the
   scroll between draws so the selected task's member and shell rows (and its group's
@@ -848,7 +849,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v` and `x` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x` and `z` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it but the agents' hooks and
   inbox, run before it), the key runs the
@@ -1263,6 +1264,24 @@ adopt). `tam-cli` depends on all three.
   run on what clap parsed: exit 2). `tam ps` (`ps::text`, all its tables)
   lists the snoozed ones last, in a table with WAKES for RUNS; `ps --json`
   leaves them in place, with a `snooze` key.
+  Dashboard: `App::visible_entries` leaves them out of the list (`Entry::
+  snooze`), then adds one entry, the last in either order, for them all
+  (`Entry::Snoozed`, `Pick::Snoozed`, `Row::Snoozed`: how many, when the next
+  wakes), followed by them (`App::snoozed_entries`: the next to wake first,
+  no groups, a task's members and shells below it) when `snoozed_open` or the
+  filter is not empty (`snoozed_shown`). That entry has no `App::focused`: the
+  keys on a task or agent do nothing there, `enter`, `h`/`l` and a click fold
+  and unfold it, the pane lists them (`tui/snooze.rs`, `pane`). Their rows
+  are dim but for the characters the filter matched (`table::dimmed`), with
+  `until …` after the name; neither the header's counts nor "need you" nor
+  the spinner nor `a` takes them, and git is not asked about those folded away
+  (`branch_due`). `z` (`snooze_or_wake`): awake, `Mode::Snooze`
+  (`SnoozeDialog`: `choices` are 3 hours, tomorrow, Monday, no end, as what
+  is typed matches them, before them the time typed when `when::parse` takes
+  it), then `Action::Snooze`; snoozed, `Action::Wake`. Snoozed from here, the
+  selection goes to the entry now in its place (`take_snoozed`), not along
+  with it. `App::reveal` unfolds them for an entry that must show (a shell
+  opened there, the one selected when the filter is emptied).
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
   owns, in a task member's worktree, a repository's main checkout or any
   directory (`tam-daemon/src/shell.rs`, handlers at the end of
@@ -1510,7 +1529,14 @@ cargo test
   `snooze.rs` (what ends one and what does not, no notification meanwhile,
   its time up, also while the daemon is down, refusals); the CLI's `when.rs`
   (what a text means at a given time and zone, a clock change), `ps.rs` and
-  `tests/snooze.rs` (the commands, their JSON and exit statuses). The CLI's
+  `tests/snooze.rs` (the commands, their JSON and exit statuses). The
+  dashboard's: `tui/snooze.rs` (the choices as one types, the keys, what the
+  pane lists), `ui.rs` on `snoozed_dashboard()` (one row in either order, the
+  rows below it and their colour, the counts, the filter, the pane, the
+  footer and help, `z` taken, every mode), `mod.rs` on `shell_app()` (`z` on
+  each kind of row, the dialog typed, pasted and clicked in, folding, the
+  selection as one leaves or comes back, git left alone, `reveal`), `log.rs`
+  (the time typed counted, never named). The CLI's
   tests of #114 share `tests/common` too: the real `tam`, one test per file.
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`

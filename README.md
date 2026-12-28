@@ -102,6 +102,7 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | `s` | Open a shell: in the selected worktree (`s` `enter`), at home, anywhere |
 | `x` | Stop the agent |
 | `d` | Drop the task |
+| `z` | Snooze: out of the list for a time, unless something new happens |
 | `v` | Scroll back through the agent's screen (`ctrl-b`/`ctrl-f` by page), or [read it in nvim](docs/configuration.md#scroll-mode) |
 | `/` | Filter |
 | `tab` | Group by repository, or most urgent first |

@@ -294,6 +294,7 @@ pub fn mode_name(app: &App) -> &'static str {
         Mode::NewTaskEnterName { .. } => "task_name",
         Mode::SpawnEnterPath(..) => "enter_path",
         Mode::PickSession(_) => "pick_session",
+        Mode::Snooze(_) => "snooze",
         Mode::ConfirmDropTask { .. } => "confirm_drop",
         Mode::ConfirmForceDrop { .. } => "confirm_force_drop",
         Mode::Notice { .. } => "notice",
@@ -322,6 +323,7 @@ fn typed_into_prompt(mode: &str, key: &KeyEvent) -> bool {
             | "task_name"
             | "enter_path"
             | "pick_session"
+            | "snooze"
             | "chat_name"
             | "shell_name"
             | "answer"
@@ -413,6 +415,10 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
         Action::RenameChat { id, name, .. } => {
             ("rename_chat", json!({ "target": id, "name": name }))
         }
+        Action::Snooze { target, until, .. } => {
+            ("snooze", json!({ "target": target, "until": until }))
+        }
+        Action::Wake { target, .. } => ("wake", json!({ "target": target })),
         Action::RenameShell { id, name, .. } => {
             ("rename_shell", json!({ "target": id, "name": name }))
         }
@@ -470,6 +476,7 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::snooze::SnoozeDialog;
     use super::*;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -688,6 +695,42 @@ mod tests {
         assert_eq!(lines[0]["ms"], 12.0);
         assert_eq!(lines[0]["status"], "Stopped fix");
         assert!(lines[0].get("to").is_none());
+    }
+
+    #[test]
+    fn a_snooze_says_until_when_not_what_was_typed() {
+        let (mut rec, log) = recorder();
+        let mut app = App::new();
+        let dialog = || SnoozeDialog::new("fix".into(), "fix".into());
+        press(&mut rec, &mut app, char_key('z'), Mode::Snooze(dialog()));
+        for c in "2d".chars() {
+            press(&mut rec, &mut app, char_key(c), Mode::Snooze(dialog()));
+        }
+        let before = rec.before(&mut app);
+        app.mode = Mode::Normal;
+        let action = Action::Snooze {
+            target: "fix".into(),
+            label: "fix".into(),
+            until: Some(1_800_000_000),
+        };
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        let input = Input::Key(&enter);
+        rec.input(&mut app, before, input, describe(&action), Duration::ZERO);
+        let lines = lines(log);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(
+            (&lines[0]["key"], &lines[0]["to"]),
+            (&"z".into(), &"snooze".into())
+        );
+        assert_eq!(
+            (&lines[1]["mode"], &lines[1]["chars"]),
+            (&"snooze".into(), &2.into())
+        );
+        assert_eq!(
+            (&lines[1]["action"], &lines[1]["target"]),
+            (&"snooze".into(), &"fix".into())
+        );
+        assert_eq!(lines[1]["until"], 1_800_000_000);
     }
 
     #[test]

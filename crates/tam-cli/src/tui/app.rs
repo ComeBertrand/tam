@@ -6,10 +6,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use tam_proto::{
     AgentInfo, AgentState, ChatInfo, MessageInfo, RunInfo, SessionInfo, ShellInfo, ShellPlace,
-    TaskInfo,
+    Snooze, TaskInfo,
 };
 
 use crate::chat::Chat;
+use crate::client::Listed;
 use crate::config::{CustomCommand, ScrollMode};
 use crate::task::{Member, Task, TaskStatus};
 
@@ -23,6 +24,7 @@ use super::fuzzy::fuzzy;
 use super::input::TextInput;
 use super::keys::LeaveKey;
 use super::peek::Peek;
+use super::snooze::SnoozeDialog;
 
 pub enum Mode {
     Normal,
@@ -40,6 +42,8 @@ pub enum Mode {
     /// What a new chat starts from: a new session, or one of its
     /// repository's.
     PickSession(SessionPicker),
+    /// Until when to snooze the selected task or chat.
+    Snooze(SnoozeDialog),
     ConfirmDropTask {
         name: String,
         /// The focused member, when the task has others: it can be dropped
@@ -261,6 +265,14 @@ pub enum Row<'a> {
         shell: &'a ShellInfo,
         tree: Option<Branch>,
     },
+    /// The head of the snoozed entries' section, the last one: how many,
+    /// when the next wakes, and whether their rows follow. Selected like a
+    /// task.
+    Snoozed {
+        count: usize,
+        next: Option<u64>,
+        open: bool,
+    },
 }
 
 /// Where the row of a shell in a worktree hangs below its task.
@@ -275,12 +287,13 @@ pub struct Branch {
 }
 
 /// What the list shows and the selection lands on: a chat, a task or a
-/// shell.
+/// shell, or the head of the snoozed ones (see [`Row::Snoozed`]).
 #[derive(Debug, Clone, Copy)]
 pub enum Entry<'a> {
     Chat(&'a Chat),
     Task(&'a Task),
     Shell(&'a ShellInfo),
+    Snoozed { count: usize, next: Option<u64> },
 }
 
 impl Entry<'_> {
@@ -291,19 +304,41 @@ impl Entry<'_> {
             Entry::Chat(chat) => Pick::Chat(chat.info.id.clone()),
             Entry::Task(task) => Pick::Task(task.name.clone()),
             Entry::Shell(shell) => Pick::Shell(shell.id.clone()),
+            Entry::Snoozed { .. } => Pick::Snoozed,
+        }
+    }
+
+    /// How to name it to the user.
+    pub fn label(&self) -> String {
+        match self {
+            Entry::Chat(chat) => chat.info.label(),
+            Entry::Task(task) => task.name.clone(),
+            Entry::Shell(shell) => shell.label(),
+            Entry::Snoozed { .. } => "snoozed".into(),
+        }
+    }
+
+    /// A task's or chat's snooze (`None`: awake; a shell has none, its
+    /// task may).
+    pub fn snooze(&self) -> Option<Snooze> {
+        match self {
+            Entry::Chat(chat) => chat.info.snooze.as_deref().copied(),
+            Entry::Task(task) => task.snooze,
+            Entry::Shell(_) | Entry::Snoozed { .. } => None,
         }
     }
 
     /// Where attention order puts it: the most urgent first, then by name.
-    /// Shells have no status: they are never sorted (see
+    /// Its status, to sort it by. `Idle` for a shell and the snoozed ones'
+    /// head, which have none and are never sorted (see
     /// [`App::visible_entries`]).
     fn urgency(&self) -> (u8, String) {
-        let (status, name) = match self {
-            Entry::Chat(chat) => (chat.status(), chat.info.label()),
-            Entry::Task(task) => (task.status(), task.name.clone()),
-            Entry::Shell(shell) => (TaskStatus::Idle, shell.label()),
+        let status = match self {
+            Entry::Chat(chat) => chat.status(),
+            Entry::Task(task) => task.status(),
+            Entry::Shell(_) | Entry::Snoozed { .. } => TaskStatus::Idle,
         };
-        (status.sort_priority(), name.to_lowercase())
+        (status.sort_priority(), self.label().to_lowercase())
     }
 }
 
@@ -316,6 +351,8 @@ pub enum Pick {
     Task(String),
     /// A shell, by id.
     Shell(String),
+    /// The head of the snoozed ones.
+    Snoozed,
 }
 
 /// What member actions (enter, attach, stop, answer, custom commands) apply
@@ -619,7 +656,8 @@ pub struct Hits {
     pub rows: Vec<Option<(usize, Option<String>)>>,
     /// The detail pane.
     pub pane: Option<Rect>,
-    /// The project picker's items, and the index of the first one shown.
+    /// The items of the picker open, or the snooze dialog's choices, and the
+    /// index of the first one shown.
     pub picker: Option<(Rect, usize)>,
 }
 
@@ -664,6 +702,9 @@ pub struct App {
     /// Git's view of members' worktrees, by member id.
     pub branches: HashMap<String, Observation>,
     pub order: Order,
+    /// The list shows the snoozed tasks and chats below their section's
+    /// head (see [`App::snoozed_shown`]).
+    pub snoozed_open: bool,
     /// The first row of the task list on screen (kept between draws, so
     /// the list scrolls only when the selection would leave it).
     pub table_offset: usize,
@@ -713,6 +754,7 @@ impl App {
             detail: None,
             branches: HashMap::new(),
             order: Order::default(),
+            snoozed_open: false,
             table_offset: 0,
             projects: None,
             discovering: false,
@@ -807,10 +849,12 @@ impl App {
     /// row, a row per chat), the section of the shells on main checkouts
     /// (the same), then a header row before each repository's tasks;
     /// attention first, chats and tasks in one list, then the shells on
-    /// main checkouts. Below a task with several members, a row per member;
-    /// below a member (or a task of one), a row per shell in its worktree.
+    /// main checkouts. Last, in either order, the head of the snoozed ones,
+    /// and when it is open, theirs, in one list. Below a task with several
+    /// members, a row per member; below a member (or a task of one), a row
+    /// per shell in its worktree.
     pub fn rows(&self) -> Vec<Row<'_>> {
-        let grouped = self.order == Order::Repo;
+        let mut grouped = self.order == Order::Repo;
         let mut rows = Vec::new();
         let mut group: Option<String> = None;
         let mut shells_header = false;
@@ -830,6 +874,12 @@ impl App {
                         rows.push(Row::Shells);
                     }
                     rows.push(Row::Shell { shell, tree: None });
+                    continue;
+                }
+                Entry::Snoozed { count, next } => {
+                    let open = self.snoozed_shown();
+                    rows.push(Row::Snoozed { count, next, open });
+                    grouped = false;
                     continue;
                 }
                 Entry::Task(task) => task,
@@ -869,11 +919,10 @@ impl App {
     /// the most urgent first, then the shells on main checkouts. A shell in
     /// a worktree follows its task, wherever the task is: its members'
     /// shells, in join order, each one's by number. Shells have no status:
-    /// never sorted.
+    /// never sorted. The snoozed chats and tasks are out of it: last, one
+    /// entry for them all, followed by them when it is open.
     pub fn visible_entries(&self) -> Vec<Entry<'_>> {
-        let chats = self.visible_chats().into_iter().map(Entry::Chat);
-        let tasks = self.visible_tasks().into_iter().map(Entry::Task);
-        let mut heads: Vec<Entry> = chats.chain(tasks).collect();
+        let mut heads = self.visible_heads(false);
         if self.order == Order::Attention {
             // Stable: chats keep their order, tasks theirs.
             heads.sort_by_cached_key(Entry::urgency);
@@ -881,25 +930,71 @@ impl App {
         let mut checkouts = Some(self.visible_checkout_shells());
         let mut entries = Vec::with_capacity(heads.len() + self.shells.len());
         for head in heads {
-            let Entry::Task(task) = head else {
-                entries.push(head);
-                continue;
-            };
             // Grouped: the shells on main checkouts come before the tasks.
-            if self.order == Order::Repo {
+            if self.order == Order::Repo && matches!(head, Entry::Task(_)) {
                 entries.extend(checkouts.take().into_iter().flatten().map(Entry::Shell));
             }
-            entries.push(head);
-            for member in &task.members {
-                entries.extend(
-                    self.member_shells(member.id())
-                        .into_iter()
-                        .map(Entry::Shell),
-                );
-            }
+            self.push_entry(&mut entries, head);
         }
         entries.extend(checkouts.into_iter().flatten().map(Entry::Shell));
+        let snoozed = self.snoozed_entries();
+        if !snoozed.is_empty() {
+            let next = snoozed.iter().filter_map(|e| e.snooze()?.until).min();
+            let count = snoozed.len();
+            entries.push(Entry::Snoozed { count, next });
+            if self.snoozed_shown() {
+                for head in snoozed {
+                    self.push_entry(&mut entries, head);
+                }
+            }
+        }
         entries
+    }
+
+    /// The chats, then the tasks, that the filter matches: those snoozed, or
+    /// the others.
+    fn visible_heads(&self, snoozed: bool) -> Vec<Entry<'_>> {
+        let chats = self.visible_chats().into_iter().map(Entry::Chat);
+        let tasks = self.visible_tasks().into_iter().map(Entry::Task);
+        let mut heads: Vec<Entry> = chats.chain(tasks).collect();
+        heads.retain(|e| e.snooze().is_some() == snoozed);
+        heads
+    }
+
+    /// The snoozed chats and tasks that the filter matches, the next to
+    /// wake first, those without an end last.
+    pub fn snoozed_entries(&self) -> Vec<Entry<'_>> {
+        let mut snoozed = self.visible_heads(true);
+        snoozed.sort_by_cached_key(|e| {
+            let until = e.snooze().and_then(|s| s.until);
+            (until.unwrap_or(u64::MAX), e.label().to_lowercase())
+        });
+        snoozed
+    }
+
+    /// Whether the list shows the snoozed entries: once their head is
+    /// unfolded, or the filter looks for one.
+    pub fn snoozed_shown(&self) -> bool {
+        self.snoozed_open || !self.filter.is_empty()
+    }
+
+    /// Show the snoozed entries below their head, or fold them away (the
+    /// selection stays on the head).
+    pub fn fold_snoozed(&mut self, open: bool) {
+        let prev = self.pick();
+        self.snoozed_open = open;
+        self.reselect(prev);
+    }
+
+    /// Add a chat or a task and, below a task, the shells in its worktrees.
+    fn push_entry<'a>(&'a self, entries: &mut Vec<Entry<'a>>, head: Entry<'a>) {
+        entries.push(head);
+        if let Entry::Task(task) = head {
+            for member in &task.members {
+                let shells = self.member_shells(member.id());
+                entries.extend(shells.into_iter().map(Entry::Shell));
+            }
+        }
     }
 
     /// The shells in a member's worktree, by number.
@@ -977,11 +1072,33 @@ impl App {
             .collect()
     }
 
-    /// Empty the filter, the entry found with it still selected.
+    /// Empty the filter, the entry found with it still selected (a snoozed
+    /// one: its section unfolds).
     pub fn clear_filter(&mut self) {
         let prev = self.pick();
         self.filter.clear();
+        if let Some(prev) = &prev {
+            self.reveal(prev);
+        }
         self.reselect(prev);
+    }
+
+    fn is_visible(&self, pick: &Pick) -> bool {
+        self.visible_entries().iter().any(|e| e.pick() == *pick)
+    }
+
+    /// Take away what hides an entry: the filter, then the fold of the
+    /// snoozed ones. An entry the list does not have changes nothing of the
+    /// fold.
+    pub fn reveal(&mut self, pick: &Pick) {
+        if !self.is_visible(pick) {
+            self.filter.clear();
+            self.filter_active = false;
+        }
+        if !self.is_visible(pick) {
+            let open = std::mem::replace(&mut self.snoozed_open, true);
+            self.snoozed_open = open || self.is_visible(pick);
+        }
     }
 
     /// The project list was looked for: keep it, and show it in the picker
@@ -1053,27 +1170,27 @@ impl App {
         self.visible_entries().get(self.selected).copied()
     }
 
-    /// The selected task (`None` when a chat or a shell is selected).
+    /// The selected task (`None` when the selection is on anything else).
     pub fn selected_task(&self) -> Option<&Task> {
         match self.selected_entry()? {
             Entry::Task(task) => Some(task),
-            Entry::Chat(_) | Entry::Shell(_) => None,
+            Entry::Chat(_) | Entry::Shell(_) | Entry::Snoozed { .. } => None,
         }
     }
 
-    /// The selected chat (`None` when a task or a shell is selected).
+    /// The selected chat (`None` when the selection is on anything else).
     pub fn selected_chat(&self) -> Option<&Chat> {
         match self.selected_entry()? {
             Entry::Chat(chat) => Some(chat),
-            Entry::Task(_) | Entry::Shell(_) => None,
+            Entry::Task(_) | Entry::Shell(_) | Entry::Snoozed { .. } => None,
         }
     }
 
-    /// The selected shell (`None` when a task or a chat is selected).
+    /// The selected shell (`None` when the selection is on anything else).
     pub fn selected_shell(&self) -> Option<&ShellInfo> {
         match self.selected_entry()? {
             Entry::Shell(shell) => Some(shell),
-            Entry::Task(_) | Entry::Chat(_) => None,
+            Entry::Task(_) | Entry::Chat(_) | Entry::Snoozed { .. } => None,
         }
     }
 
@@ -1182,7 +1299,7 @@ impl App {
                 member: member.id().to_string(),
             });
         match focus {
-            Some(focus) if self.visible_tasks().iter().any(|t| t.name == focus.task) => {
+            Some(focus) if self.is_visible(&Pick::Task(focus.task.clone())) => {
                 self.select(&Pick::Task(focus.task.clone()));
                 self.focus = Some(focus);
             }
@@ -1190,22 +1307,38 @@ impl App {
         }
     }
 
-    /// A shell just opened from the dashboard: listed, selected (the filter
-    /// emptied if it would hide it), and given the keyboard.
+    /// A shell just opened from the dashboard: listed, selected (what would
+    /// hide it taken away: see [`App::reveal`]), and given the keyboard.
     pub fn take_shell(&mut self, shell: ShellInfo) {
         let id = shell.id.clone();
         self.upsert_shell(shell);
         let pick = Pick::Shell(id.clone());
-        if !self.visible_entries().iter().any(|e| e.pick() == pick) {
-            self.filter.clear();
-            self.filter_active = false;
-        }
+        self.reveal(&pick);
         self.select(&pick);
         // Not shown (its member is in no task we know of yet): the pane
         // would show something else.
         if self.pick() == Some(pick) {
             self.mode = Mode::Terminal { agent: id };
         }
+    }
+
+    /// The daemon's view of a task or chat it just snoozed or woke.
+    pub fn update_listed(&mut self, entry: Listed) {
+        match entry {
+            Listed::Task(info) => self.update_task_info(info),
+            Listed::Chat(info) => self.upsert_chat(*info),
+        }
+    }
+
+    /// The selected task or chat was snoozed: the selection goes to the
+    /// entry now in its place, as for a closed chat, never with it to the
+    /// snoozed ones (several are often snoozed in a row).
+    pub fn take_snoozed(&mut self, entry: Listed) {
+        let place = self.selected;
+        self.update_listed(entry);
+        self.selected = place;
+        self.clamp_selection();
+        self.sync_focus();
     }
 
     /// Where a shell runs, as the user knows it (see [`shell_place`]).
@@ -1268,14 +1401,16 @@ impl App {
         }
     }
 
-    /// The agents of every task and chat (also those the filter hides) that
-    /// wait on an answer, a question or a permission: the one that has
-    /// waited the longest first.
+    /// The agents of every task and chat (also those the filter hides, not
+    /// the snoozed ones: put aside) that wait on an answer, a question or a
+    /// permission: the one that has waited the longest first.
     pub fn requests(&self) -> Vec<&AgentInfo> {
-        let members = self.tasks.iter().flat_map(|t| &t.members);
-        let mut agents: Vec<&AgentInfo> = members
+        let tasks = self.tasks.iter().filter(|t| t.snooze.is_none());
+        let chats = self.chats.iter().filter(|c| c.info.snooze.is_none());
+        let mut agents: Vec<&AgentInfo> = tasks
+            .flat_map(|t| &t.members)
             .filter_map(|m| m.agent_info.as_ref())
-            .chain(self.chats.iter().filter_map(|c| c.agent.as_ref()))
+            .chain(chats.filter_map(|c| c.agent.as_ref()))
             .filter(|a| matches!(a.state, AgentState::Blocked | AgentState::Question))
             .collect();
         agents.sort_by_key(|a| a.state_since.unwrap_or(u64::MAX));
@@ -1513,27 +1648,37 @@ impl App {
         self.commands.iter().find(|c| c.key_char() == key)
     }
 
-    /// An agent is working: its spinner turns.
+    pub fn awake_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|t| t.snooze.is_none())
+    }
+
+    pub fn awake_chats(&self) -> impl Iterator<Item = &Chat> {
+        self.chats.iter().filter(|c| c.info.snooze.is_none())
+    }
+
+    /// An agent of a task or chat that is not snoozed is working: the spinners
+    /// turn.
     pub fn any_running(&self) -> bool {
-        let tasks = self.tasks.iter().any(|t| {
+        let tasks = self.awake_tasks().any(|t| {
             t.members
                 .iter()
                 .any(|m| matches!(t.member_status(m), TaskStatus::Run))
         });
-        tasks || self.chats.iter().any(|c| c.status() == TaskStatus::Run)
+        tasks || self.awake_chats().any(|c| c.status() == TaskStatus::Run)
     }
 
-    /// Count tasks and chats needing attention (ready, blocked, question or
-    /// error).
+    /// How many tasks and chats need the user
+    /// ([`TaskStatus::needs_attention`]): never a snoozed one.
     pub fn needs_attention_count(&self) -> usize {
-        let tasks = self.tasks.iter().filter(|t| t.status().needs_attention());
-        let chats = self.chats.iter().filter(|c| c.status().needs_attention());
+        let tasks = self.awake_tasks().filter(|t| t.status().needs_attention());
+        let chats = self.awake_chats().filter(|c| c.status().needs_attention());
         tasks.count() + chats.count()
     }
 
     /// What the detail pane shows and member actions apply to: the selected
     /// chat or shell, or the member focused in the selected task, else the
-    /// one that most needs the user.
+    /// one that most needs the user. `None` on the snoozed ones' head: those
+    /// actions do nothing there.
     pub fn focused(&self) -> Option<Focused<'_>> {
         let task = match self.selected_entry()? {
             Entry::Chat(chat) => return Some(Focused::Chat(chat)),
@@ -1542,6 +1687,7 @@ impl App {
                 return Some(Focused::Shell(shell, member));
             }
             Entry::Task(task) => task,
+            Entry::Snoozed { .. } => return None,
         };
         let focused = self
             .focus
@@ -1554,8 +1700,8 @@ impl App {
         ))
     }
 
-    /// The focused member of the selected task (`None` on a chat or a
-    /// shell).
+    /// The focused member of the selected task (`None` when the selection is
+    /// on anything else).
     pub fn focused_member(&self) -> Option<(&Task, &Member)> {
         match self.focused()? {
             Focused::Member(task, member) => Some((task, member)),
@@ -1620,8 +1766,8 @@ impl App {
         };
         let ours = |id: &str| match &detail.of {
             Pick::Chat(chat) => chat == id,
-            // A shell gets no messages.
-            Pick::Shell(_) => false,
+            // Neither gets messages.
+            Pick::Shell(_) | Pick::Snoozed => false,
             Pick::Task(name) => self
                 .tasks
                 .iter()
@@ -1641,7 +1787,8 @@ impl App {
     /// looked at), one at a time: `(member id, dir)`. The focused member
     /// while the pane shows it, every [`branch::REFRESH`]; else the member
     /// looked at longest ago (never, or before its agent's state changed,
-    /// first), every [`branch::BACKGROUND`]. Gone worktrees are left out.
+    /// first), every [`branch::BACKGROUND`]. Gone worktrees are left out,
+    /// and those of snoozed tasks folded away.
     pub fn branch_due(&mut self) -> Option<(String, PathBuf)> {
         if self.branches.values().any(|o| o.running) {
             return None;
@@ -1653,9 +1800,11 @@ impl App {
             .focused_member()
             .map(|(_, m)| m)
             .filter(|m| due(m, branch::REFRESH));
+        let snoozed = self.snoozed_shown();
         let member = focused.or_else(|| {
             self.tasks
                 .iter()
+                .filter(|t| snoozed || t.snooze.is_none())
                 .flat_map(|t| &t.members)
                 .filter(|m| due(m, branch::BACKGROUND))
                 .min_by_key(|m| self.branches.get(m.id()).and_then(|o| o.at))

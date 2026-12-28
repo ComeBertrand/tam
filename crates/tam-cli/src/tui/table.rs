@@ -2,18 +2,20 @@
 //! checkouts, then a row per task under a header row per repository (or
 //! chats and tasks together, the most urgent first, those shells last), a
 //! row per member below a task with several, and a row per shell in a
-//! worktree below its member. Its columns fit the width: the least useful
-//! go first when it is narrow.
+//! worktree below its member. Last, one row for the snoozed ones, theirs
+//! below it when it is open. Its columns fit the width: the least useful go
+//! first when it is narrow.
 
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, HighlightSpacing, Row as TableRow, Table, TableState};
 use ratatui::Frame;
-use tam_proto::{AgentInfo, AgentState, ShellInfo};
+use tam_proto::{AgentInfo, AgentState, ShellInfo, Snooze};
 
 use crate::chat::{Chat, Closes};
 use crate::task::{Member, Task, TaskStatus};
+use crate::when::{self, Clock};
 
 use super::app::{self, App, Branch, Order, Pick, Row};
 use super::branch::Observation;
@@ -95,7 +97,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         cols.push(Col::Note);
     }
     let cell = |row: &Row, col| match *row {
-        Row::Group(_) | Row::Chats | Row::Shells => Line::default(),
+        Row::Group(_) | Row::Chats | Row::Shells | Row::Snoozed { .. } => Line::default(),
         Row::Chat(chat) => chat_cell(col, chat, app, now),
         Row::Shell { shell, tree } => shell_cell(col, shell, tree, app),
         Row::Task(task) => task_cell(col, task, app, now),
@@ -104,9 +106,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             member_cell(col, task, member, last, marked, app, now)
         }
     };
+    // Below the snoozed ones' head, every cell is dim but the name's: a task's
+    // or chat's is dimmed where it is made, the filter's matches standing out.
+    let awake = rows
+        .iter()
+        .position(|row| matches!(row, Row::Snoozed { .. }))
+        .unwrap_or(rows.len());
     let mut cells: Vec<Vec<Line<'static>>> = rows
         .iter()
-        .map(|row| cols.iter().map(|&col| cell(row, col)).collect())
+        .enumerate()
+        .map(|(i, row)| {
+            let cells = cols.iter().map(|&col| match cell(row, col) {
+                line if i > awake && col != Col::Task => dimmed(line),
+                line => line,
+            });
+            cells.collect()
+        })
         .collect();
 
     let widths = fit(&mut cols, &mut cells, width);
@@ -124,10 +139,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .zip(cells)
         .map(|(row, cells)| match row {
-            Row::Group(task) => header_row(app::repo_group(task), width, cols.len(), app),
-            Row::Chats => header_row("chats".into(), width, cols.len(), app),
-            Row::Shells => header_row("shells".into(), width, cols.len(), app),
-            // The name cut before its mark, never the mark.
+            Row::Group(task) => header_row(app::repo_group(task), "", width, cols.len(), app),
+            Row::Chats => header_row("chats".into(), "", width, cols.len(), app),
+            Row::Shells => header_row("shells".into(), "", width, cols.len(), app),
+            Row::Snoozed { count, next, open } => {
+                let name = format!("{} snoozed", if *open { "▾" } else { "▸" });
+                let mut after = count.to_string();
+                if let Some(next) = next {
+                    let next = when::show(*next, Clock::system());
+                    after.push_str(&format!(" · next {next}"));
+                }
+                header_row(name, &after, width, cols.len(), app)
+            }
+            // `chat_name` cuts the name: it knows what must stay after it.
             Row::Chat(chat) => TableRow::new(cols.iter().zip(cells).map(|(&col, line)| {
                 Cell::from(match col {
                     Col::Task => chat_name(chat, app, now, task_width),
@@ -160,10 +184,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         (Row::Task(t), Some(Pick::Task(name))) => t.name == *name,
         (Row::Chat(c), Some(Pick::Chat(id))) => c.info.id == *id,
         (Row::Shell { shell, .. }, Some(Pick::Shell(id))) => shell.id == *id,
+        (Row::Snoozed { .. }, Some(Pick::Snoozed)) => true,
         _ => false,
     });
     let block = selected_row.map(|i| {
-        let header = i > 0 && matches!(rows[i - 1], Row::Group(_) | Row::Chats | Row::Shells);
+        let header = i > 0
+            && matches!(
+                rows[i - 1],
+                Row::Group(_) | Row::Chats | Row::Shells | Row::Snoozed { .. }
+            );
         let start = if header { i - 1 } else { i };
         let below = match rows[i] {
             Row::Task(_) => rows[i + 1..]
@@ -197,7 +226,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 index += 1;
                 Some((task, None))
             }
-            Row::Chat(_) | Row::Shell { .. } => {
+            Row::Chat(_) | Row::Shell { .. } | Row::Snoozed { .. } => {
                 index += 1;
                 Some((index - 1, None))
             }
@@ -237,15 +266,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 }
 
-/// A section's header row: its name (the repositories, `chats` or
-/// `shells`), and a rule to the list's edge.
-fn header_row(name: String, width: u16, cols: usize, app: &App) -> TableRow<'static> {
+/// A section's header row: its name (the repositories, `chats`, `shells`
+/// or `snoozed`), what is said of it (`after`, dim), and a rule to the
+/// list's edge.
+fn header_row(name: String, after: &str, width: u16, cols: usize, app: &App) -> TableRow<'static> {
     let t = theme::get();
-    let rule = (width as usize).saturating_sub(Span::raw(name.as_str()).width() + 1);
     let mut spans = vec![
         Span::styled(name, Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
     ];
+    if !after.is_empty() {
+        spans.push(Span::styled(format!("{after} "), Style::new().fg(t.muted)));
+    }
+    let used: usize = spans.iter().map(Span::width).sum();
+    let rule = usize::from(width).saturating_sub(used);
     if t.rainbow {
         let tick = app.spin.unwrap_or(0);
         spans.extend(theme::rainbow_spans(&"─".repeat(rule), tick, Style::new()));
@@ -333,10 +367,35 @@ fn fit(cols: &mut Vec<Col>, cells: &mut [Vec<Line<'static>>], width: u16) -> Vec
         .collect()
 }
 
+/// A line in the colour of secondary text, nothing of it standing out.
+fn dimmed(mut line: Line<'static>) -> Line<'static> {
+    let dim = Style::new().fg(theme::get().muted);
+    line.style = dim;
+    for span in &mut line.spans {
+        span.style = dim;
+    }
+    line
+}
+
+/// Until when an entry is snoozed, after its name: nothing without an end
+/// (its section says that it is snoozed).
+fn until(snooze: Option<&Snooze>) -> Option<Span<'static>> {
+    let until = when::show(snooze?.until?, Clock::system());
+    let dim = Style::new().fg(theme::get().muted);
+    Some(Span::styled(format!("  until {until}"), dim))
+}
+
 /// A task's row: its only member's, or for a task with several, its name
 /// alone: a status belongs to an agent, and the members' rows below have
-/// theirs.
+/// theirs. A snoozed one's name is dimmed, then comes the time it wakes, if
+/// it has one.
 fn task_cell(col: Col, task: &Task, app: &App, now: u64) -> Line<'static> {
+    if col == Col::Task && task.snooze.is_some() {
+        let dim = Style::new().fg(theme::get().muted);
+        let mut line = name_line(&task.name, app.filter.value(), dim);
+        line.spans.extend(until(task.snooze.as_ref()));
+        return line;
+    }
     if let [member] = &task.members[..] {
         return match col {
             Col::Task => name_line(&task.name, app.filter.value(), Style::new()),
@@ -485,9 +544,11 @@ fn shell_name(shell: &ShellInfo) -> Vec<Span<'static>> {
     spans
 }
 
-/// A chat's name (the user's, else Claude's title, else its id, dimmed),
-/// in `width` columns, then its mark, never cut: `◔` (in its last day: the
-/// name dimmed) or `∞` (kept).
+/// A chat's name (the user's, else its session's title, else its id, dimmed)
+/// and its mark, in `width` columns. The name is cut, never the mark: `◔` (in
+/// its last day, the name dimmed) or `∞` (kept). A snoozed one's name is
+/// dimmed; the time it wakes, if any, follows the mark, and all of it is then
+/// cut as one.
 fn chat_name(chat: &Chat, app: &App, now: u64, width: u16) -> Line<'static> {
     let t = theme::get();
     let info = &chat.info;
@@ -498,12 +559,17 @@ fn chat_name(chat: &Chat, app: &App, now: u64, width: u16) -> Line<'static> {
         _ => None,
     };
     let untitled = info.name.is_none() && info.title.is_none();
-    let style = if untitled || closes.last_day() {
+    let style = if untitled || closes.last_day() || info.snooze.is_some() {
         Style::new().fg(t.muted)
     } else {
         Style::new()
     };
-    let name = name_line(&info.label(), app.filter.value(), style);
+    let mut name = name_line(&info.label(), app.filter.value(), style);
+    if let Some(until) = until(info.snooze.as_deref()) {
+        let mark = mark.into_iter().flat_map(|mark| [Span::raw(" "), mark]);
+        name.spans.extend(mark.chain([until]));
+        return ellipsize(name, width);
+    }
     let Some(mark) = mark else {
         return ellipsize(name, width);
     };

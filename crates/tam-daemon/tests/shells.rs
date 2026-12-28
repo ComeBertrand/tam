@@ -943,6 +943,9 @@ async fn closing_a_shell_leaves_no_job_behind() {
             conn.request(&keys(&shell.id, &typed)).await;
             Some(written(&out.join("fg")).await.parse::<i32>().unwrap())
         } else {
+            // `mv` told us before it exited: let the shell be back at its
+            // prompt (see the wrapper above).
+            tokio::time::sleep(Duration::from_millis(500)).await;
             None
         };
         assert!(alive(pid) && alive(bg) && fg.is_none_or(alive));
@@ -1306,10 +1309,11 @@ async fn the_daemon_stays_up_while_a_shell_is_open() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let sock = root.join("d.sock");
+    // Before the daemon starts: git may take longer than it stays up idle.
+    let api = repo(&root, "api");
     let daemon = Daemon::new(sock.clone(), root.join("ledger.jsonl"))
         .idle_timeout(Duration::from_millis(500));
     start(daemon, &sock).await;
-    let api = repo(&root, "api");
     let shell = {
         let mut conn = Conn::connect(&sock).await;
         conn.shell(&open(checkout(&api), &env(&root, None, "sh", &[])))

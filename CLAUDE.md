@@ -63,7 +63,10 @@ adopt). `tam-cli` depends on all three.
   states. The daemon is the only writer (flock on `ledger.jsonl.lock`), records
   agent runs itself (Spawn with `member`: the daemon supplies the agent id and
   dir), compacts on start and sets malformed lines aside in
-  `ledger.jsonl.rejected`. Ledgers from before members (tam <= 0.3.6:
+  `ledger.jsonl.rejected`, byte for byte (it reads bytes: a line cut inside a
+  character is one of them, #113). An append that fails cuts the file back to
+  what it was (`Ledger::write`; at the next one if that fails too), so no
+  event is written on the end of a partial line. Ledgers from before members (tam <= 0.3.6:
   `task_created` with `dir`/`owned`, runs keyed by task name) are migrated on
   open, line by line (tried as `LegacyEvent` first: serde would otherwise
   accept them as current events): owned tasks become single-member tasks,
@@ -84,15 +87,44 @@ adopt). `tam-cli` depends on all three.
 - **Drop is the daemon's** — `DropTask { force, delete_branch }` (`handle_drop_task`;
   git side in `tam-daemon/src/worktrees.rs`, per worktree, over
   `tam_worktree::worktree::{check, remove, delete_branch}`). Without `force` it
-  replies `DropRefused` with what would be lost — uncommitted changes, and with
+  replies `DropRefused` with what would be lost — uncommitted changes, commits
+  only a repository inside the worktree holds (`nested`), and with
   `delete_branch` commits no other branch/tag/remote holds — or why a directory
-  can't be checked, and changes nothing. Otherwise: stop the members' agents
+  can't be checked, and changes nothing. `git status` is asked with the flags
+  that override the user's config (`git::uncommitted_changes`); what it cannot
+  say is `tam_worktree::losses::find`'s (#113): edits to `assume-unchanged` and
+  `skip-worktree` files (compared by git through a temporary index of those
+  files), and the repositories inside, submodules and those found walking the
+  ignored directories, each checked the same way. Their commits and stashes
+  are lost only when their git directory goes with the worktree (a
+  submodule's is in the worktree's own), and count when on no remote-tracking
+  branch, but for those HEAD was on before anything was made there
+  (`losses::fetched`, from the reflog: a submodule's pin is often on no
+  branch) and a shallow clone's. A dependency cloned by a build tool, a `.git`
+  git does not recognise and ignored files are never a loss. A part that
+  cannot be checked is a line of `uncommitted`, not `Checked::Unknown` (a
+  forced drop would leave the directory). Adopting only needs
+  `worktree::linked_branch`. Otherwise: stop the members' agents
   and close their shells (never a reason to refuse) and wait for them, check
   again, remove each member's worktree (`--force`:
   checked already, and git refuses clean worktrees with submodules otherwise),
   `git branch -D`, then the ledger. The task leaves the ledger only once its
   worktrees are gone; a kept branch is a warning in `Dropped`. Git runs outside the state lock; the task
   sits in `dropping` meanwhile, so Spawn into it is refused.
+  What agents and shells left running, detached (`setsid`), goes with a
+  drop only (#113; stop, close and autoclean leave it): `scope.rs`. A
+  member's agent or shell (`Launch::member`, set by the daemon; never a
+  chat's) starts in a systemd user scope `tam-<member>-<pid>-<random>.scope`
+  in `app.slice`: `Gate` holds the new process between fork and exec while a
+  thread has `busctl` create it (`StartTransientUnit`), and lets it go
+  without one on failure (logged) or after 300 ms (moved later). `end_all` (after `stop_all`, before the
+  second check, also with no agent nor shell left) writes `cgroup.kill` of
+  the member's scopes, found by name, so an earlier agent's or daemon's too.
+  Only where the daemon runs under `user@<uid>.service` (else it may not
+  move processes, and they would end at logout before it): elsewhere, and on
+  macOS, nothing changes. `tam daemon` started from such a scope leaves it
+  first (`leave_member_scope`). Tests: the daemon's `drop_scope.rs`, the
+  CLI's `daemon_scope.rs` (both skipped without a user manager: CI, Nix).
 - **Reconciliation is the daemon's, and only observes** — each member's
   worktree is checked against `git worktree list`, one listing per repository
   (`worktrees::observe`): on start, every 10s (`RECONCILE_INTERVAL`,
@@ -115,8 +147,8 @@ adopt). `tam-cli` depends on all three.
   repair. It refuses a locked, detached or other-branch registration, a
   branch that is gone or checked out elsewhere, and a running agent.
   `AdoptWorktree` (`tam adopt`) makes an existing linked worktree a member:
-  `worktrees::adoptable` reuses drop's `worktree::check`, and refuses a main
-  checkout and a detached HEAD. The new task is named after the branch, or
+  `worktrees::adoptable` (`worktree::linked_branch`, the start of drop's
+  `worktree::check`) refuses a main checkout and a detached HEAD. The new task is named after the branch, or
   the worktree joins an existing task (`--join`, one `MemberAdded`). A lock
   (`DaemonState::worktrees`) serialises reconcile passes, repairs and drops.
 - **Agent screen is the daemon's** — `tam-daemon/src/pty.rs` (`Pty`) is the
@@ -149,7 +181,11 @@ adopt). `tam-cli` depends on all three.
   subscription under the terminal lock): history as lines into the viewer's
   own scrollback, the screen row by row (erase-line only: rows below, the
   TUI's status bar, stay), cursor, attributes, input modes (focus reporting
-  tracked in the parser callbacks). `Scrollback` returns its plain text
+  tracked in the parser callbacks). A viewer too slow for the relay (its
+  receiver `Lagged`: 64 chunks) is brought back with `Terminal::redraw`
+  (`CatchUp`: the same without the history, nothing scrolled, the modes the
+  agent does not use turned off, a cut sequence cancelled), its receiver
+  subscribed again under the same lock. `Scrollback` returns its plain text
   (wrapped rows joined), or with `formatted` its rows with their
   attributes, a row per line (`Terminal::formatted`; the reply says
   `formatted`: an older daemon ignores the field, sends plain text).
@@ -336,8 +372,10 @@ adopt). `tam-cli` depends on all three.
   are ledger events kept with the recipient member (`MessageSent`,
   `MessageDelivered`): undelivered ones survive restarts and wait for the
   member's next agent. Delivery is in `inbox.rs` (daemon handlers at the end
-  of `daemon.rs`). Agents get two more per-spawn hooks (`SessionStart`,
-  `Stop`) running `tam inbox-wait` with `asyncRewake` (7-day timeout): it
+  of `daemon.rs`). Agents get three more per-spawn hooks (`SessionStart`,
+  `Stop`, and `StopFailure`: a turn that fails ends without `Stop`, and the
+  message that started it used up the waiter, #113) running `tam
+  inbox-wait` with `asyncRewake` (7-day timeout): it
   holds a `WaitInbox` connection (handled like Attach), the daemon hands it
   the queued messages, it prints them on stderr and exits 2, and Claude shows
   them to the model: waking it when idle, else at its next step (Claude's own
@@ -678,8 +716,11 @@ adopt). `tam-cli` depends on all three.
   member first (main checkout, directory free and not shared, branch not checked
   out elsewhere, start point present: `worktree::check_add`), then create them
   in order (`worktree::add`: local branch, else `origin/<branch>`, else a new
-  branch from `source` or the default one; it reports whether it created the
-  branch, and what git leaves when it fails: the worktree on a failing
+  branch from `source` or the default one: `origin/<default>` when the local
+  one is strictly behind it or missing, else the local one
+  (`worktree::default_start`, #113; `--no-track`; diverged:
+  `diverged_default`, which the client says, `repos::diverged_notes`); it
+  reports whether it created the branch, and what git leaves when it fails: the worktree on a failing
   `post-checkout` hook, the branch alone when the directory cannot be
   created). A failure, or a ledger write that fails (a drop may
   claim a joined task meanwhile: checked again), undoes what was created
@@ -1116,7 +1157,9 @@ adopt). `tam-cli` depends on all three.
   sessions, Claude's when a client names none) replies `Sessions`
   (`SessionInfo`: id, title, last prompt, `modified_at`), newest first,
   without the sessions with neither title nor prompt and those a chat holds
-  (its `session`, and the one its agent is in). Context use reads the
+  (its `session`, and the one its agent is in). Context use (the last
+  message with a usage; Claude's own, `<synthetic>`, have zeros; against the
+  window its hooks report, `HookData::context_window`, else 1M) reads the
   transcript of the session a chat is in (`chat_in_session`, then
   `chat_session_file`: the chat's provider's files), never guesses it
   (several sessions share its directory). Known limit: under the
@@ -1410,6 +1453,17 @@ cargo test
   task named later winning, close refused without `-y` then done, made
   again from its session (its file at `sessions::session_file`), a
   session of no file refused, a missing wrapper closing the chat again.
+- What a drop loses that `git status` hides (#113): `losses.rs` unit tests
+  (real submodules and repositories: a pin on no branch, a missing reflog, a
+  pushed commit, a build tool's clones, a worktree inside, a sparse
+  checkout) and the daemon's `drop_losses.rs` (each case for a task and for a
+  member, refused then forced).
+- A failed ledger append: the daemon's `ledger_full.rs` (one test: it limits
+  the size of the files its process writes, `RLIMIT_FSIZE`).
+- A viewer too slow for the attach relay: `integration.rs`
+  (`a_viewer_that_missed_output…`: one that reads nothing while the agent
+  draws once, then floods), `terminal.rs` (`redraw`: what the viewer was left
+  in undone, its scrollback and the status bar kept).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -238,7 +238,8 @@ enum LegacyEvent {
 pub struct MalformedLine {
     /// 1-based line number in the file as it was read.
     pub line: usize,
-    pub content: String,
+    /// The line as it was, which may not be UTF-8 (cut inside a character).
+    pub content: Vec<u8>,
     pub error: String,
 }
 
@@ -374,6 +375,9 @@ struct Observed {
 pub struct Ledger {
     path: PathBuf,
     file: File,
+    /// The length the file must be cut back to before the next append: a
+    /// failed one left a part of its events there that could not be removed.
+    torn: Option<u64>,
     _lock: File,
     state: State,
     seq: usize,
@@ -420,16 +424,18 @@ impl Ledger {
         if path.exists() {
             let file = File::open(path)
                 .with_context(|| format!("failed to open ledger at {}", path.display()))?;
-            for (idx, line) in BufReader::new(file).lines().enumerate() {
+            // By bytes: a line cut inside a character is malformed, no
+            // reason to refuse the others.
+            for (idx, line) in BufReader::new(file).split(b'\n').enumerate() {
                 let line = line.with_context(|| format!("failed to read {}", path.display()))?;
-                let trimmed = line.trim();
+                let trimmed = line.trim_ascii();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let events = if let Ok(legacy) = serde_json::from_str::<LegacyEvent>(trimmed) {
+                let events = if let Ok(legacy) = serde_json::from_slice::<LegacyEvent>(trimmed) {
                     migration.convert(legacy, &state)
                 } else {
-                    match serde_json::from_str::<LedgerEvent>(trimmed) {
+                    match serde_json::from_slice::<LedgerEvent>(trimmed) {
                         Ok(event) => {
                             migration.observe(&event);
                             vec![event]
@@ -437,7 +443,7 @@ impl Ledger {
                         Err(e) => {
                             report.malformed.push(MalformedLine {
                                 line: idx + 1,
-                                content: trimmed.to_string(),
+                                content: line,
                                 error: e.to_string(),
                             });
                             continue;
@@ -453,7 +459,11 @@ impl Ledger {
 
         // `seq` counts the events read (after conversion); all were applied.
         let kept = state.kept();
-        if migration.lines > 0 || !report.malformed.is_empty() || kept < seq {
+        if migration.lines > 0
+            || !report.malformed.is_empty()
+            || kept < seq
+            || !ends_with_newline(path)?
+        {
             if migration.lines > 0 {
                 // Never overwrite an earlier migration's backup: it holds older
                 // history (`.pre-members`, then `.pre-members.1`, …).
@@ -489,6 +499,7 @@ impl Ledger {
                 path: path.to_path_buf(),
                 file,
                 _lock: lock,
+                torn: None,
                 state,
                 seq,
             },
@@ -828,22 +839,35 @@ impl Ledger {
         self.append_all(vec![event])
     }
 
-    /// Write events to disk in one go, then fold them into memory.
+    /// Write events to disk in one go, then fold them into memory. A failed
+    /// write (a full disk) leaves the file as it was: the next event would
+    /// otherwise be written on the end of a partial line, and lost with it.
     fn append_all(&mut self, events: Vec<LedgerEvent>) -> Result<()> {
         let mut json = String::new();
         for event in &events {
             json.push_str(&serde_json::to_string(event)?);
             json.push('\n');
         }
-        self.file
-            .write_all(json.as_bytes())
-            .and_then(|_| self.file.flush())
+        self.write(json.as_bytes())
             .with_context(|| format!("failed to append to ledger {}", self.path.display()))?;
         for event in events {
             self.state.apply(self.seq, event);
             self.seq += 1;
         }
         Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(len) = self.torn {
+            self.file.set_len(len)?;
+            self.torn = None;
+        }
+        let len = self.file.metadata()?.len();
+        let written = self.file.write_all(bytes);
+        if written.is_err() && self.file.set_len(len).is_err() {
+            self.torn = Some(len);
+        }
+        written
     }
 
     /// How to name a member to the user (see `TaskInfo::member_label`).
@@ -2169,6 +2193,25 @@ fn lock_exclusive(path: &Path) -> Result<File> {
     }
 }
 
+/// Whether the file at `path` is empty (or missing), or ends with a line
+/// end: an event appended to it is then a line of its own.
+fn ends_with_newline(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(true);
+    }
+    let read = || -> std::io::Result<bool> {
+        let mut file = File::open(path)?;
+        if file.metadata()?.len() == 0 {
+            return Ok(true);
+        }
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        Ok(last == *b"\n")
+    };
+    read().with_context(|| format!("failed to read {}", path.display()))
+}
+
 /// Append malformed lines to the side file so compaction never loses them.
 fn set_aside(path: &Path, malformed: &[MalformedLine]) -> Result<()> {
     let mut file = OpenOptions::new()
@@ -2177,7 +2220,8 @@ fn set_aside(path: &Path, malformed: &[MalformedLine]) -> Result<()> {
         .open(path)
         .with_context(|| format!("failed to open {}", path.display()))?;
     for m in malformed {
-        writeln!(file, "{}", m.content)?;
+        file.write_all(&m.content)?;
+        file.write_all(b"\n")?;
     }
     file.sync_all()?;
     Ok(())
@@ -2699,7 +2743,7 @@ mod tests {
         let (ledger, report) = Ledger::open(&path).unwrap();
         assert_eq!(report.malformed.len(), 2);
         assert_eq!(report.malformed[0].line, 3);
-        assert_eq!(report.malformed[0].content, "not json");
+        assert_eq!(report.malformed[0].content, b"not json");
         assert_eq!(report.compacted, 0);
         assert_eq!(ledger.tasks().len(), 1);
         drop(ledger);
@@ -2710,6 +2754,61 @@ mod tests {
             "not json\n{\"type\":\"from_the_future\",\"task\":\"keep\"}\n"
         );
         assert_eq!(event_types(&path), ["task_created", "member_added"]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_set_aside_as_it_is() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        write_lines(
+            &path,
+            &[created("keep", 1), member_added("keep", "m-k", "/k", 1)],
+            &[],
+        );
+        // Cut inside the two bytes of an accented letter, then written on.
+        let whole = serde_json::to_string(&created("été", 2)).unwrap();
+        let cut = whole.find('é').unwrap() + 1;
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(&whole.as_bytes()[..cut]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            serde_json::to_string(&created("next", 3))
+                .unwrap()
+                .as_bytes(),
+        );
+        fs::write(&path, &bytes).unwrap();
+
+        let (ledger, report) = Ledger::open(&path).unwrap();
+        assert_eq!(report.malformed.len(), 1);
+        assert_eq!(report.malformed[0].line, 3);
+        assert!(ledger.task("keep").is_some() && ledger.task("next").is_some());
+        drop(ledger);
+        let mut rejected = whole.as_bytes()[..cut].to_vec();
+        rejected.push(b'\n');
+        assert_eq!(
+            fs::read(tmp.path().join("ledger.jsonl.rejected")).unwrap(),
+            rejected
+        );
+        assert!(Ledger::open(&path).unwrap().1.malformed.is_empty());
+    }
+
+    #[test]
+    fn an_event_after_a_last_line_without_its_end_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        write_lines(
+            &path,
+            &[created("keep", 1), member_added("keep", "m-k", "/k", 1)],
+            &[],
+        );
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let mut ledger = Ledger::open(&path).unwrap().0;
+        create(&mut ledger, "next", "/n");
+        drop(ledger);
+        let (ledger, report) = Ledger::open(&path).unwrap();
+        assert!(report.malformed.is_empty(), "{:?}", report.malformed);
+        assert_eq!(ledger.tasks().len(), 2);
     }
 
     #[test]

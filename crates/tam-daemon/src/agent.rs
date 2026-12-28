@@ -19,6 +19,8 @@ pub struct ContextRefreshJob {
     pub provider: String,
     /// Session transcript reported by the agent's hooks.
     pub transcript: Option<PathBuf>,
+    /// Its context window, reported by them too.
+    pub window: Option<u64>,
 }
 
 pub struct Agent {
@@ -278,6 +280,7 @@ impl Agent {
             dir: self.dir.clone(),
             provider: self.provider.name().to_string(),
             transcript: self.hook_data.transcript_path.clone(),
+            window: self.hook_data.context_window,
         }
     }
 

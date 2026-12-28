@@ -43,6 +43,9 @@ pub struct HookData {
     /// for the agent to keep (pi's extension; Claude's is read from its
     /// transcript).
     pub context_percent: Option<u8>,
+    /// The size of the context window, in tokens, as the last hook that said
+    /// reported it (Claude's).
+    pub context_window: Option<u64>,
 }
 
 /// Outcome of a hook event for a provider.
@@ -103,13 +106,15 @@ pub trait Provider: Send + Sync {
     }
 
     /// Read context window usage for an agent. `transcript` is the session
-    /// transcript reported by the agent's hooks, when known. Returns `None`
+    /// transcript and `window` the context window (in tokens) the agent's
+    /// hooks reported, when known. Returns `None`
     /// if not supported or if the data isn't available.
     fn context_usage(
         &self,
         _pid: u32,
         _dir: &Path,
         _transcript: Option<&Path>,
+        _window: Option<u64>,
     ) -> Option<ContextUsage> {
         None
     }
@@ -237,8 +242,11 @@ pub fn claude_hook_settings(command: &str) -> String {
 const CLAUDE_PERMISSION_TIMEOUT: u64 = 24 * 3600;
 
 /// Events whose firing arms an inbox hook: one waits for messages after the
-/// session starts (or is resumed, cleared, compacted) and after each turn.
-const CLAUDE_INBOX_HOOKS: &[&str] = &["SessionStart", "Stop"];
+/// session starts (or is resumed, cleared, compacted) and after each turn,
+/// one that failed too: the message that started it used up the hook waiting
+/// before. Claude's documentation says it ignores a `StopFailure` hook's exit
+/// code; it does wake on an `asyncRewake` one's (checked with 2.1.358).
+const CLAUDE_INBOX_HOOKS: &[&str] = &["SessionStart", "Stop", "StopFailure"];
 
 /// How long an inbox hook waits (seconds). Claude kills it then, and only
 /// the next session start or turn end arms another: an agent idle longer
@@ -340,8 +348,9 @@ impl Provider for ClaudeProvider {
         pid: u32,
         dir: &Path,
         transcript: Option<&Path>,
+        window: Option<u64>,
     ) -> Option<ContextUsage> {
-        claude_context_usage(pid, dir, transcript)
+        claude_context_usage(pid, dir, transcript, window)
     }
 
     fn can_resume(&self) -> bool {
@@ -372,6 +381,9 @@ fn claude_handle_hook(
     current: AgentState,
     data: &mut HookData,
 ) -> HookResult {
+    if let Some(size) = claude_context_window(p) {
+        data.context_window = Some(size);
+    }
     let result = claude_event(event, p, current, data);
     if result != HookResult::Unknown {
         // A session can be resumed once it has a conversation: after a turn,
@@ -608,11 +620,23 @@ struct ClaudeUsage {
     cache_read_input_tokens: u64,
 }
 
-/// Context window of a Claude session, in tokens. Neither the transcript nor
-/// the hooks say what it is; current models have 1M.
+impl ClaudeUsage {
+    /// The context the request took.
+    fn total(&self) -> u64 {
+        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+    }
+}
+
+/// Context window of a Claude session, in tokens, until one of its hooks
+/// says what it is ([`claude_context_window`]): current models have 1M.
 const CLAUDE_CONTEXT_LIMIT: u64 = 1_000_000;
 
-fn claude_context_usage(pid: u32, dir: &Path, transcript: Option<&Path>) -> Option<ContextUsage> {
+fn claude_context_usage(
+    pid: u32,
+    dir: &Path,
+    transcript: Option<&Path>,
+    window: Option<u64>,
+) -> Option<ContextUsage> {
     // The transcript reported by the hooks is authoritative; without it
     // (no hook seen yet), guess from the PID session file, then from the
     // most recently modified JSONL in the project directory.
@@ -625,13 +649,23 @@ fn claude_context_usage(pid: u32, dir: &Path, transcript: Option<&Path>) -> Opti
     let content = std::fs::read_to_string(&jsonl_path).ok()?;
     let (usage, _model) = find_last_usage(&content)?;
 
-    let used =
-        usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
-
     Some(ContextUsage {
-        used_tokens: used,
-        limit_tokens: CLAUDE_CONTEXT_LIMIT,
+        used_tokens: usage.total(),
+        limit_tokens: window.unwrap_or(CLAUDE_CONTEXT_LIMIT),
     })
+}
+
+/// The session's context window a hook's payload says, in tokens: Claude
+/// 2.1.345 and later, at tool calls and at the end of a turn. Not a
+/// subagent's, which may run another model.
+fn claude_context_window(p: &Value) -> Option<u64> {
+    if p.get("agent_id").is_some() {
+        return None;
+    }
+    p.get("context_window")?
+        .get("context_window_size")?
+        .as_u64()
+        .filter(|size| *size > 0)
 }
 
 fn claude_guess_transcript(pid: u32, dir: &Path) -> Option<PathBuf> {
@@ -685,7 +719,9 @@ fn find_last_usage(content: &str) -> Option<(ClaudeUsage, Option<String>)> {
             continue;
         }
         if let Some(msg) = entry.message {
-            if let Some(usage) = msg.usage {
+            // Claude writes messages of its own (an API error, an
+            // interrupted turn) with a usage of zeros: no request has none.
+            if let Some(usage) = msg.usage.filter(|u| u.total() > 0) {
                 return Some((usage, msg.model));
             }
         }
@@ -1830,11 +1866,37 @@ mod tests {
         let t = dir.path().join("s.jsonl");
         std::fs::write(&t, r#"{"type":"assistant","message":{"model":"m","usage":{"input_tokens":100000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#).unwrap();
         let u = ClaudeProvider::new(None)
-            .context_usage(0, Path::new("/nonexistent"), Some(&t))
+            .context_usage(0, Path::new("/nonexistent"), Some(&t), None)
             .unwrap();
         assert_eq!(u.used_tokens, 100_000);
         assert_eq!(u.limit_tokens, 1_000_000);
         assert_eq!(u.percent(), 10);
+        // The window the hooks reported.
+        let u = ClaudeProvider::new(None)
+            .context_usage(0, Path::new("/nonexistent"), Some(&t), Some(200_000))
+            .unwrap();
+        assert_eq!(u.percent(), 50);
+    }
+
+    #[test]
+    fn claude_context_window_from_hooks() {
+        let mut d = HookData::default();
+        let window = |size: u64| serde_json::json!({"context_window_size": size});
+        let working = AgentState::Working;
+        hook("SessionStart", serde_json::json!({}), working, &mut d);
+        assert_eq!(d.context_window, None);
+        let stop = serde_json::json!({"context_window": window(200_000)});
+        hook("Stop", stop, working, &mut d);
+        assert_eq!(d.context_window, Some(200_000));
+        // One that does not say keeps it; a subagent's is not the session's.
+        hook("UserPromptSubmit", serde_json::json!({}), working, &mut d);
+        let sub = serde_json::json!({"agent_id": "a1", "context_window": window(1_000_000)});
+        hook("PostToolUse", sub, working, &mut d);
+        assert_eq!(d.context_window, Some(200_000));
+        // Another model.
+        let tool = serde_json::json!({"context_window": window(1_000_000)});
+        hook("PostToolUse", tool, working, &mut d);
+        assert_eq!(d.context_window, Some(1_000_000));
     }
 
     #[test]
@@ -1850,7 +1912,9 @@ mod tests {
     #[test]
     fn generic_context_usage_returns_none() {
         let p = GenericProvider::new("test");
-        assert!(p.context_usage(1234, Path::new("/tmp"), None).is_none());
+        assert!(p
+            .context_usage(1234, Path::new("/tmp"), None, None)
+            .is_none());
     }
 
     #[test]
@@ -1899,6 +1963,18 @@ mod tests {
         let (usage, model) = find_last_usage(jsonl).unwrap();
         assert_eq!(usage.input_tokens, 50);
         assert_eq!(model.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn find_last_usage_skips_claudes_own_messages() {
+        // What Claude writes for a turn that failed, or was interrupted.
+        let jsonl = r#"{"type":"assistant","message":{"model":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":5}}}
+{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
+        let (usage, model) = find_last_usage(jsonl).unwrap();
+        assert_eq!((usage.input_tokens, usage.cache_read_input_tokens), (10, 5));
+        assert_eq!(model.as_deref(), Some("m1"));
+        let synthetic = jsonl.lines().last().unwrap();
+        assert!(find_last_usage(synthetic).is_none());
     }
 
     #[test]
@@ -1988,6 +2064,8 @@ mod tests {
         let p = ClaudeProvider::new(Some("'/bin/tam' hook-notify".into()))
             .with_inbox(Some("'/bin/tam' inbox-wait".into()));
         assert!(p.inbox_hook());
+        // A turn that fails ends without `Stop`.
+        assert!(CLAUDE_INBOX_HOOKS.contains(&"StopFailure"));
         let cmd = p.build_command(&PathBuf::from("/tmp"), &[], None, None);
         let args: Vec<_> = cmd
             .get_args()

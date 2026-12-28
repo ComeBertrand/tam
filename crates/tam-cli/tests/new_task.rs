@@ -199,6 +199,31 @@ async fn new_task_across_repositories() {
         text(&out.stderr)
     );
 
+    // api's main has a commit origin/main has not, and the other way round:
+    // the new branch starts from the local one, and tam says what it lacks.
+    let commit = |dir: &Path, subject: &str| {
+        let who = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        let what = ["commit", "-q", "--allow-empty", "-m", subject];
+        git(dir, &[&who[..], &what[..]].concat());
+    };
+    let origin = root.join("origin");
+    let (from, to) = (api.to_str().unwrap(), origin.to_str().unwrap());
+    git(&root, &["clone", "-q", from, to]);
+    git(&api, &["remote", "add", "origin", to]);
+    commit(&api, "unpushed");
+    commit(&origin, "upstream");
+    let args = ["new", "apart", "-r", "api", "--no-start", "--json"];
+    let out = output(tam(&root, &src, &args)).await;
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("api: 'apart' starts from the local 'main' (1 commit not on origin/main)"),
+        "{stderr}"
+    );
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("stdout is the receipt alone");
+    let out = output(tam(&root, &src, &["drop", "apart", "-b", "--force"])).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
     // The second repository fails: the first one's worktree goes too.
     hook(&docs, "exit 1");
     let out = output(tam(

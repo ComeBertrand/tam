@@ -2506,3 +2506,59 @@ async fn attach_replays_history_then_screen_then_live_output() {
     let expected: Vec<String> = (1..=40).map(|i| i.to_string()).collect();
     assert_eq!(lines[..40], expected);
 }
+
+/// A viewer that reads too slowly misses output: it is then brought back to
+/// the agent's screen (#113), what was drawn once in the missed part too.
+#[tokio::test]
+async fn a_viewer_that_missed_output_gets_the_screen_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = start_daemon(dir.path()).await;
+    let mut conn = Conn::connect(&sock).await;
+    // Each flood writes over the same rows, more than a stalled viewer's
+    // connection and the relay hold (800 kB, twice).
+    let flood = "i=0; while [ $i -lt 1000 ]; do printf '\\033[10;1H%0800d' $i; i=$((i+1)); done";
+    let script = format!(
+        "seq 1 40; stty -echo; echo go; read l; {flood}; \
+         printf '\\033[3;5Hdrawn once\\033[?2004h'; {flood}; printf '\\033[22;1Hend'; read l"
+    );
+    spawn_sh(&mut conn, "slow", &script).await;
+    wait_screen_row(&mut conn, "slow", "go").await;
+
+    let mut attach = UnixStream::connect(&sock).await.unwrap();
+    let mut json = serde_json::to_string(&Request::Attach {
+        id: "slow".into(),
+        cols: 80,
+        rows: 24,
+    })
+    .unwrap();
+    json.push('\n');
+    attach.write_all(json.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(attach);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    reader.get_mut().write_all(b"\n").await.unwrap();
+    // Nothing is read until the agent is done.
+    wait_screen_row(&mut conn, "slow", "end").await;
+
+    let mut viewer = vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 1000);
+    let mut buf = [0u8; 65536];
+    let quiet = std::time::Duration::from_millis(500);
+    while let Ok(Ok(n)) = tokio::time::timeout(quiet, reader.read(&mut buf)).await {
+        assert_ne!(n, 0, "detached");
+        viewer.process(&buf[..n]);
+    }
+    let screen = screen(&mut conn, "slow", None).await;
+    let mut agent = vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 0);
+    agent.process(screen.contents.as_bytes());
+    let rows = |p: &vt100::Parser| p.screen().rows(0, 80).collect::<Vec<_>>();
+    assert_eq!(rows(&viewer), rows(&agent));
+    assert!(rows(&viewer)[2].contains("drawn once"));
+    assert_eq!(
+        viewer.screen().cursor_position(),
+        agent.screen().cursor_position()
+    );
+    assert!(viewer.screen().bracketed_paste());
+    // The history came once, with the attach (after the viewer's blank
+    // screen).
+    assert_eq!(viewer.screen().scrollback_len(), 24 + 18);
+}

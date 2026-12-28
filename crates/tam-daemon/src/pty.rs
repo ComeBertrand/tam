@@ -22,6 +22,7 @@ use tam_proto::{AgentEnv, ScreenInfo};
 use tokio::sync::{broadcast, watch};
 use tracing::error;
 
+use crate::scope::Gate;
 use crate::terminal::{self, Terminal};
 
 /// What the client starting a process has it run in (`Request::RunAgent`,
@@ -35,6 +36,9 @@ pub struct Launch {
     /// its directory (`direnv exec .`: the worktree's dev environment). It
     /// should `exec` the command, which then keeps its pid. Empty: none.
     pub wrapper: Vec<String>,
+    /// The task member it runs for, set by the daemon: it then runs in a
+    /// scope of that member's, for its drop (see [`crate::scope`]).
+    pub member: Option<String>,
 }
 
 /// How long a process hung up ([`Pty::hang_up`]) has to exit before its
@@ -172,6 +176,7 @@ impl Pty {
         let stdout_fd = slave.try_clone().context("failed to clone slave fd")?;
         let stderr_fd = slave; // consumes original
 
+        let gate = launch.member.as_deref().and_then(Gate::new);
         let child = unsafe {
             cmd.stdin(Stdio::from(stdin_fd))
                 .stdout(Stdio::from(stdout_fd))
@@ -183,6 +188,9 @@ impl Pty {
                     // Set the slave PTY as the controlling terminal
                     if libc::ioctl(slave_raw_fd, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                    if let Some(gate) = &gate {
+                        gate.wait();
                     }
                     Ok(())
                 })
@@ -341,6 +349,11 @@ impl Pty {
         (terminal.replay().into_bytes(), self.output_tx.subscribe())
     }
 
+    /// To bring back a viewer whose receiver lagged (see [`CatchUp`]).
+    pub fn catch_up(&self) -> CatchUp {
+        CatchUp(self.terminal.clone())
+    }
+
     /// The text of the terminal: history, then screen.
     pub fn text(&self) -> String {
         lock(&self.terminal).text()
@@ -393,6 +406,22 @@ impl Pty {
     /// its PTY are gone.
     pub fn screen_changes(&self) -> watch::Receiver<()> {
         self.screen_changed.subscribe()
+    }
+}
+
+/// Brings back the viewers of a PTY that missed output of it. Does not keep
+/// the PTY's output open: a viewer still ends with the process.
+pub struct CatchUp(Arc<Mutex<Terminal>>);
+
+impl CatchUp {
+    /// What to show a viewer whose `output` lagged (`Terminal::redraw`),
+    /// `output` going on from there. As [`Pty::attach_output`], under the
+    /// terminal's lock: what was queued is in the redraw, not to be shown
+    /// again over it.
+    pub fn redraw(&self, output: &mut broadcast::Receiver<Vec<u8>>) -> Vec<u8> {
+        let terminal = lock(&self.0);
+        *output = output.resubscribe();
+        terminal.redraw().into_bytes()
     }
 }
 
@@ -529,6 +558,7 @@ mod tests {
         let launch = Launch {
             env: AgentEnv::default(),
             wrapper: vec!["direnv".into(), "exec".into(), ".".into()],
+            member: None,
         };
         let wrapped = launch.wrap(cmd);
         assert_eq!(wrapped.get_program(), "direnv");
@@ -570,6 +600,7 @@ mod tests {
                 .collect(),
             ),
             wrapper: Vec::new(),
+            member: None,
         };
         launch.apply(&mut cmd, Path::new("/w/app--feat"));
         let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();

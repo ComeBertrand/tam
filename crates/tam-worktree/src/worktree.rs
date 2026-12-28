@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::git;
+use crate::{git, losses};
 
 /// Create a worktree for the current project.
 ///
@@ -90,7 +90,7 @@ fn plan_add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Resu
     }
     let base = match source {
         Some(source) => source.to_string(),
-        None => git::default_branch(repo)?,
+        None => default_start(repo)?.0,
     };
     if !git::resolves(repo, &base) {
         bail!("'{base}' is not a commit of this repository: cannot branch '{branch}' from it");
@@ -98,11 +98,63 @@ fn plan_add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Resu
     Ok(Checkout::New(base))
 }
 
+/// The local default branch and `origin`'s each have commits the other does
+/// not: a new branch starts from the local one, without `origin`'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diverged {
+    pub branch: String,
+    /// Commits only the local branch has.
+    pub local: u32,
+    /// Commits only `origin`'s has.
+    pub remote: u32,
+}
+
+/// Where a new branch starts when no start point is given: `origin`'s
+/// default branch when the local one is behind it (or not there), so what
+/// was just fetched is in; else the local one, whose commits `origin` does
+/// not have.
+fn default_start(repo: &Path) -> Result<(String, Option<Diverged>)> {
+    let branch = git::default_branch(repo)?;
+    if !git::remote_branch_exists(repo, &branch)? {
+        return Ok((branch, None));
+    }
+    let remote = format!("refs/remotes/origin/{branch}");
+    if !git::local_branch_exists(repo, &branch)? {
+        return Ok((remote, None));
+    }
+    Ok(
+        match git::commits_apart(repo, &format!("refs/heads/{branch}"), &remote)? {
+            (0, _) => (remote, None),
+            (_, 0) => (branch, None),
+            (local, remote) => {
+                let diverged = Diverged {
+                    branch: branch.clone(),
+                    local,
+                    remote,
+                };
+                (branch, Some(diverged))
+            }
+        },
+    )
+}
+
+/// Whether [`add`] without a start point would create `branch` from a local
+/// default branch that diverged from `origin`'s, to tell the user. `None`
+/// also when it cannot be told.
+pub fn diverged_default(repo: &Path, branch: &str) -> Option<Diverged> {
+    let exists = git::local_branch_exists(repo, branch).ok()?
+        || git::remote_branch_exists(repo, branch).ok()?;
+    match exists {
+        true => None,
+        false => default_start(repo).ok()?.1,
+    }
+}
+
 /// Add a worktree of the repository containing `repo` (its main checkout,
 /// or any of its worktrees) at `dir`, which must not exist, on `branch`:
 /// the local branch if it exists, else one tracking `origin/<branch>`, else
-/// a new branch from `source` (default: the repository's default branch).
-/// Refused when the branch is checked out elsewhere. Does not fetch: run
+/// a new branch from `source` (default: the repository's default branch,
+/// `origin`'s when the local one is only behind it). Refused when the branch is checked out elsewhere. Does not fetch: run
 /// [`git::fetch`] first to see the latest remote branches.
 pub fn add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Result<Added, AddError> {
     let failed = |error| AddError {
@@ -166,6 +218,12 @@ pub fn undo_add(repo: &Path, added: &Added) -> Result<()> {
             check.uncommitted.join(", ")
         );
     }
+    if !check.nested.is_empty() {
+        bail!(
+            "kept the worktree: repositories inside it hold commits nothing else has ({})",
+            check.nested.join(", ")
+        );
+    }
     // Forced: git refuses clean worktrees with submodules otherwise.
     remove(repo, &added.dir, true).context("kept the worktree")?;
     if !added.branch_created {
@@ -193,8 +251,14 @@ pub struct WorktreeCheck {
     /// Branch checked out in the worktree, `None` on a detached HEAD.
     pub branch: Option<String>,
     /// Uncommitted changes (`git status --porcelain` lines, untracked files
-    /// included, ignored ones not). Removing the worktree loses them.
+    /// included, ignored ones not), with those `git status` hides and those
+    /// in the repositories inside it ([`losses`]). Removing the worktree
+    /// loses them.
     pub uncommitted: Vec<String>,
+    /// Commits and stashes (`<path>: <short sha> <subject>`) only the
+    /// repositories inside it hold (submodules, repositories in ignored
+    /// directories). Removing the worktree loses them.
+    pub nested: Vec<String>,
     /// Commits (`<short sha> <subject>`) that no other branch, tag or
     /// remote-tracking branch holds. Deleting the branch loses them (removing
     /// the worktree does too on a detached HEAD).
@@ -215,7 +279,9 @@ impl WorktreeCheck {
     /// Whether dropping the worktree (and its branch with `delete_branch`)
     /// loses work.
     pub fn loses_work(&self, delete_branch: bool) -> bool {
-        !self.uncommitted.is_empty() || !self.lost_commits(delete_branch).is_empty()
+        !self.uncommitted.is_empty()
+            || !self.nested.is_empty()
+            || !self.lost_commits(delete_branch).is_empty()
     }
 }
 
@@ -224,6 +290,23 @@ impl WorktreeCheck {
 ///
 /// Errors if `worktree` is not the root of a linked worktree of `repo`.
 pub fn check(repo: &Path, worktree: &Path) -> Result<WorktreeCheck> {
+    let branch = linked_branch(repo, worktree)?;
+    let mut uncommitted = git::uncommitted_changes(worktree)?;
+    let losses = losses::find(worktree);
+    uncommitted.extend(losses.uncommitted);
+    Ok(WorktreeCheck {
+        uncommitted,
+        nested: losses.commits,
+        unmerged: git::commits_only_on(worktree, branch.as_deref())?,
+        branch,
+    })
+}
+
+/// The branch checked out in `worktree`, `None` on a detached HEAD.
+///
+/// Errors if `worktree` is not the root of a linked worktree of the
+/// repository whose main checkout is `repo`.
+pub fn linked_branch(repo: &Path, worktree: &Path) -> Result<Option<String>> {
     let canonical = |p: &Path| {
         p.canonicalize()
             .with_context(|| format!("cannot resolve {}", p.display()))
@@ -243,12 +326,7 @@ pub fn check(repo: &Path, worktree: &Path) -> Result<WorktreeCheck> {
         bail!("{} is the main checkout of its repository", repo.display());
     }
 
-    let branch = git::current_branch(worktree)?;
-    Ok(WorktreeCheck {
-        uncommitted: git::uncommitted_changes(worktree)?,
-        unmerged: git::commits_only_on(worktree, branch.as_deref())?,
-        branch,
-    })
+    git::current_branch(worktree)
 }
 
 /// Remove `worktree` from the repository whose main checkout is `repo`.
@@ -436,6 +514,80 @@ mod tests {
             worktree_root,
             auto_init: false,
         }
+    }
+
+    // --- where a new branch starts ---
+
+    /// A repository and a clone of it, on `main`: `(origin, clone)`.
+    fn cloned(tmp: &TempDir) -> (PathBuf, PathBuf) {
+        let (origin, clone) = (tmp.path().join("origin"), tmp.path().join("clone"));
+        init_repo(&origin);
+        let (from, to) = (origin.to_str().unwrap(), clone.to_str().unwrap());
+        git_cmd(tmp.path(), &["clone", "-q", from, to]);
+        git_cmd(&clone, &["config", "user.email", "test@test.com"]);
+        git_cmd(&clone, &["config", "user.name", "Test"]);
+        (origin, clone)
+    }
+
+    /// What git prints, `None` when it fails.
+    fn git_says(dir: &Path, args: &[&str]) -> Option<String> {
+        let output = git::command().args(args).current_dir(dir).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        output.status.success().then(|| text.trim().to_string())
+    }
+
+    /// The last commit's subject on a new branch `name` of `repo`.
+    fn started_from(tmp: &TempDir, repo: &Path, name: &str, source: Option<&str>) -> String {
+        let dir = tmp.path().join(format!("wt-{name}"));
+        add(repo, &dir, name, source).unwrap();
+        git_says(&dir, &["log", "-1", "--format=%s"]).unwrap()
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_the_remote_default_branch_when_the_local_one_is_behind() {
+        let tmp = TempDir::new().unwrap();
+        let (origin, clone) = cloned(&tmp);
+        commit(&origin, "f.txt", "upstream");
+        git::fetch(&clone).unwrap();
+
+        assert_eq!(started_from(&tmp, &clone, "fix", None), "upstream");
+        // It tracks nothing: a `git push` must not aim at the default branch.
+        assert_eq!(git_says(&clone, &["config", "branch.fix.merge"]), None);
+        assert_eq!(diverged_default(&clone, "other"), None);
+        // Asked for by name, the local one it is.
+        assert_eq!(started_from(&tmp, &clone, "old", Some("main")), "init");
+    }
+
+    #[test]
+    fn a_new_branch_keeps_the_commits_only_the_local_default_branch_has() {
+        let tmp = TempDir::new().unwrap();
+        let (origin, clone) = cloned(&tmp);
+        commit(&clone, "f.txt", "unpushed");
+        assert_eq!(started_from(&tmp, &clone, "ahead", None), "unpushed");
+        assert_eq!(diverged_default(&clone, "other"), None);
+
+        commit(&origin, "f.txt", "upstream");
+        commit(&origin, "f.txt", "upstream 2");
+        git::fetch(&clone).unwrap();
+        assert_eq!(started_from(&tmp, &clone, "diverged", None), "unpushed");
+        let diverged = Diverged {
+            branch: "main".into(),
+            local: 1,
+            remote: 2,
+        };
+        assert_eq!(diverged_default(&clone, "other"), Some(diverged));
+        // A branch that exists starts nowhere.
+        assert_eq!(diverged_default(&clone, "diverged"), None);
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_the_remote_default_branch_without_a_local_one() {
+        let tmp = TempDir::new().unwrap();
+        let (_, clone) = cloned(&tmp);
+        git_cmd(&clone, &["checkout", "-q", "-b", "mine"]);
+        commit(&clone, "f.txt", "mine");
+        git_cmd(&clone, &["branch", "-D", "main"]);
+        assert_eq!(started_from(&tmp, &clone, "fix", None), "init");
     }
 
     // --- create tests ---

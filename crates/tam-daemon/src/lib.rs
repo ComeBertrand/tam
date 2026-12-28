@@ -10,6 +10,7 @@ pub mod notify;
 pub mod peers;
 pub mod provider;
 pub mod pty;
+pub mod scope;
 pub mod sessions;
 pub mod shell;
 pub mod terminal;

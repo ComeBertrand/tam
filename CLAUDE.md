@@ -359,8 +359,9 @@ adopt). `tam-cli` depends on all three.
   are ledger events kept with the recipient member (`MessageSent`,
   `MessageDelivered`): undelivered ones survive restarts and wait for the
   member's next agent. Delivery is in `inbox.rs` (daemon handlers at the end
-  of `daemon.rs`). Agents get two more per-spawn hooks (`SessionStart`,
-  `Stop`) running `tam inbox-wait` with `asyncRewake` (7-day timeout): it
+  of `daemon.rs`). Agents get three more per-spawn hooks (`SessionStart`,
+  `Stop`, and `StopFailure`: a turn that fails ends without `Stop`, and the
+  message that started it used up the waiter, #113) running `tam inbox-wait` with `asyncRewake` (7-day timeout): it
   holds a `WaitInbox` connection (handled like Attach), the daemon hands it
   the queued messages, it prints them on stderr and exits 2, and Claude shows
   them to the model: waking it when idle, else at its next step (Claude's own

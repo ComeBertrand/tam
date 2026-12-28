@@ -237,8 +237,11 @@ pub fn claude_hook_settings(command: &str) -> String {
 const CLAUDE_PERMISSION_TIMEOUT: u64 = 24 * 3600;
 
 /// Events whose firing arms an inbox hook: one waits for messages after the
-/// session starts (or is resumed, cleared, compacted) and after each turn.
-const CLAUDE_INBOX_HOOKS: &[&str] = &["SessionStart", "Stop"];
+/// session starts (or is resumed, cleared, compacted) and after each turn,
+/// one that failed too: the message that started it used up the hook waiting
+/// before. Claude's documentation says it ignores a `StopFailure` hook's exit
+/// code; it does wake on an `asyncRewake` one's (checked with 2.1.358).
+const CLAUDE_INBOX_HOOKS: &[&str] = &["SessionStart", "Stop", "StopFailure"];
 
 /// How long an inbox hook waits (seconds). Claude kills it then, and only
 /// the next session start or turn end arms another: an agent idle longer
@@ -2061,6 +2064,8 @@ mod tests {
             serde_json::json!({"error": "rate_limit", "last_assistant_message": "API Error"}),
             AgentState::Working,
             &mut d,
+        // A turn that fails ends without `Stop`.
+        assert!(CLAUDE_INBOX_HOOKS.contains(&"StopFailure"));
         );
         assert!(d.response.is_none());
     }

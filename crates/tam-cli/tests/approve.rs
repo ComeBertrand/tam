@@ -138,6 +138,19 @@ async fn tracked_commands_wait_for_the_user() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(exists("api--one/second"));
 
+    // An include outside the repository: refused, nothing made.
+    let mine = root.join("home/mine");
+    std::fs::write(&mine, "mine").unwrap();
+    let own = std::fs::read(repo.join(".tam.toml")).unwrap();
+    let include = format!("[init]\ninclude = ['{}']\n", mine.display());
+    std::fs::write(repo.join(".tam.toml"), include).unwrap();
+    let out = run(&["new", "two", "--no-start"]).await;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("outside the repository"));
+    assert!(!exists("api--two"));
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+    std::fs::write(repo.join(".tam.toml"), own).unwrap();
+
     // The user's own file, not tracked: never asked.
     git(&repo, &["rm", "-q", "--cached", ".tam.toml"]);
     git(&repo, &["commit", "-q", "-m", "untracked"]);

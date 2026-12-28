@@ -103,6 +103,8 @@ include = [".env", ".claude/**"]
 commands = ["npm install"]
 ```
 
+An `include` is a path or glob relative to the repository's root: with an absolute one, or one with `..`, `tam new` and `tam repair` create nothing and say why. A file that a symlink committed to the branch leads outside the worktree is skipped (`tam new` says so), never written there.
+
 `tam new` and `tam repair` print what the commands print. The dashboard runs them in the background: its header says `setting up NAME…`, the agents start once they are done, and if a command fails, a notice shows the end of its output (the agents start all the same). The commands have no input there. If you quit the dashboard meanwhile, the command running finishes on its own, but the next ones and the agents do not start, so `q` asks you to press it again.
 
 ### Approving the commands

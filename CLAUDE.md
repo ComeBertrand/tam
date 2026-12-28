@@ -659,6 +659,13 @@ adopt). `tam-cli` depends on all three.
   Commands are shown with control and invisible characters escaped
   (`Pending::lines`), and never logged by the dashboard. Clients only: the
   daemon runs no init.
+- **`include` stays in the worktree (#115)** — `init.rs`:
+  `load_project_config` refuses a pattern that is absolute or has `..`
+  (tracked file or not), so every caller of `approval::pending` does before
+  it creates anything; `copy_include_files` skips a file that a symlink of
+  the branch leads out of the worktree (`lands_inside`, dangling links too:
+  `fs::copy` onto the source itself empties it). A link of the user's in the
+  main checkout is still copied as the file it points to.
 - **Printing** — every `tam-cli` module prints through `println!`/`eprintln!`
   redefined at the crate root (`output.rs`, #38): a closed stdout (`tam ps |
   head -1`) exits 0 quietly instead of panicking. Not `SIGPIPE`'s default: it
@@ -1463,6 +1470,9 @@ cargo test
   set-up and a repair: by hand in the sandbox, the dashboard under `script
   -qfc`, commands echoing a marker on both streams, the marker not in the
   log.
+- `include`: `init.rs` (patterns refused, symlinks out of the worktree, a
+  dangling one and a loop skipped, one inside followed), the CLI's
+  `approve.rs` (`tam new` refused, nothing created).
 - Approval: `approval.rs` (tracked or not, once per content, git unable to
   tell, escapes shown), `init.rs` (the guard), the CLI's `approve.rs` (one
   test, the real `tam` without a terminal: `new` and `repair` refused with

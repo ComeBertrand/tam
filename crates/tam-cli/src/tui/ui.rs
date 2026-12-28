@@ -2892,6 +2892,28 @@ mod tests {
         app
     }
 
+    #[test]
+    fn a_merged_branch_says_so() {
+        let mut app = triage_app(vec![member_info("m-1", "app")], vec![]);
+        for (ahead, cell) in [(0, "merged"), (2, "↑2 merged")] {
+            app.branches.insert(
+                "m-1".into(),
+                observed(BranchState {
+                    base: Some("origin/main".into()),
+                    ahead,
+                    merged: true,
+                    ..Default::default()
+                }),
+            );
+            let s = screen(&mut app, 200, 30);
+            assert!(s.contains(cell), "{s}");
+            assert!(s.contains("merged into origin/main"), "{s}");
+        }
+        app.branches.insert("m-1".into(), branch_of(2, 0, 0));
+        let s = screen(&mut app, 200, 30);
+        assert!(!s.contains("merged"), "{s}");
+    }
+
     /// The dashboard with its pane open on the selected task.
     fn with_pane(mut app: App) -> App {
         app.sync_focus();

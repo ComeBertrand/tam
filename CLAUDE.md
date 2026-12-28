@@ -489,7 +489,12 @@ adopt). `tam-cli` depends on all three.
   `MessageSent`/`MessageDelivered`). `tui/branch.rs` asks git, read-only
   with `GIT_OPTIONAL_LOCKS=0`, off the UI thread, one worktree at a time
   (`App::branch_due`: the focused member every 10s, the others every 60s for
-  the task list, any after its state changes). `h`/`l` like `←`/`→`.
+  the task list, any after its state changes). `BranchState::merged`
+  (`branch::is_merged`; the BRANCH cell, the triage): every commit ahead is
+  in the base by patch (`rev-list --cherry-pick`), or none is ahead and the
+  branch's reflog has a commit since its last reset or `checkout -B` (a branch just created
+  is an ancestor too). Squash merges are not seen; only shown, never used by
+  drop. `h`/`l` like `←`/`→`.
   `v` scrolls the pane (`Mode::Scroll { agent }`, `handle_scroll_key`;
   `[tui] scroll_mode = "nvim"` reads it in nvim instead: see Reading the
   pane in nvim):

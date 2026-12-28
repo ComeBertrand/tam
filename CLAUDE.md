@@ -63,7 +63,10 @@ adopt). `tam-cli` depends on all three.
   states. The daemon is the only writer (flock on `ledger.jsonl.lock`), records
   agent runs itself (Spawn with `member`: the daemon supplies the agent id and
   dir), compacts on start and sets malformed lines aside in
-  `ledger.jsonl.rejected`. Ledgers from before members (tam <= 0.3.6:
+  `ledger.jsonl.rejected`, byte for byte (it reads bytes: a line cut inside a
+  character is one of them, #113). An append that fails cuts the file back to
+  what it was (`Ledger::write`; at the next one if that fails too), so no
+  event is written on the end of a partial line. Ledgers from before members (tam <= 0.3.6:
   `task_created` with `dir`/`owned`, runs keyed by task name) are migrated on
   open, line by line (tried as `LegacyEvent` first: serde would otherwise
   accept them as current events): owned tasks become single-member tasks,
@@ -1431,6 +1434,8 @@ cargo test
   pushed commit, a build tool's clones, a worktree inside, a sparse
   checkout) and the daemon's `drop_losses.rs` (each case for a task and for a
   member, refused then forced).
+- A failed ledger append: the daemon's `ledger_full.rs` (one test: it limits
+  the size of the files its process writes, `RLIMIT_FSIZE`).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

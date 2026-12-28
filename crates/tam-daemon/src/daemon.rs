@@ -25,7 +25,7 @@ use crate::inbox::{self, Handover, Inbox, ReplyOutcome};
 use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
 use crate::provider;
-use crate::pty::{write_pty, Pty};
+use crate::pty::{write_pty, CatchUp, Pty};
 use crate::sessions;
 use crate::shell::{self, Place, Shell};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
@@ -902,19 +902,19 @@ async fn handle_connection(
                                 // Before the replay: it is drawn at this size.
                                 pty.resize(cols, rows);
                                 let (replay, output_rx) = pty.attach_output();
-                                Ok((output_rx, replay, pty.master(), pty.viewers()))
+                                Ok((output_rx, pty.catch_up(), replay, pty.master(), pty.viewers()))
                             }
                             None => Err(not_found(&id)),
                         }
                     };
 
                     match attach_resources {
-                        Ok((output_rx, replay, master, viewers)) => {
+                        Ok((output_rx, catch_up, replay, master, viewers)) => {
                             write_response(&mut writer, &Response::Attached).await?;
                             let buffered = buf_reader.buffer().to_vec();
                             let reader = buf_reader.into_inner();
                             let typed = handle_attach_session(
-                                reader, writer, buffered, output_rx, replay, master, viewers,
+                                reader, writer, buffered, (replay, output_rx, catch_up), master, viewers,
                             )
                             .await;
                             // Written when it ends: `ms` is how long it lasted.
@@ -1035,8 +1035,7 @@ async fn handle_attach_session(
     mut reader: tokio::net::unix::OwnedReadHalf,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     buffered: Vec<u8>,
-    mut output_rx: broadcast::Receiver<Vec<u8>>,
-    replay: Vec<u8>,
+    (replay, mut output_rx, catch_up): (Vec<u8>, broadcast::Receiver<Vec<u8>>, CatchUp),
     master: Arc<OwnedFd>,
     viewers: Arc<AtomicUsize>,
 ) -> Result<u64> {
@@ -1055,14 +1054,14 @@ async fn handle_attach_session(
     // PTY output → client
     let output_task = async move {
         loop {
-            match output_rx.recv().await {
-                Ok(data) => {
-                    if writer.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            let data = match output_rx.recv().await {
+                Ok(data) => data,
+                // Too slow: what it missed may have been drawn only once.
+                Err(broadcast::error::RecvError::Lagged(_)) => catch_up.redraw(&mut output_rx),
                 Err(broadcast::error::RecvError::Closed) => break,
+            };
+            if writer.write_all(&data).await.is_err() {
+                break;
             }
         }
     };

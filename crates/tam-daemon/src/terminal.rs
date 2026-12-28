@@ -147,8 +147,7 @@ impl Terminal {
     /// dashboard's status bar, stay.
     pub fn replay(&self) -> String {
         let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
-        let (rows, cols) = (rows.get(), cols.get());
+        let rows = screen.size().0.get();
         let mut out = String::new();
         if screen.alternate_screen() {
             out.push_str("\x1b[?1049h");
@@ -161,9 +160,52 @@ impl Terminal {
                 out.push_str("\x1b[m\r\n");
             }
         }
-        for row in 0..rows {
+        self.write_screen(&mut out);
+        out
+    }
+
+    /// What a viewer that missed some of the output is sent to bring its
+    /// terminal back to the agent's state, before the output that follows:
+    /// the screen, the cursor, the attributes and the input modes, as
+    /// [`Terminal::replay`], but no history. Nothing scrolls: what the
+    /// viewer has in its scrollback stays as it is, without the lines it
+    /// missed.
+    ///
+    /// The viewer's terminal is in whatever state the output it got left it
+    /// in, maybe inside an escape sequence: what the agent does not use is
+    /// turned off too.
+    pub fn redraw(&self) -> String {
+        let screen = self.parser.screen();
+        let mut out = String::from(
+            // Cancel the sequence begun.
+            "\x18\
+             \x1b[?1049",
+        );
+        out.push(if screen.alternate_screen() { 'h' } else { 'l' });
+        // Scrolling on the agent's rows only, as an attach begins (the
+        // dashboard's status bar is below them).
+        let _ = write!(out, "\x1b[1;{}r", screen.size().0);
+        out.push_str(concat!(
+            // Held drawing (synchronized output), origin and insert modes,
+            // no wrapping, another character set.
+            "\x1b[?2026l\x1b[?6l\x1b[4l\x1b[?7h\x0f\x1b(B",
+            // Mouse and focus reports, the cursor's shape: only set below,
+            // when the agent uses them.
+            "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l",
+            "\x1b[?1004l\x1b[0 q",
+        ));
+        self.write_screen(&mut out);
+        out
+    }
+
+    /// Write the screen, row by row in place, then the cursor, the
+    /// attributes and the input modes.
+    fn write_screen(&self, out: &mut String) {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        for row in 0..rows.get() {
             let _ = write!(out, "\x1b[{};1H\x1b[m\x1b[2K", row + 1);
-            write_row(&mut out, screen, row, cols);
+            write_row(out, screen, row, cols.get());
         }
         out.push_str(&screen.cursor_state_formatted());
         out.push_str(&screen.attributes_formatted());
@@ -171,7 +213,6 @@ impl Terminal {
         if self.parser.callbacks().focus_reporting {
             out.push_str("\x1b[?1004h");
         }
-        out
     }
 
     /// The text of the terminal, without formatting: its history (main
@@ -518,6 +559,57 @@ mod tests {
         assert!(v.screen().alternate_screen());
         assert_eq!(v.screen().rows(0, 20).nth(1).unwrap(), "  full screen");
         assert_eq!(v.screen().cursor_position(), (1, 13));
+    }
+
+    #[test]
+    fn redraw_brings_back_a_viewer_that_missed_output() {
+        let mut t = Terminal::with_history(20, 3, 10);
+        t.feed(lines(5).as_bytes());
+        let mut v = viewer(&t);
+        let kept = v.screen().scrollback_len();
+        // What the viewer got last: a full-screen program with the mouse, a
+        // scroll region, and the beginning of a sequence.
+        let seen = b"\x1b[?1049h\x1b[?1003;1006h\x1b[?25l\x1b[2;3r\x1b[?6hvi\x1b[3";
+        t.feed(seen);
+        v.process(seen);
+        // What it missed.
+        t.feed(b"1mred\x1b[?6l\x1b[r\x1b[?1003;1006l\x1b[?25h\x1b[?1049l");
+        t.feed(b"\x1b[2;4Hdrawn once\x1b[?2004h\x1b[1;2H");
+        v.process(t.redraw().as_bytes());
+
+        let (agent, screen) = (t.parser.screen(), v.screen());
+        assert!(!screen.alternate_screen());
+        assert_eq!(
+            screen.rows(0, 20).take(3).collect::<Vec<_>>(),
+            agent.rows(0, 20).collect::<Vec<_>>()
+        );
+        assert_eq!(screen.cursor_position(), agent.cursor_position());
+        assert!(!screen.hide_cursor() && screen.bracketed_paste());
+        assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+        assert_eq!(
+            screen.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Default
+        );
+        // The scrollback and the status bar as they were, and what comes
+        // next scrolls above the bar.
+        assert_eq!(screen.scrollback_len(), kept);
+        assert_eq!(screen.rows(0, 20).nth(3).unwrap(), "status bar");
+        t.feed(b"\x1b[3;1Hx\r\ny");
+        v.process(b"\x1b[3;1Hx\r\ny");
+        assert_eq!(
+            v.screen().rows(0, 20).collect::<Vec<_>>(),
+            t.parser
+                .screen()
+                .rows(0, 20)
+                .chain(["status bar".to_string()])
+                .collect::<Vec<_>>()
+        );
+
+        // And into the alternate screen.
+        t.feed(b"\x1b[?1049h\x1b[2;3Hfull screen");
+        v.process(t.redraw().as_bytes());
+        assert!(v.screen().alternate_screen());
+        assert_eq!(v.screen().rows(0, 20).nth(1).unwrap(), "  full screen");
     }
 
     #[test]

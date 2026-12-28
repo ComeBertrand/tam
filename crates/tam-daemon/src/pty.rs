@@ -341,6 +341,11 @@ impl Pty {
         (terminal.replay().into_bytes(), self.output_tx.subscribe())
     }
 
+    /// To bring back a viewer whose receiver lagged (see [`CatchUp`]).
+    pub fn catch_up(&self) -> CatchUp {
+        CatchUp(self.terminal.clone())
+    }
+
     /// The text of the terminal: history, then screen.
     pub fn text(&self) -> String {
         lock(&self.terminal).text()
@@ -393,6 +398,22 @@ impl Pty {
     /// its PTY are gone.
     pub fn screen_changes(&self) -> watch::Receiver<()> {
         self.screen_changed.subscribe()
+    }
+}
+
+/// Brings back the viewers of a PTY that missed output of it. Does not keep
+/// the PTY's output open: a viewer still ends with the process.
+pub struct CatchUp(Arc<Mutex<Terminal>>);
+
+impl CatchUp {
+    /// What to show a viewer whose `output` lagged (`Terminal::redraw`),
+    /// `output` going on from there. As [`Pty::attach_output`], under the
+    /// terminal's lock: what was queued is in the redraw, not to be shown
+    /// again over it.
+    pub fn redraw(&self, output: &mut broadcast::Receiver<Vec<u8>>) -> Vec<u8> {
+        let terminal = lock(&self.0);
+        *output = output.resubscribe();
+        terminal.redraw().into_bytes()
     }
 }
 

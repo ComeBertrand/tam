@@ -168,7 +168,11 @@ adopt). `tam-cli` depends on all three.
   subscription under the terminal lock): history as lines into the viewer's
   own scrollback, the screen row by row (erase-line only: rows below, the
   TUI's status bar, stay), cursor, attributes, input modes (focus reporting
-  tracked in the parser callbacks). `Scrollback` returns its plain text
+  tracked in the parser callbacks). A viewer too slow for the relay (its
+  receiver `Lagged`: 64 chunks) is brought back with `Terminal::redraw`
+  (`CatchUp`: the same without the history, nothing scrolled, the modes the
+  agent does not use turned off, a cut sequence cancelled), its receiver
+  subscribed again under the same lock. `Scrollback` returns its plain text
   (wrapped rows joined), or with `formatted` its rows with their
   attributes, a row per line (`Terminal::formatted`; the reply says
   `formatted`: an older daemon ignores the field, sends plain text).
@@ -1436,6 +1440,10 @@ cargo test
   member, refused then forced).
 - A failed ledger append: the daemon's `ledger_full.rs` (one test: it limits
   the size of the files its process writes, `RLIMIT_FSIZE`).
+- A viewer too slow for the attach relay: `integration.rs`
+  (`a_viewer_that_missed_output…`: one that reads nothing while the agent
+  draws once, then floods), `terminal.rs` (`redraw`: what the viewer was left
+  in undone, its scrollback and the status bar kept).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

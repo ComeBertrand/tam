@@ -1255,7 +1255,14 @@ adopt). `tam-cli` depends on all three.
   joining wakes the task; a merge keeps the target snoozed only if every
   task merged was, until the earliest end; a task split off is awake.
   Autoclean leaves a snoozed chat (`closes_at` `None`), whose time starts
-  again when it wakes.
+  again when it wakes. CLI (`tam-cli/src/snooze.rs`): `tam snooze NAME
+  [WHEN...]`, `tam wake NAME`; WHEN is `when.rs`'s, a pure function of the
+  text, the time now and the zone's offset (`when::Clock`: tests give both;
+  `tam_daemon::clock` has the calendar, no date library), days starting at
+  9:00. One that names no time to come is a usage error (`snooze::check`,
+  run on what clap parsed: exit 2). `tam ps` (`ps::text`, all its tables)
+  lists the snoozed ones last, in a table with WAKES for RUNS; `ps --json`
+  leaves them in place, with a `snooze` key.
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
   owns, in a task member's worktree, a repository's main checkout or any
   directory (`tam-daemon/src/shell.rs`, handlers at the end of
@@ -1501,7 +1508,10 @@ cargo test
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,
-  its time up, also while the daemon is down, refusals).
+  its time up, also while the daemon is down, refusals); the CLI's `when.rs`
+  (what a text means at a given time and zone, a clock change), `ps.rs` and
+  `tests/snooze.rs` (the commands, their JSON and exit statuses). The CLI's
+  tests of #114 share `tests/common` too: the real `tam`, one test per file.
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

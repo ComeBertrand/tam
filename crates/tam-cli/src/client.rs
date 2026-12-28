@@ -8,7 +8,7 @@ use std::path::Path;
 
 use tam_proto::{
     AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request, Response,
-    RunInfo, ScreenInfo, ServerMessage, SessionChoice, SessionInfo, ShellInfo, ShellPlace,
+    RunInfo, ScreenInfo, ServerMessage, SessionChoice, SessionInfo, ShellInfo, ShellPlace, Snooze,
     TaskInfo, WorktreeReport,
 };
 use tokio::io::unix::AsyncFd;
@@ -764,6 +764,21 @@ impl Client {
         Ok(chat_reply("KeepChat", self.send(request).await?)?.0)
     }
 
+    /// Put a task (its name) or a chat (its id) out of the list, until
+    /// `until` (`None`: no end). Returns it as it is now.
+    pub async fn snooze(&mut self, target: &str, until: Option<u64>) -> Result<Listed> {
+        let target = target.into();
+        let response = self.send(Request::Snooze { target, until }).await?;
+        listed("Snooze", response)
+    }
+
+    /// Bring a snoozed task or chat back to the list.
+    pub async fn wake(&mut self, target: &str) -> Result<Listed> {
+        let target = target.into();
+        let response = self.send(Request::Wake { target }).await?;
+        listed("Wake", response)
+    }
+
     /// The sessions of the configured agent (`[agent] program`) on the
     /// repository whose main checkout is `dir` that a chat can be made
     /// from, newest first (those a chat holds left out).
@@ -837,6 +852,29 @@ impl Client {
     }
 }
 
+/// What can be snoozed: a whole task, or a chat.
+pub enum Listed {
+    Task(TaskInfo),
+    Chat(Box<ChatInfo>),
+}
+
+impl Listed {
+    pub fn snooze(&self) -> Option<Snooze> {
+        match self {
+            Self::Task(task) => task.snooze.as_deref().copied(),
+            Self::Chat(chat) => chat.snooze.as_deref().copied(),
+        }
+    }
+}
+
+fn listed(request: &str, response: Response) -> Result<Listed> {
+    match response {
+        Response::Task { task, .. } => Ok(Listed::Task(task)),
+        Response::Chat { chat, .. } => Ok(Listed::Chat(chat)),
+        other => Err(unexpected(request, other)),
+    }
+}
+
 /// Why a chat request failed: the daemon refused it, or something else.
 enum ChatError {
     Refused(String),
@@ -880,8 +918,8 @@ fn is_unknown_request(message: &str) -> bool {
 /// Turn a daemon error (or an unexpected reply) into an error.
 fn unexpected(request: &str, response: Response) -> anyhow::Error {
     match response {
-        // A request newer than the daemon (the protocol is unreleased: no
-        // version bump for new requests).
+        // A request newer than the daemon: a new one does not always raise
+        // the protocol version.
         Response::Error { message } if is_unknown_request(&message) => {
             anyhow::anyhow!(
                 "{message}\nThe running tam daemon is older than this tam: restart it \

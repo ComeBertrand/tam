@@ -315,6 +315,11 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
         Commands::Keep { chat, off, json } => {
             ("keep", json!({ "chat": chat, "off": off, "json": json }))
         }
+        Commands::Snooze { name, when, json } => (
+            "snooze",
+            json!({ "name": name, "when": when.join(" "), "json": json }),
+        ),
+        Commands::Wake { name, json } => ("wake", json!({ "name": name, "json": json })),
         Commands::Shell {
             target,
             repo,

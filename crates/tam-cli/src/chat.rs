@@ -58,7 +58,7 @@ impl Chat {
 pub enum Closes {
     /// Kept: never closed for want of turns.
     Kept,
-    /// Autoclean is off.
+    /// Never, for now: autoclean is off, or the chat is snoozed.
     Off,
     /// Its time is past: closed as soon as its agent is idle with nobody
     /// attached or typing.

@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tam_proto::{AgentInfo, AgentState, MemberHealth, MemberInfo, TaskInfo};
+use tam_proto::{AgentInfo, AgentState, MemberHealth, MemberInfo, Snooze, TaskInfo};
 
 /// How long (in seconds) without activity before a task is considered stale.
 const STALE_THRESHOLD_SECS: u64 = 30 * 24 * 3600; // 30 days
@@ -140,6 +140,8 @@ pub struct Task {
     pub members: Vec<Member>,
     pub run_count: usize,
     pub last_activity: Option<u64>,
+    /// Out of the list for a time; `None`: awake.
+    pub snooze: Option<Snooze>,
 }
 
 impl Task {
@@ -155,6 +157,7 @@ impl Task {
                 .collect(),
             run_count: info.run_count,
             last_activity: info.last_activity,
+            snooze: info.snooze.map(|s| *s),
         }
     }
 
@@ -176,6 +179,7 @@ impl Task {
             .collect();
         self.run_count = info.run_count;
         self.last_activity = info.last_activity;
+        self.snooze = info.snooze.map(|s| *s);
     }
 
     /// The member actions apply to while a task has a single member.

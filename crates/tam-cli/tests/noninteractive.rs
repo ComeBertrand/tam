@@ -293,6 +293,7 @@ async fn a_task_driven_without_a_terminal() {
             "last_activity",
             "created_at",
             "members",
+            "snooze",
         ])
     );
     assert_eq!(

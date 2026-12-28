@@ -1,9 +1,8 @@
 //! The JSON documents tam prints for agents and scripts: `--json` of `ps`,
 //! `new`, `run`, `wait`, `result`, `merge`, `split`, of the chat commands
-//! (`chat`, `close`, `rename`, `keep`) and of `shell`, version
-//! [`SCHEMA_VERSION`]. Built from
-//! the daemon's types but kept apart from them, so that the wire protocol
-//! can change without changing them. Documented in `docs/scripting.md`:
+//! (`chat`, `close`, `rename`, `keep`), of `snooze`, `wake` and `shell`,
+//! version [`SCHEMA_VERSION`]. Built from the daemon's types but kept apart
+//! from them, so that the wire protocol can change without changing them. Documented in `docs/scripting.md`:
 //! a change here is a change there.
 //!
 //! Every key is always present, `null` when it has no value.
@@ -13,10 +12,11 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tam_proto::{
     AgentError, AgentInfo, ChatInfo, DeniedTool, MemberHealth, MemberInfo, MemberOutcome, Pending,
-    RunInfo, ShellInfo, TaskInfo,
+    RunInfo, ShellInfo, Snooze, TaskInfo,
 };
 
 use crate::chat::Chat;
+use crate::client::Listed;
 use crate::task::{Member, Task};
 
 /// Version of the documents. Raised when one changes incompatibly (a key
@@ -77,7 +77,52 @@ pub struct PsTask {
     /// Unix timestamp (seconds) of the latest task or run event.
     pub last_activity: Option<u64>,
     pub created_at: u64,
+    /// Out of the list for a time (`tam snooze`); `null` when awake.
+    pub snooze: Option<SnoozeView>,
     pub members: Vec<PsMember>,
+}
+
+#[derive(Serialize)]
+pub struct SnoozeView {
+    /// Unix timestamp (seconds) of when it was snoozed.
+    pub at: u64,
+    /// Unix timestamp (seconds) of its end; `null`: none, it lasts until
+    /// something new happens.
+    pub until: Option<u64>,
+}
+
+impl From<&Snooze> for SnoozeView {
+    fn from(snooze: &Snooze) -> Self {
+        Self {
+            at: snooze.at,
+            until: snooze.until,
+        }
+    }
+}
+
+/// `tam snooze --json` and `tam wake --json`: the task or chat, and its
+/// snooze now.
+#[derive(Serialize)]
+pub struct SnoozeDoc {
+    pub schema_version: u32,
+    /// `task`, or `chat` for a chat.
+    #[serde(flatten)]
+    pub of: Subject,
+    /// `null` when awake.
+    pub snooze: Option<SnoozeView>,
+}
+
+impl SnoozeDoc {
+    pub fn new(entry: &Listed) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            of: match entry {
+                Listed::Task(task) => Subject::Task(task.name.clone()),
+                Listed::Chat(chat) => Subject::Chat(chat.id.clone()),
+            },
+            snooze: entry.snooze().as_ref().map(SnoozeView::from),
+        }
+    }
 }
 
 /// A task member in `tam ps --json`. The keys before `label` are those of
@@ -256,6 +301,7 @@ impl Ps {
                     run_count: task.run_count,
                     last_activity: task.last_activity,
                     created_at,
+                    snooze: task.snooze.as_ref().map(SnoozeView::from),
                     members: task
                         .members
                         .iter()
@@ -506,8 +552,10 @@ pub struct PsChat {
     pub keep: bool,
     /// Unix timestamp (seconds) from which autoclean closes it (once its
     /// agent is not running, or at the prompt with nobody attached);
-    /// `null` when kept, or autoclean is off.
+    /// `null` when kept or snoozed, or autoclean is off.
     pub closes_at: Option<u64>,
+    /// Out of the list for a time (`tam snooze`); `null` when awake.
+    pub snooze: Option<SnoozeView>,
     pub created_at: u64,
     /// Unix timestamp (seconds) of the latest prompt the user gave its
     /// agent.
@@ -545,6 +593,7 @@ impl PsChat {
             status: chat.status().to_string(),
             keep: info.keep,
             closes_at: info.closes_at,
+            snooze: info.snooze.as_deref().map(SnoozeView::from),
             created_at: info.created_at,
             last_turn_at: info.last_turn_at,
             run_count: info.run_count,

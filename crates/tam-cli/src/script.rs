@@ -122,6 +122,8 @@ pub fn json_output(command: &Commands) -> bool {
         | Commands::Close { json, .. }
         | Commands::Rename { json, .. }
         | Commands::Keep { json, .. }
+        | Commands::Snooze { json, .. }
+        | Commands::Wake { json, .. }
         | Commands::Shell { json, .. } => *json,
         _ => false,
     }

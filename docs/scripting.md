@@ -12,6 +12,7 @@ tam ps --json                  Every task, chat and shell, as JSON
 tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
+tam snooze NAME WHEN --json    Put a task or a chat out of the list for a time (tam wake: back)
 tam merge INTO FROM --json     Merge tasks; print who moved where
 tam split TASK/MEMBER --json   Split a member out; print who moved where
 ```
@@ -27,7 +28,7 @@ Claude Code and pi both ask whether to trust a folder they do not know yet, and 
 | Exit status | Meaning | `error.kind` |
 |---|---|---|
 | 0 | Done | |
-| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge or split refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed | `failed`, `unreachable`, `no_result` |
+| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge, split or snooze refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed | `failed`, `unreachable`, `no_result` |
 | 2 | Invalid arguments (reported as text by the argument parser) | |
 | 3 | No such task, member, chat or open shell; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
 | 4 | `tam wait` timed out | `timeout` |
@@ -54,6 +55,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "run_count": 2,
       "last_activity": 1763400000,
       "created_at": 1763300000,
+      "snooze": null,
       "members": [
         {
           "id": "m-1a2b3c4d",
@@ -99,6 +101,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "status": "ready",
       "keep": false,
       "closes_at": 1763659200,
+      "snooze": null,
       "created_at": 1763390000,
       "last_turn_at": 1763400000,
       "run_count": 1,
@@ -140,11 +143,12 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 }
 ```
 
+- `snooze` (of a task and of a chat) is `{"at", "until"}` while it is snoozed (`tam snooze`; `until` is `null` when it has no end), else `null`.
 - `status` (of a task: its most urgent member's) is `run`, `ready`, `block`, `question`, `error`, `idle`, `stale` or `gone`. `state` is the running agent's: `working`, `blocked`, `ready`, `idle`, `question` or `error`; `null` without one. A task's `dir`, `agent` and `context_percent` are its first member's.
 - `pending` (while `blocked` or `question`) is `{"tool", "summary"}`, `turn_error` (while `error`) `{"kind", "message"}`, `denied` (the last tool call auto mode refused in this turn) `{"tool", "summary", "reason"}`.
 - `session_id` is the running agent's session, else the last run's. `last_message` is the start of the agent's last response: `tam result` has all of it. A run's `exit_code` is -1 when it was stopped.
 - `health` is what the daemon saw in git: `{"state": "ok", "branch"}`, `{"state": "gone", "cannot_repair"}` or `{"state": "broken", "problem"}`; `null` until checked.
-- A chat's `id` is how to name it to tam; `label` is how tam shows it (its `name`, else its `title`, else its id) and may not be a name tam takes back. `title` (in Claude the user's `/rename`, else Claude's title; in pi the user's `/name`, else its first prompt) and `last_prompt` come from the files of its agent, of the session it is in; `provider` is that agent (`claude` or `pi`). `status` is its agent's (`run`, `ready`, `block`, `question`, `error`), else `idle`. `last_turn_at` is when the user last prompted its agent; `closes_at` when autoclean closes it (`null` when kept, or autoclean is off); `session_id` the running agent's session, else the one it resumes next. The keys from `agent` on are those of a task member.
+- A chat's `id` is how to name it to tam; `label` is how tam shows it (its `name`, else its `title`, else its id) and may not be a name tam takes back. `title` (in Claude the user's `/rename`, else Claude's title; in pi the user's `/name`, else its first prompt) and `last_prompt` come from the files of its agent, of the session it is in; `provider` is that agent (`claude` or `pi`). `status` is its agent's (`run`, `ready`, `block`, `question`, `error`), else `idle`. `last_turn_at` is when the user last prompted its agent; `closes_at` when autoclean closes it (`null` when kept or snoozed, or autoclean is off); `session_id` the running agent's session, else the one it resumes next. The keys from `agent` on are those of a task member.
 - A shell's `id` is how to name it to tam (`tam attach`, `tam stop`, `tam rename`); `name` is how tam shows it: the name it was given (`tam rename`), else `Shell #` and its `number` among the shells of its place. `task` and `member` are those of the worktree it runs in, `null` elsewhere; `repo` is `null` in a directory in neither a worktree nor a main checkout (a home); `dir` is where it opened, `cwd` where it is now (`null` when unknown); `command` what runs in its foreground (`null` at its prompt; on macOS the program's name only); `pid` its process's (the wrapper's, which `exec`s the shell); `viewers` the clients attached to it or typing into it. A shell has no status.
 - Before version 1, `tam ps --json` printed the `tasks` array alone, with the keys up to `last_activity` (tasks) and `health` (members).
 
@@ -231,6 +235,21 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
   "last_turn_at": 1763400000,
   "run_count": 1,
   "open": false
+}
+```
+
+### tam snooze, tam wake
+
+`tam snooze --json` and `tam wake --json`: the `task`, or the `chat` (its id), and its `snooze` now.
+
+```json
+{
+  "schema_version": 1,
+  "task": "feat",
+  "snooze": {
+    "at": 1763400000,
+    "until": 1763456400
+  }
 }
 ```
 

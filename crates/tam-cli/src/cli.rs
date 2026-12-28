@@ -518,6 +518,38 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Put a task or a chat out of the list for a time
+    ///
+    /// The dashboard folds it away and no notification is sent about it;
+    /// its agents keep running. It comes back at WHEN; before that when an
+    /// agent of it asks something new, fails or crashes, or when you type
+    /// a prompt to one; and with tam wake. Exit status: 0 snoozed, 1
+    /// refused, 2 no such time, 3 no such task or chat, 5 daemon
+    /// unreachable.
+    Snooze {
+        /// Task name, or a chat's id or name
+        name: String,
+
+        /// When it comes back: 30m or 3h (from now); tomorrow, monday, 3d,
+        /// 2w or 2027-01-04, at 9:00 or a time that follows (monday 14:00);
+        /// 14:00 (today or tomorrow). Default: no end
+        when: Vec<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Bring a snoozed task or chat back to the list
+    Wake {
+        /// Task name, or a chat's id or name
+        name: String,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Open a shell in a task's worktree or on a repository's main
     /// checkout, then attach
     ///

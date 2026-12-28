@@ -38,8 +38,10 @@ mod msg;
 mod peers;
 mod repos;
 mod shell;
+mod snooze;
 mod task;
 mod tui;
+mod when;
 
 mod activity;
 mod output;
@@ -52,7 +54,7 @@ use tam_proto::{MemberInfo, RunInfo, SessionChoice, TaskInfo};
 
 #[tokio::main]
 async fn main() {
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse().and_then(snooze::check) {
         Ok(cli) => cli,
         Err(e) => {
             activity::usage_error(e.kind());
@@ -429,23 +431,13 @@ async fn run(cli: Cli) -> Result<()> {
 
             tasks.sort_by_key(|t| (t.status().sort_priority(), t.name.clone()));
 
-            // Chats first, most urgent first, else in creation order.
+            // Most urgent first, else in creation order.
             let mut chats: Vec<chat::Chat> = chats
                 .into_iter()
                 .map(|info| chat::Chat::new(info, &agents))
                 .collect();
             chats.sort_by_key(|c| c.status().sort_priority());
-            // Then the shells on main checkouts; those in a task's worktree
-            // are below its member.
-            for table in [ps::chat_lines(&chats), ps::shell_lines(&shells)] {
-                if !table.is_empty() {
-                    for line in table {
-                        println!("{line}");
-                    }
-                    println!();
-                }
-            }
-            for line in ps::lines(&tasks, &shells) {
+            for line in ps::text(tasks, chats, &shells, when::Clock::system()) {
                 println!("{line}");
             }
         }
@@ -641,6 +633,10 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Close { chat, yes, json } => chat::close(&chat, yes, json).await?,
         Commands::Rename { chat, name, json } => chat::rename(&chat, name.as_deref(), json).await?,
         Commands::Keep { chat, off, json } => chat::keep(&chat, off, json).await?,
+
+        Commands::Snooze { name, when, json } => snooze::snooze(&name, &when, json).await?,
+
+        Commands::Wake { name, json } => snooze::wake(&name, json).await?,
         Commands::Split { member, name, json } => {
             moves::split(&member, name.as_deref(), json).await?
         }

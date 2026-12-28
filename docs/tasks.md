@@ -57,6 +57,9 @@ tam approve [REPO]             Approve the commands REPO's .tam.toml runs in new
 tam merge INTO FROM...         Move the members of tasks FROM into task INTO (FROM tasks go)
 tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (default: its branch)
 
+tam snooze NAME [WHEN]         Put the task (or a chat) out of the list for a time
+tam wake NAME                  Bring it back
+
 NAME is a task name, or TASK/MEMBER for one member of the task.
 ```
 
@@ -84,12 +87,26 @@ The daemon checks every task's worktree against git (`git worktree list`) when i
 
 `tam merge` and `tam split` change which task a member belongs to, and nothing else: worktrees, branches, sessions, run history, messages and running agents stay as they are. Started as two tasks, a backend and a frontend become one with `tam merge backend frontend`: the members of `frontend` join `backend` after its own, and `frontend` is gone. A member keeps its short name (its repository) unless the task has one by that name already; it is then `<repo>-<branch>`. Names through a task merged away (`frontend`, `frontend/web`) no longer resolve; member ids still do. `tam split backend/web` is the inverse: the member goes to a new task named after its branch, or NAME when a task has that name already. The only member of a task cannot be split out of it. Neither runs while one of the tasks is being dropped. Running agents of the members involved learn of it at their next prompt or tool call: what changed, then their task and peers as they are now (an idle agent is not woken for it). Other agents are not told; `tam peers` shows their peers. The merged task keeps its [brief](collaboration.md#brief), and a task split off starts with the local `brief.md`; the directories of the tasks merged away stay in `~/.local/share/tam/tasks/`.
 
+## Snoozing
+
+`tam snooze NAME WHEN` puts a task or a [chat](chats.md) out of the way for a time: `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
+
+- `30m`, `3h`: from now;
+- `tomorrow`, `monday` (the next one), `3d`, `2w`, `2027-01-04`: that day at 9:00, or at a time that follows (`tam snooze fix monday 14:00`);
+- `14:00`: today, or tomorrow when it is past;
+- nothing: no end.
+
+It comes back before that when something new needs you: one of its agents asks a question or a permission, fails its turn, or crashes. What an agent waited on already when you snoozed it does not bring it back, nor does a turn that ends: the result is there when you come back to it. It also comes back when you type a prompt or an answer to one of its agents, when you add a repository to the task, and with `tam wake NAME`. Looking at it, or `tam msg`, does not.
+
+A snooze is for a whole task, never for one of its members. A task merged into another stays snoozed only if both were, until the earlier of the two; a member split off is awake.
+
 ## Seeing what runs
 
 ```
 tam ps                         Chats, shells on main checkouts, then the task table
                                with computed status, a row per member of a task
-                               with several, and its shells below it
+                               with several, and its shells below it; last, what is
+                               snoozed, and when it comes back (WAKES)
 tam ps --json                  Machine-readable output
 
 tam ls                         Discover projects and worktrees

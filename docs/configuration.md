@@ -82,7 +82,7 @@ A brief pattern turns what you type into the task's brief (`reference`: `{0}` is
 
 ### Notifications
 
-The notify command runs with `sh -c` on state changes, except while you are attached to the agent. Placeholders are escaped for the quoting they sit in:
+The notify command runs with `sh -c` on state changes, except while you are attached to the agent, and while its task or chat is [snoozed](tasks.md#snoozing) (what brings it back is notified). Placeholders are escaped for the quoting they sit in:
 
 | Placeholder | Value |
 |---|---|

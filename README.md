@@ -228,6 +228,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam adopt`, `tam repair` | Make a worktree created by hand a task / recreate a deleted one |
 | `tam approve` | Approve the commands a repository's `.tam.toml` runs in new worktrees |
 | `tam merge`, `tam split` | Move members between tasks |
+| `tam snooze NAME [WHEN]` | Put a task or a chat out of the list for a time (`tam wake` brings it back) |
 
 NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `run`, `stop` and `attach` act on the task whose worktree you are in. `tam help COMMAND` gives the details.
 

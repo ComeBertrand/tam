@@ -2,12 +2,14 @@
 //! shells on main checkouts, with their ids; then a row per task, and below
 //! a task with several members a row per member (its status, worktree and
 //! context), and below a member (or a task of one) a row per shell in its
-//! worktree, as in the dashboard's list; then what is wrong with worktrees.
-//! `tam ps --json` is `script::ps`.
+//! worktree, as in the dashboard's list; then what is wrong with worktrees;
+//! last, in a table of their own, the snoozed chats and tasks, and when they
+//! wake. `tam ps --json` is `script::ps`.
 
-use crate::chat::{time_left, Chat, Closes};
+use crate::chat::{describe, time_left, Chat, Closes};
 use crate::health;
 use crate::task::{Member, Task};
+use crate::when::{self, Clock};
 use crate::{format_age, shorten_home};
 use tam_proto::ShellInfo;
 
@@ -16,49 +18,39 @@ const HEADER: [&str; 6] = ["STATUS", "TASK", "RUNS", "LAST", "DIR", "CTX"];
 const RIGHT: [bool; 6] = [false, false, true, true, false, true];
 const SPACING: &str = "  ";
 
-/// What `tam ps` prints, line by line, the tasks in the order given, each
-/// member's shells (of `shells`) below it.
-pub fn lines(tasks: &[Task], shells: &[ShellInfo]) -> Vec<String> {
+/// All that `tam ps` prints, line by line: its tables that have rows, a blank
+/// line between them, tasks and chats in the order given.
+pub fn text(tasks: Vec<Task>, chats: Vec<Chat>, shells: &[ShellInfo], clock: Clock) -> Vec<String> {
+    let (asleep, tasks): (Vec<Task>, Vec<Task>) =
+        tasks.into_iter().partition(|t| t.snooze.is_some());
+    let (asleep_chats, chats): (Vec<Chat>, Vec<Chat>) =
+        chats.into_iter().partition(|c| c.info.snooze.is_some());
+    let listed = if tasks.is_empty() && !asleep.is_empty() {
+        Vec::new()
+    } else {
+        lines(&tasks, shells)
+    };
+    [
+        chat_lines(&chats),
+        shell_lines(shells),
+        listed,
+        snoozed_lines(&asleep_chats, &asleep, shells, clock),
+    ]
+    .into_iter()
+    .filter(|table| !table.is_empty())
+    .collect::<Vec<_>>()
+    .join(&String::new())
+}
+
+/// The tasks' table, in the order given, each member's shells (of `shells`)
+/// below it, then what is wrong with their worktrees.
+fn lines(tasks: &[Task], shells: &[ShellInfo]) -> Vec<String> {
     if tasks.is_empty() {
         return vec!["No tasks.".into()];
     }
     let mut rows = vec![HEADER.map(String::from)];
     for task in tasks {
-        let runs = task.run_count.to_string();
-        let last = format_age(task.last_activity);
-        if let [member] = &task.members[..] {
-            let [status, dir, ctx] = member_cells(task, member);
-            rows.push([status, task.name.clone(), runs, last, dir, ctx]);
-            rows.extend(shell_rows(shells, member, ""));
-            continue;
-        }
-        // The task's status is its most urgent member's; the rest is each
-        // member's, on its row.
-        let status = task.status().indicator().to_string();
-        rows.push([
-            status,
-            task.name.clone(),
-            runs,
-            last,
-            String::new(),
-            String::new(),
-        ]);
-        for (i, member) in task.members.iter().enumerate() {
-            let tree = if i + 1 == task.members.len() {
-                "└─"
-            } else {
-                "├─"
-            };
-            let name = format!("{tree} {}", member.info.name);
-            let [status, dir, ctx] = member_cells(task, member);
-            rows.push([status, name, String::new(), String::new(), dir, ctx]);
-            let indent = if i + 1 == task.members.len() {
-                "   "
-            } else {
-                "│  "
-            };
-            rows.extend(shell_rows(shells, member, indent));
-        }
+        rows.extend(task_rows(task, task.run_count.to_string(), shells));
     }
 
     let mut out = table(&rows, RIGHT);
@@ -77,6 +69,71 @@ pub fn lines(tasks: &[Task], shells: &[ShellInfo]) -> Vec<String> {
         out.extend(notes);
     }
     out
+}
+
+/// A task's row, then one per member when it has several, each member's
+/// shells below it. `third`: the task's third column.
+fn task_rows(task: &Task, third: String, shells: &[ShellInfo]) -> Vec<[String; 6]> {
+    let last = format_age(task.last_activity);
+    if let [member] = &task.members[..] {
+        let [status, dir, ctx] = member_cells(task, member);
+        let mut rows = vec![[status, task.name.clone(), third, last, dir, ctx]];
+        rows.extend(shell_rows(shells, member, ""));
+        return rows;
+    }
+    // The task's status is its most urgent member's; the rest is each
+    // member's, on its row.
+    let status = task.status().indicator().to_string();
+    let (name, none) = (task.name.clone(), String::new);
+    let mut rows = vec![[status, name, third, last, none(), none()]];
+    for (i, member) in task.members.iter().enumerate() {
+        let (tree, indent) = if i + 1 == task.members.len() {
+            ("└─", "   ")
+        } else {
+            ("├─", "│  ")
+        };
+        let name = format!("{tree} {}", member.info.name);
+        let [status, dir, ctx] = member_cells(task, member);
+        rows.push([status, name, none(), none(), dir, ctx]);
+        rows.extend(shell_rows(shells, member, indent));
+    }
+    rows
+}
+
+/// The columns of the snoozed ones' table: the tasks', WAKES (when each
+/// comes back) where theirs has RUNS.
+const SNOOZED_HEADER: [&str; 6] = ["STATUS", "SNOOZED", "WAKES", "LAST", "DIR", "CTX"];
+const SNOOZED_RIGHT: [bool; 6] = [false, false, false, true, false, true];
+
+/// The snoozed chats, named by their ids, and tasks; nothing without any.
+fn snoozed_lines(
+    chats: &[Chat],
+    tasks: &[Task],
+    shells: &[ShellInfo],
+    clock: Clock,
+) -> Vec<String> {
+    let wakes = |snooze: Option<tam_proto::Snooze>| {
+        snooze.map_or_else(String::new, |s| when::wakes(&s, clock))
+    };
+    let mut rows = vec![SNOOZED_HEADER.map(String::from)];
+    for chat in chats {
+        let info = &chat.info;
+        rows.push([
+            chat.status().indicator().into(),
+            describe(info),
+            wakes(info.snooze.as_deref().copied()),
+            format_age(Some(chat.last())),
+            shorten_home(&info.dir.display().to_string()),
+            context(chat.agent.as_ref()),
+        ]);
+    }
+    for task in tasks {
+        rows.extend(task_rows(task, wakes(task.snooze), shells));
+    }
+    if rows.len() == 1 {
+        return Vec::new();
+    }
+    table(&rows, SNOOZED_RIGHT)
 }
 
 /// The rows of a member's shells, by number, below its row (`indent`: the
@@ -109,7 +166,7 @@ const SHELL_HEADER: [&str; 4] = ["SHELL", "ID", "DIR", "NOW"];
 /// The table of the shells on main checkouts and other directories (those
 /// in a task's worktree are below its member), in the order given; nothing
 /// without them.
-pub fn shell_lines(shells: &[ShellInfo]) -> Vec<String> {
+fn shell_lines(shells: &[ShellInfo]) -> Vec<String> {
     let mut rows = vec![SHELL_HEADER.map(String::from)];
     for shell in shells.iter().filter(|s| s.member.is_none()) {
         rows.push([
@@ -141,7 +198,7 @@ const CHAT_HEADER: [&str; 8] = [
 const CHAT_RIGHT: [bool; 8] = [false, false, false, true, true, true, false, true];
 
 /// The chats' table, in the order given; nothing without chats.
-pub fn chat_lines(chats: &[Chat]) -> Vec<String> {
+fn chat_lines(chats: &[Chat]) -> Vec<String> {
     if chats.is_empty() {
         return Vec::new();
     }
@@ -343,6 +400,97 @@ mod tests {
             lines[5].starts_with("both/web: worktree /w/web--both is gone"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn the_snoozed_ones_come_last_in_a_table_of_their_own() {
+        let clock = Clock {
+            now: 1_000_000 - 1_000_000 % 86_400,
+            offset: |_| 0,
+        };
+        let asleep = |until| Some(tam_proto::Snooze { at: 0, until });
+        let agents = [agent("m-web", AgentState::Ready, Some(7))];
+        let mut later = task("later", vec![member("m-later", "app", "later")], 2, &[]);
+        later.snooze = asleep(None);
+        let mut both = task(
+            "both",
+            vec![
+                member("m-api", "api", "both"),
+                member("m-web", "web", "both"),
+            ],
+            5,
+            &agents,
+        );
+        both.snooze = asleep(Some(clock.now + 86_400 + 9 * 3600));
+        let mut deploy = chat("c-0000abcd", Some("deploy"), &[]);
+        deploy.info.snooze = asleep(Some(clock.now + 3600)).map(Box::new);
+        let fix = task("fix", vec![member("m-fix", "app", "fix")], 1, &[]);
+        let shells = [
+            shell("sh-0000web1", Some("m-web"), 1, "/w/web--both"),
+            shell("sh-0000main", None, 1, "/src/api"),
+        ];
+
+        let lines = text(
+            vec![both.clone(), fix, later.clone()],
+            vec![chat("c-1111beef", None, &[]), deploy.clone()],
+            &shells,
+            clock,
+        );
+        let shown = lines.join("\n");
+        let tables: Vec<Vec<&str>> = shown
+            .split("\n\n")
+            .map(|table| table.lines().collect())
+            .collect();
+        let [chats, checkouts, tasks, snoozed] = &tables[..] else {
+            panic!("{shown}")
+        };
+        assert!(
+            chats.len() == 2 && chats[1].contains("c-1111beef"),
+            "{shown}"
+        );
+        assert!(checkouts[1].contains("sh-0000main"), "{shown}");
+        assert!(tasks.len() == 2 && tasks[1].contains("fix"), "{shown}");
+        let [header, chat_row, multi, api, web, web_shell, single] = &snoozed[..] else {
+            panic!("{shown}")
+        };
+        assert!(header.starts_with("STATUS   SNOOZED"), "{shown}");
+        // Named by its id, as the other chats.
+        assert!(chat_row.contains("'deploy' (c-0000abcd) "), "{shown}");
+        assert!(multi.starts_with("◆ ready  both"), "{shown}");
+        assert!(multi.contains("tomorrow 09:00"), "{shown}");
+        assert!(api.contains("├─ api") && web.contains("└─ web"), "{shown}");
+        assert!(
+            web.contains("/w/web--both") && web.ends_with(" 7%"),
+            "{shown}"
+        );
+        assert!(web_shell.contains("└─ Shell #1 (sh-0000web1)"), "{shown}");
+        assert!(
+            single.contains("later") && single.contains("no end"),
+            "{shown}"
+        );
+        for row in [chat_row, multi, single] {
+            let wakes = ["01:00", "tomorrow", "no end"]
+                .iter()
+                .find(|w| row.contains(**w));
+            assert_eq!(
+                column(header, "WAKES"),
+                column(row, wakes.unwrap()),
+                "{shown}"
+            );
+        }
+
+        // Nothing else: their table alone, without "No tasks.": there is one.
+        let lines = text(vec![later], vec![], &[], clock);
+        assert!(lines[0].starts_with("STATUS  SNOOZED"), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // A chat snoozed is no task.
+        let lines = text(vec![], vec![deploy], &[], clock);
+        assert_eq!(
+            (lines[0].as_str(), lines.len()),
+            ("No tasks.", 4),
+            "{lines:?}"
+        );
+        assert_eq!(text(vec![], vec![], &[], clock), ["No tasks."]);
     }
 
     #[test]

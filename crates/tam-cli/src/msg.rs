@@ -332,6 +332,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/w").join(name),
             health: None,
+            by: None,
         };
         TaskInfo {
             name: "feat".into(),

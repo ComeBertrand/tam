@@ -103,6 +103,7 @@ fn create_request(task: &str, members: &[NewMember], source: Option<&str>, join:
         source: source.map(str::to_string),
         join,
         env: Default::default(),
+        from: None,
     }
 }
 
@@ -294,6 +295,7 @@ async fn git_runs_in_the_environment_of_the_request() {
         source: None,
         join: false,
         env,
+        from: None,
     };
     created(cmd.request(&request).await);
     assert_eq!(std::fs::read_to_string(&mark).unwrap(), "from the client\n");

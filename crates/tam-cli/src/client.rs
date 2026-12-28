@@ -37,6 +37,14 @@ pub enum DropOutcome {
     Refused { worktrees: Vec<WorktreeReport> },
 }
 
+/// The agent this command runs in (`$TAM_AGENT_ID`), when tam started one;
+/// `None`: the user's terminal, or a shell.
+pub fn caller() -> Option<String> {
+    std::env::var("TAM_AGENT_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 pub struct Client {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
@@ -267,9 +275,7 @@ impl Client {
         let request = Request::ResolveMember {
             target: target.map(str::to_string),
             dir: dir.map(Path::to_path_buf),
-            from: std::env::var("TAM_AGENT_ID")
-                .ok()
-                .filter(|id| !id.is_empty()),
+            from: caller(),
         };
         match self.send(request).await? {
             Response::Member { task, member, runs } => Ok((task, *member, runs)),
@@ -406,13 +412,15 @@ impl Client {
 
     /// Have the daemon create worktrees as the members of a new task `task`,
     /// or with `join` new members of the existing task `task`: all or
-    /// nothing, git running in our environment. Returns the task.
+    /// nothing, git running in our environment. `from` is the agent that
+    /// starts them (see [`caller`]), `None` the user. Returns the task.
     pub async fn create_members(
         &mut self,
         task: &str,
         members: Vec<NewMember>,
         source: Option<&str>,
         join: bool,
+        from: Option<String>,
     ) -> Result<TaskInfo> {
         let request = Request::CreateMembers {
             task: task.into(),
@@ -421,6 +429,7 @@ impl Client {
             join,
             // Git runs with ours: hooks and filters see our PATH.
             env: crate::repos::git_env(),
+            from,
         };
         match self.send(request).await? {
             Response::Task { task, .. } => Ok(task),
@@ -686,9 +695,7 @@ impl Client {
     pub async fn resolve_target(&mut self, target: &str) -> Result<Target> {
         let request = Request::ResolveTarget {
             target: target.into(),
-            from: std::env::var("TAM_AGENT_ID")
-                .ok()
-                .filter(|id| !id.is_empty()),
+            from: caller(),
         };
         match self.send(request).await? {
             Response::Member { task, member, .. } => Ok(Target::Member(task, *member)),

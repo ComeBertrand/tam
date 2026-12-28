@@ -69,6 +69,10 @@ pub enum LedgerEvent {
         repo_root: Option<PathBuf>,
         branch: String,
         dir: PathBuf,
+        /// The member or chat whose agent started it (`tam new`); absent
+        /// when the user did, and in ledgers from before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
         timestamp: u64,
     },
     AgentRunStarted {
@@ -303,6 +307,8 @@ struct MemberRecord {
     repo_root: Option<PathBuf>,
     branch: String,
     dir: PathBuf,
+    /// Who started it (a member's or chat's id, which may be gone).
+    by: Option<String>,
     history: History,
 }
 
@@ -676,8 +682,19 @@ impl Ledger {
         self.member(&id)
     }
 
-    /// Record a new task with its members.
+    /// Record a new task with its members, which the user started.
     pub fn create_task(&mut self, name: &str, members: &[NewMember]) -> Result<TaskInfo> {
+        self.create_task_by(name, members, None)
+    }
+
+    /// Record a new task with its members, started by the agent of member
+    /// (or chat) `by`.
+    pub fn create_task_by(
+        &mut self,
+        name: &str,
+        members: &[NewMember],
+        by: Option<&str>,
+    ) -> Result<TaskInfo> {
         if name.trim().is_empty() {
             bail!("task name cannot be empty");
         }
@@ -692,17 +709,19 @@ impl Ledger {
             name: name.into(),
             timestamp,
         }];
-        events.extend(self.member_events(name, members, timestamp)?);
+        events.extend(self.member_events(name, members, by, timestamp)?);
         self.append_all(events)?;
         Ok(self.task(name).expect("task just created"))
     }
 
-    /// `MemberAdded` events for new members of `task`, in order. Refused for
-    /// a directory that is already a member's, or given twice.
+    /// `MemberAdded` events for new members of `task`, in order, started by
+    /// `by`. Refused for a directory that is already a member's, or given
+    /// twice.
     fn member_events(
         &self,
         task: &str,
         members: &[NewMember],
+        by: Option<&str>,
         timestamp: u64,
     ) -> Result<Vec<LedgerEvent>> {
         let mut events = Vec::with_capacity(members.len());
@@ -732,6 +751,7 @@ impl Ledger {
                 repo_root: Some(m.repo_root.clone()),
                 branch: m.branch.clone(),
                 dir: m.dir.clone(),
+                by: by.map(str::to_string),
                 timestamp,
             });
         }
@@ -1073,6 +1093,7 @@ impl State {
                 repo_root,
                 branch,
                 dir,
+                by,
                 ..
             } => {
                 if self.members.contains_key(member) {
@@ -1089,6 +1110,7 @@ impl State {
                     repo_root: repo_root.clone(),
                     branch: branch.clone(),
                     dir: dir.clone(),
+                    by: by.clone(),
                     history: History::default(),
                 };
                 let id = member.id.clone();
@@ -1466,6 +1488,7 @@ impl State {
                     branch: m.branch.clone(),
                     dir: m.dir.clone(),
                     health: self.observed.get(&m.id).and_then(|o| o.health.clone()),
+                    by: m.by.clone(),
                 })
                 .collect(),
             created_at: task.created_at,
@@ -1556,11 +1579,22 @@ impl Ledger {
     /// Add worktrees to an existing task as new members (they join last, in
     /// order), all or none. Returns the updated task.
     pub fn add_members(&mut self, task: &str, members: &[NewMember]) -> Result<TaskInfo> {
+        self.add_members_by(task, members, None)
+    }
+
+    /// [`Ledger::add_members`], started by the agent of member (or chat)
+    /// `by`.
+    pub fn add_members_by(
+        &mut self,
+        task: &str,
+        members: &[NewMember],
+        by: Option<&str>,
+    ) -> Result<TaskInfo> {
         self.require(task)?;
         if members.is_empty() {
             bail!("no member to add to task '{}'", task);
         }
-        let mut events = self.member_events(task, members, now())?;
+        let mut events = self.member_events(task, members, by, now())?;
         // There is something to do in it now.
         if self.snoozed(&Entry::Task(task.into())).is_some() {
             events.push(LedgerEvent::TaskWoken {
@@ -1618,6 +1652,37 @@ impl Ledger {
             Ok((_, found)) if found.id == member.id => member.name.clone(),
             _ => task.member_label(member),
         }
+    }
+
+    /// How member (or chat) `caller`'s agent can name `owner`: a member as
+    /// [`Ledger::address`] says, a chat by its id.
+    pub fn address_of(&self, caller: &str, owner: &Owner) -> String {
+        match owner {
+            Owner::Member(task, member) => self.address(caller, task, member),
+            Owner::Chat(chat) => chat.id.clone(),
+        }
+    }
+}
+
+/// Who started whom: a member has a starter when an agent ran `tam new`.
+impl Ledger {
+    /// The member or chat whose agent started member `id`, while it is
+    /// still there.
+    pub fn starter(&self, id: &str) -> Option<Owner> {
+        self.owner(self.state.members.get(id)?.by.as_deref()?)
+    }
+
+    /// The members that the agent of member (or chat) `id` started and that
+    /// are still there, with their tasks: by task, in join order.
+    pub fn started(&self, id: &str) -> Vec<(TaskInfo, MemberInfo)> {
+        let mine = |m: &&MemberInfo| m.by.as_deref() == Some(id);
+        let tasks = self.tasks().into_iter();
+        tasks
+            .flat_map(|task| {
+                let members: Vec<MemberInfo> = task.members.iter().filter(mine).cloned().collect();
+                members.into_iter().map(move |m| (task.clone(), m))
+            })
+            .collect()
     }
 }
 
@@ -2290,6 +2355,7 @@ impl Migration {
                         repo_root: None,
                         branch: name,
                         dir,
+                        by: None,
                         timestamp,
                     },
                 ];
@@ -2515,6 +2581,7 @@ mod tests {
             repo_root: None,
             branch: task.into(),
             dir: dir.into(),
+            by: None,
             timestamp: ts,
         }
     }
@@ -2624,6 +2691,7 @@ mod tests {
             repo_root: None,
             branch: "main".into(),
             dir: "/1".into(),
+            by: None,
             history: History::default(),
         };
         let two = MemberRecord {
@@ -3752,6 +3820,59 @@ mod tests {
 
     fn names(task: &TaskInfo) -> Vec<&str> {
         task.members.iter().map(|m| m.name.as_str()).collect()
+    }
+
+    #[test]
+    fn who_started_a_member_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let mut ledger = open(&tmp);
+        let chat = ledger
+            .create_chat(Path::new("/src/app"), "claude", Some("plan"), None)
+            .unwrap();
+        let own = create(&mut ledger, "own", "/w/app--own");
+        assert_eq!((ledger.starter(&own), ledger.started(&own)), (None, vec![]));
+
+        let feat = [new_member("app", "feat", "/w/app--feat")];
+        let feat = ledger.create_task_by("feat", &feat, Some(&chat.id));
+        let app = feat.unwrap().members[0].id.clone();
+        let web = [new_member("web", "feat", "/w/web--feat")];
+        let web = ledger.add_members_by("feat", &web, Some(&app)).unwrap();
+        let web = web.members[1].id.clone();
+        let starter = |ledger: &Ledger, id: &str| ledger.starter(id).map(|o| o.id().to_string());
+        let started = |ledger: &Ledger, id: &str| -> Vec<String> {
+            let started = ledger.started(id).into_iter();
+            started.map(|(t, m)| t.member_label(&m)).collect()
+        };
+        let check = |ledger: &Ledger, web_label: &str, app_label: &str| {
+            assert_eq!(starter(ledger, &app).as_deref(), Some(chat.id.as_str()));
+            assert_eq!(starter(ledger, &web).as_deref(), Some(app.as_str()));
+            assert_eq!(started(ledger, &chat.id), [app_label]);
+            assert_eq!(started(ledger, &app), [web_label]);
+            assert!(started(ledger, &own).is_empty());
+        };
+        check(&ledger, "feat/web", "feat/app");
+        let owner = |id: &str| ledger.owner(id).unwrap();
+        assert_eq!(ledger.address_of(&web, &owner(&app)), "app");
+        assert_eq!(ledger.address_of(&app, &owner(&chat.id)), chat.id);
+        assert_eq!(ledger.address_of(&chat.id, &owner(&app)), "feat/app");
+
+        // Moved to a task of its own, and over a restart (which compacts).
+        ledger.split_member(&web, "ui").unwrap();
+        drop(ledger);
+        let mut ledger = open(&tmp);
+        check(&ledger, "ui", "feat");
+        assert_eq!(ledger.member(&web).unwrap().1.by, Some(app.clone()));
+
+        // One closed since is nobody's starter: its id stays recorded.
+        ledger.close_chat(&chat.id).unwrap();
+        assert_eq!(ledger.starter(&app), None);
+        assert_eq!(ledger.member(&app).unwrap().1.by, Some(chat.id.clone()));
+        drop(ledger);
+
+        let lines = fs::read_to_string(&path).unwrap();
+        let line = lines.lines().find(|l| l.contains(&own)).unwrap();
+        assert!(!line.contains("\"by\""), "{line}");
     }
 
     #[test]

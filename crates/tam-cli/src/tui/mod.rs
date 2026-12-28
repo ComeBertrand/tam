@@ -2338,7 +2338,7 @@ async fn do_new_task(
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => {
             notes = repos::diverged_notes(&members);
-            client.create_members(name, members, None, join).await
+            client.create_members(name, members, None, join, None).await
         }
         Err(e) => Err(e),
     };
@@ -3401,6 +3401,7 @@ mod tests {
                 branch: "feat".into(),
                 dir: PathBuf::from("/w/app--feat"),
                 health,
+                by: None,
             }],
             created_at: 0,
             run_count: 0,
@@ -4120,6 +4121,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from(format!("/w/{name}--feat")),
             health: None,
+            by: None,
         };
         let task = |name: &str, members| tam_proto::TaskInfo {
             name: name.into(),

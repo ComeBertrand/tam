@@ -1380,7 +1380,17 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             source,
             join,
             env,
-        } => handle_create_members(state, &task, members, source, join, env).await,
+            from,
+        } => {
+            let new = NewMembers {
+                task,
+                members,
+                source,
+                join,
+                from,
+            };
+            handle_create_members(state, new, env).await
+        }
         Request::GetBrief { task } => handle_get_brief(state, &task).await,
         Request::SetBrief { task, brief } => handle_set_brief(state, &task, brief).await,
         Request::MergeTasks { into, from } => handle_merge_tasks(state, &into, &from).await,
@@ -2639,16 +2649,13 @@ async fn handle_adopt_worktree(
 /// it would have run in the client.
 async fn handle_create_members(
     state: &Arc<Mutex<DaemonState>>,
-    task: &str,
-    members: Vec<NewMember>,
-    source: Option<String>,
-    join: bool,
+    new: NewMembers,
     env: std::collections::BTreeMap<String, String>,
 ) -> Response {
     let activity = state.lock().await.activity.clone();
     let mut phases = activity::Phases::start();
-    let count = members.len();
-    let response = create_members(state, task, members, source, join, env, &mut phases).await;
+    let (task, join, count) = (new.task.clone(), new.join, new.members.len());
+    let response = create_members(state, new, env, &mut phases).await;
     activity.record(
         "create.steps",
         json!({
@@ -2662,16 +2669,31 @@ async fn handle_create_members(
     response
 }
 
-/// [`handle_create_members`], its steps timed.
-async fn create_members(
-    state: &Arc<Mutex<DaemonState>>,
-    task: &str,
+/// What `CreateMembers` asks for, but the environment git runs in.
+struct NewMembers {
+    task: String,
     members: Vec<NewMember>,
     source: Option<String>,
     join: bool,
+    /// The caller's agent id.
+    from: Option<String>,
+}
+
+/// [`handle_create_members`], its steps timed.
+async fn create_members(
+    state: &Arc<Mutex<DaemonState>>,
+    new: NewMembers,
     env: std::collections::BTreeMap<String, String>,
     phases: &mut activity::Phases,
 ) -> Response {
+    let NewMembers {
+        task,
+        members,
+        source,
+        join,
+        from: caller,
+    } = new;
+    let task = task.as_str();
     let error = |why: String| Response::Error {
         message: match join {
             true => format!("cannot add to task '{task}': {why}"),
@@ -2715,10 +2737,12 @@ async fn create_members(
     phases.mark("observe");
 
     let mut state = state.lock().await;
+    let by = state.sender_member(caller.as_deref());
+    let by = by.as_deref();
     let recorded = match state.can_create_members(task, join) {
         Err(why) => Err(anyhow::anyhow!(why)),
-        Ok(()) if join => state.ledger.add_members(task, &members),
-        Ok(()) => state.ledger.create_task(task, &members),
+        Ok(()) if join => state.ledger.add_members_by(task, &members, by),
+        Ok(()) => state.ledger.create_task_by(task, &members, by),
     };
     let info = match recorded {
         Ok(info) => info,

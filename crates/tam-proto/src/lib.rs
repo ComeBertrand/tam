@@ -329,6 +329,10 @@ pub struct MemberInfo {
     /// (unknown, not gone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<MemberHealth>,
+    /// The member or chat (by id) whose agent started this one, with `tam
+    /// new`: it may be gone since. `None`: the user did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// What the daemon last saw of a member's worktree, checked against `git
@@ -953,6 +957,11 @@ pub enum Request {
         /// credentials. Empty: the daemon's. Never recorded or logged.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: its member or chat is recorded as who started the new
+        /// members (`MemberInfo::by`). `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// A task's brief and directory (see `TaskBrief`), which the daemon
     /// creates if missing. Replies `Brief`.
@@ -1953,6 +1962,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/tmp/myapp--feat"),
             health: None,
+            by: None,
         }
     }
 
@@ -2816,6 +2826,7 @@ mod tests {
             source: None,
             join: false,
             env: BTreeMap::new(),
+            from: None,
         })
         .unwrap();
         assert_eq!(

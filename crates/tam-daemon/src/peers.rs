@@ -1,13 +1,15 @@
 //! What the agent of a task member is told about its task and the other
-//! members (its peers): the note the daemon replies to the agent's
-//! `SessionStart` hook, which Claude adds to the session's context.
+//! members (its peers), and a chat's about itself: the note the daemon
+//! replies to the agent's `SessionStart` hook, which Claude adds to the
+//! session's context.
 //!
 //! The note is written when it is asked for, from the ledger as it is then:
 //! at every session start, resume, `/clear` and compaction. It holds what
 //! an agent needs before its first step and what rarely changes: its task,
 //! its name, its peers' names, ids, repositories and worktrees, how to
 //! reach them, which of their worktrees it can read, the task's brief and
-//! its scratch directory. What changes by the second (what the peers'
+//! its scratch directory, the agent that started it and the members it
+//! started itself (`tam new`). What changes by the second (what the peers'
 //! agents are doing) and changes in between are for `tam peers`.
 //!
 //! Except merges and splits, which change an agent's task or most of its
@@ -16,17 +18,22 @@
 
 use std::path::PathBuf;
 
-use tam_proto::{MemberInfo, TaskBrief, TaskInfo};
+use tam_proto::{ChatInfo, MemberInfo, TaskBrief, TaskInfo};
 
-use crate::ledger::Ledger;
+use crate::ledger::{Ledger, Owner};
 
-/// Most peers the note lists; `tam peers` lists them all.
+/// How many peers the note lists at most, and how many members the agent
+/// started; `tam peers` and `tam ps` list them all.
 const MAX_LISTED: usize = 8;
 
-/// The note for the agent of member `id`, as the ledger is now; `readable`
-/// are the other members' worktrees the agent was given read access to.
-/// `None` for an unknown member.
+/// The note for the agent of member (or chat) `id`, as the ledger is now;
+/// `readable` are the other members' worktrees the agent was given read
+/// access to. `None` for an unknown id.
 pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<String> {
+    let started = started_note(ledger, id);
+    if let Some(chat) = ledger.chat(id) {
+        return Some(chat_note(&chat) + &started);
+    }
     let (task, member) = ledger.member(id)?;
     let peers: Vec<(String, &MemberInfo)> = task
         .members
@@ -39,7 +46,78 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
     let mut out = note(&task, &member, &peers);
     out.push_str(&access_note(&peers, readable));
     out.push_str(&brief_note(&brief, &member));
+    if let Some(starter) = ledger.starter(id) {
+        out.push_str(&starter_note(&starter, &ledger.address_of(id, &starter)));
+    }
+    out.push_str(&started);
     Some(out)
+}
+
+/// Who started the member's agent, reached at `address`: who may know what
+/// it does not, and waits for what it does.
+fn starter_note(starter: &Owner, address: &str) -> String {
+    let who = match starter {
+        Owner::Chat(chat) => chat_name(chat),
+        Owner::Member(_, member) => format!("{address} ({})", member.id),
+    };
+    format!(
+        "\nYou were started by the agent of {who}. Tell it when you finish (what you did, what \
+         is left), when you are blocked, and when you need a decision it may have: tam msg \
+         {address} \"<text>\"."
+    )
+}
+
+/// How to name a chat to an agent: its id, which always resolves, and its
+/// name or title when it has one.
+fn chat_name(chat: &ChatInfo) -> String {
+    match chat.label() {
+        label if label == chat.id => format!("chat {}", chat.id),
+        label => format!("chat {} (\"{label}\")", chat.id),
+    }
+}
+
+/// The note for a chat's agent: what it is, and what it can count on when
+/// it hands work to a task.
+fn chat_note(chat: &ChatInfo) -> String {
+    format!(
+        "[tam] This session is the agent of {}, on the main checkout of repository {}. The \
+         tasks you start with tam new (each a worktree of its own, with its own agent) know \
+         that you started them and tell you when they are done or need something, in a message \
+         that wakes you: end your turn rather than poll them.",
+        chat_name(chat),
+        chat.repo
+    )
+}
+
+/// The members `id`'s agent started that are still there; empty without
+/// any.
+fn started_note(ledger: &Ledger, id: &str) -> String {
+    let started = ledger.started(id);
+    if started.is_empty() {
+        return String::new();
+    }
+    let mut out = "\nStarted by you and still there:".to_string();
+    for (task, member) in started.iter().take(MAX_LISTED) {
+        let address = ledger.address(id, task, member);
+        out.push_str(&member_line(&address, member));
+    }
+    if started.len() > MAX_LISTED {
+        out.push_str(&format!(
+            "\n- and {} more (tam ps lists every task)",
+            started.len() - MAX_LISTED
+        ));
+    }
+    out
+}
+
+fn member_line(address: &str, member: &MemberInfo) -> String {
+    format!(
+        "\n- {address} ({}): repo {}, branch {}, worktree {}",
+        member.id,
+        member.repo,
+        member.branch,
+        member.dir.display()
+    )
 }
 
 /// Which of the peers' worktrees the agent can read: those it was given
@@ -99,14 +177,7 @@ fn note(task: &TaskInfo, member: &MemberInfo, peers: &[(String, &MemberInfo)]) -
         member.name, member.id, task.name
     );
     for (address, peer) in peers.iter().take(MAX_LISTED) {
-        out.push_str(&format!(
-            "\n- {} ({}): repo {}, branch {}, worktree {}",
-            address,
-            peer.id,
-            peer.repo,
-            peer.branch,
-            peer.dir.display()
-        ));
+        out.push_str(&member_line(address, peer));
     }
     if peers.len() > MAX_LISTED {
         out.push_str(&format!(
@@ -195,6 +266,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/w").join(format!("{repo}--feat")),
             health: None,
+            by: None,
         }
     }
 
@@ -273,6 +345,90 @@ mod tests {
             ),
             "{note}"
         );
+    }
+
+    #[test]
+    fn a_member_learns_who_started_it() {
+        let api = member("m-1", "api", "backend");
+        let by_member = Owner::Member(task(vec![api.clone()]), api);
+        assert_eq!(
+            starter_note(&by_member, "api"),
+            "\nYou were started by the agent of api (m-1). Tell it when you finish (what you did, \
+             what is left), when you are blocked, and when you need a decision it may have: tam \
+             msg api \"<text>\"."
+        );
+        let mut chat = chat(None);
+        let note = starter_note(&Owner::Chat(chat.clone()), "c-1");
+        assert!(note.contains("by the agent of chat c-1. Tell it"), "{note}");
+        assert!(note.ends_with("tam msg c-1 \"<text>\"."), "{note}");
+        // Its name is for reading: only the id is sure to resolve.
+        chat.name = Some("plan".into());
+        let note = starter_note(&Owner::Chat(chat), "c-1");
+        assert!(note.contains("of chat c-1 (\"plan\"). Tell"), "{note}");
+    }
+
+    #[test]
+    fn a_chat_learns_what_it_is_and_what_it_started() {
+        assert_eq!(
+            chat_note(&chat(Some("plan"))),
+            "[tam] This session is the agent of chat c-1 (\"plan\"), on the main checkout of \
+             repository api. The tasks you start with tam new (each a worktree of its own, with \
+             its own agent) know that you started them and tell you when they are done or need \
+             something, in a message that wakes you: end your turn rather than poll them."
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ledger = Ledger::open(&tmp.path().join("ledger.jsonl")).unwrap().0;
+        let src = std::path::Path::new("/src/api");
+        let id = ledger.create_chat(src, "claude", None, None).unwrap().id;
+        let bare = session_note(&ledger, &id, &[]).unwrap();
+        assert!(bare.ends_with("rather than poll them."), "{bare}");
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let new = tam_proto::NewMember {
+                repo_root: "/src/api".into(),
+                branch: format!("fix-{i}"),
+                dir: format!("/w/api--fix-{i}").into(),
+            };
+            let name = format!("fix-{i}");
+            let task = ledger.create_task_by(&name, &[new], Some(&id)).unwrap();
+            ids.push(task.members[0].id.clone());
+        }
+        let note = session_note(&ledger, &id, &[]).unwrap();
+        let list = note.strip_prefix(&bare).unwrap();
+        let first = format!(
+            "\nStarted by you and still there:\n- fix-0 ({}): repo api, branch fix-0, worktree \
+             /w/api--fix-0\n- fix-1 (",
+            ids[0]
+        );
+        assert!(list.starts_with(&first), "{list}");
+        let end = "\n- and 2 more (tam ps lists every task)";
+        assert!(list.ends_with(end), "{list}");
+        let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        let starter = format!("started by the agent of chat {id}. Tell");
+        assert!(note.contains(&starter), "{note}");
+        ledger.close_chat(&id).unwrap();
+        let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        assert!(!note.contains("started by"), "{note}");
+    }
+
+    fn chat(name: Option<&str>) -> ChatInfo {
+        ChatInfo {
+            id: "c-1".into(),
+            name: name.map(str::to_string),
+            provider: "claude".into(),
+            repo: "api".into(),
+            dir: "/src/api".into(),
+            created_at: 0,
+            keep: false,
+            session: None,
+            last_turn_at: None,
+            closes_at: None,
+            run_count: 0,
+            title: None,
+            last_prompt: None,
+            snooze: None,
+        }
     }
 
     #[test]

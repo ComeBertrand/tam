@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tam_daemon::daemon::Daemon;
 use tam_proto::{
-    AgentEnv, AgentInfo, ChatInfo, Event, MessageInfo, NewMember, Request, Response, ServerMessage,
-    SessionChoice, TaskInfo,
+    AgentEnv, AgentInfo, ChatInfo, Event, MemberInfo, MessageInfo, NewMember, Request, Response,
+    ServerMessage, SessionChoice, TaskInfo,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -226,6 +226,39 @@ impl World {
             self.run(conn, &member.id).await;
         }
         task
+    }
+
+    /// Create task `name` on repository `repo`, a worktree of it, as `tam
+    /// new` does when the agent of `from` runs it (`None`: the user).
+    /// Returns its member; no agent runs yet.
+    pub async fn new_task(
+        &self,
+        conn: &mut Conn,
+        from: Option<&str>,
+        repo: &Path,
+        name: &str,
+    ) -> MemberInfo {
+        let task = conn.task(&self.create(from, repo, name, false)).await;
+        task.members[0].clone()
+    }
+
+    /// The request for a worktree of `repo` in task `name`: a new task, or with
+    /// `join` one that is there.
+    pub fn create(&self, from: Option<&str>, repo: &Path, name: &str, join: bool) -> Request {
+        let repo_name = repo.file_name().unwrap().to_string_lossy();
+        let dir = self.root.join("w").join(format!("{repo_name}--{name}"));
+        Request::CreateMembers {
+            task: name.into(),
+            members: vec![NewMember {
+                repo_root: repo.into(),
+                branch: name.into(),
+                dir,
+            }],
+            source: None,
+            join,
+            env: BTreeMap::new(),
+            from: from.map(str::to_string),
+        }
     }
 
     /// Start the fake `claude` of a member or a chat, at its prompt.

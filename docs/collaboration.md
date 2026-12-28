@@ -19,6 +19,10 @@ An agent gets a message right away: when idle it wakes up, when busy it reads it
 
 An agent tam starts knows its task. It is told when its session starts (again on resume, `/clear` and compaction): its task, its name, the other members with their repositories and worktrees, and the task's brief and scratch directory (see [Brief](#brief)), so a backend and a frontend session can agree on an API without you relaying. After `tam merge` or `tam split` changed its task, it is told again at its next prompt or tool call. It also has its member id in `$TAM_AGENT_ID`, and `tam peers` for what changed since. From an agent, `tam msg`, `tam run`, `tam stop`, `tam attach` and `tam split` take the short name of another member of its task (`tam msg frontend ...`), unless a task has that name; `tam peers` prints the name that works from where you run it (`TASK/MEMBER` from outside the task).
 
+## Who started a task
+
+When an agent runs `tam new`, tam records it as the starter of the members it creates (also with `--join`; none when you run it, or from a shell or the dashboard). The new agent is told when its session starts who started it and how to reach it, as long as that one is still there: a chat may be closed, a task dropped. The starter is told, when its own session starts again, which of the members it started are still there. `tam peers` says who started the member you run it from; `tam ps --json` has it for every member (`by`).
+
 ## Brief
 
 ```

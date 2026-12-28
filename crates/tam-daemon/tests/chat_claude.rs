@@ -1,7 +1,7 @@
 //! A chat's Claude agent, through a daemon: made from an existing session
 //! of its repository (with the title Claude gave it; another repository's
 //! is refused, one deleted since is refused at the start), it resumes it,
-//! with tam's hooks but no start note and no task access; its title is
+//! with tam's hooks and a start note but no task access; its title is
 //! read from the transcript its hooks report;
 //! the user's prompts are its turns (a tam message or a background
 //! notification is none); `[notify]` names it by its name and id; messages
@@ -310,8 +310,9 @@ async fn a_chats_claude_agent() {
     assert!(settings["hooks"]["SessionStart"].is_array(), "{settings}");
     assert!(settings.get("permissions").is_none(), "{settings}");
 
-    // No start note. Its hooks say where its transcript is (here, in a
-    // Claude directory of the agent's own): its title is read there.
+    // Its start note says what it is. Its hooks say where its transcript
+    // is (here, in a Claude directory of the agent's own): its title is read
+    // there.
     let own = root.join("agent-claude").join(format!("{SESSION}.jsonl"));
     std::fs::create_dir_all(own.parent().unwrap()).unwrap();
     let seen = "Debug the API, as its agent writes it";
@@ -324,7 +325,11 @@ async fn a_chats_claude_agent() {
             json!({ "source": "resume", "transcript_path": own }),
         )
         .await;
-    assert!(matches!(resp, Response::Ok), "{resp:?}");
+    let Response::HookContext { context } = resp else {
+        panic!("expected the start note, got {resp:?}");
+    };
+    let what = format!("the agent of chat {id} (\"debug\"), on the main checkout of");
+    assert!(context.contains(&what), "{context}");
     let titled = events
         .event(|e| match e {
             Event::ChatUpdated { chat } if chat.id == id && chat.title.as_deref() == Some(seen) => {

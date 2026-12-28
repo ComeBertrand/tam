@@ -812,7 +812,9 @@ async fn new_members(
         Some(_) => Vec::new(),
         None => repos::diverged_notes(&members),
     };
-    let task = client.create_members(name, members, source, join).await?;
+    let task = client
+        .create_members(name, members, source, join, client::caller())
+        .await?;
     for note in notes {
         eprintln!("Note: {note} (-s REF starts it elsewhere)");
     }

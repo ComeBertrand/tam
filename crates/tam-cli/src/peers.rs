@@ -111,6 +111,9 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
             member.id(),
             task.name
         );
+        if let Some(line) = started_by(&mut client, caller, member, &tasks).await {
+            println!("{line}");
+        }
     }
     if let Some((task, brief)) = &brief {
         for line in crate::brief::lines(task, brief) {
@@ -168,6 +171,32 @@ async fn caller(client: &mut Client, agent: Option<&str>) -> Result<Option<Calle
     })
 }
 
+/// Who started the caller's member, and how to reach them; `None` when the
+/// user did, or they are gone.
+async fn started_by(
+    client: &mut Client,
+    caller: &Caller,
+    member: &Member,
+    tasks: &[Task],
+) -> Option<String> {
+    let by = member.info.by.as_deref()?;
+    let starter = tasks.iter().find_map(|t| Some((t, t.member(by)?)));
+    let (who, address) = match starter {
+        Some((task, starter)) => {
+            let address = address(client, Some(caller), task, starter).await;
+            (format!("{address} ({by})"), address)
+        }
+        None => {
+            let chats = client.list_chats().await.ok()?;
+            let chat = chats.into_iter().find(|c| c.id == by)?;
+            (crate::chat::describe(&chat), chat.id)
+        }
+    };
+    Some(format!(
+        "Started by {who}: tam msg {address} \"<text>\" reaches its agent."
+    ))
+}
+
 /// How the caller names `member` to `tam msg`: an agent of the same task
 /// by its short name, when that resolves to it (a task may have the same
 /// name); anyone else by its label.
@@ -209,6 +238,7 @@ fn member_json(task: &Task, member: &Member, address: Option<&str>) -> Value {
         "agent": agent.map(|a| &a.provider),
         "description": agent.and_then(description),
         "health": member.info.health,
+        "by": member.info.by,
     });
     if let Some(address) = address {
         out["address"] = address.into();
@@ -378,6 +408,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/w").join(name),
             health: None,
+            by: None,
         };
         let detail = AgentDetail {
             last_message: Some("Agreed: POST /items".into()),

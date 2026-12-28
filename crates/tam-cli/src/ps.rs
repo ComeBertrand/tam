@@ -287,6 +287,7 @@ mod tests {
             health: Some(MemberHealth::Ok {
                 branch: Some(branch.into()),
             }),
+            by: None,
         }
     }
 

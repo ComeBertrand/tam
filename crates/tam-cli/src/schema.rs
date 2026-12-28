@@ -166,6 +166,9 @@ pub struct PsMember {
     /// What still goes on after the agent's turn; `null` when nothing does, or
     /// while a turn runs.
     pub background: Option<BackgroundView>,
+    /// The id of the member or chat whose agent started it (it may be gone
+    /// since); `null` when the user did.
+    pub by: Option<String>,
     pub last_run: Option<Run>,
 }
 
@@ -403,6 +406,7 @@ impl PsMember {
             background: detail
                 .and_then(|d| d.background.as_ref())
                 .map(BackgroundView::from),
+            by: info.by.clone(),
             last_run: last_run.map(Run::from),
         }
     }

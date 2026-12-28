@@ -555,6 +555,7 @@ pub fn describe(request: &Request) -> Described {
             source,
             join,
             env: _,
+            from,
         } => (
             "create_members",
             false,
@@ -563,6 +564,7 @@ pub fn describe(request: &Request) -> Described {
                 "repos": members.iter().map(|m| &m.repo_root).collect::<Vec<_>>(),
                 "source": source,
                 "join": join,
+                "from": from,
             }),
         ),
         Request::GetBrief { task } => ("get_brief", true, json!({ "task": task })),
@@ -962,6 +964,7 @@ mod tests {
                 source: None,
                 join: false,
                 env: BTreeMap::from([("SECRET_VAR".into(), secret.into())]),
+                from: None,
             },
         ] {
             let described = describe(&request);

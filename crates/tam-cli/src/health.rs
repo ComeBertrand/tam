@@ -74,6 +74,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/w/app--feat"),
             health,
+            by: None,
         }
     }
 

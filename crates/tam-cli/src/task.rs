@@ -278,6 +278,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from(dir),
             health: None,
+            by: None,
         }
     }
 

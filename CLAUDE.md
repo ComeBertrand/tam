@@ -493,6 +493,15 @@ adopt). `tam-cli` depends on all three.
   so no existing name changes meaning (reply hints use labels). Printed
   addresses are checked: `Ledger::address` (and `tam peers`) give the short
   name only when it resolves to that member from the reader, else the label.
+- **Who started a member (#104)** — `CreateMembers.from` (`client::caller`,
+  `$TAM_AGENT_ID`; the dashboard sends none) is resolved as `SendMessage`'s
+  sender and recorded per member (`MemberAdded.by`, `MemberInfo::by`: a
+  member's or chat's id, which stays after it is gone). `Ledger::starter`
+  (while it is there) and `Ledger::started` read it. The start note tells
+  both sides: a member who started it and how to reach them, any agent the
+  members it started that are left; a chat's (`peers::chat_note`) that it
+  is a chat, and that what it starts comes back to it. `tam peers` says who
+  started the caller; `by` in `ps --json` and `peers --json`.
 - **Testing hooks by hand** — run the dev daemon with temp `XDG_RUNTIME_DIR`
   (short path: Unix socket limit), `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and
   `TAM_AGENT_ID`/`TAM_SOCKET` unset. From inside a Claude session also unset the
@@ -1131,8 +1140,8 @@ adopt). `tam-cli` depends on all three.
   `inbox::prompt_origin`), `ChatInfo::last_turn_at`.
   What does not apply: worktree creation, reconciliation and health, repair,
   adopt, drop, brief and task directory, `TaskAccess` (`member_access` is
-  members only), merge and split, the start note (`session_note` is members
-  only). Answers, screen, keys, attach and the inbox go by agent id:
+  members only), merge and split. Its start note is its own
+  (`peers::chat_note`). Answers, screen, keys, attach and the inbox go by agent id:
   unchanged. Messages: `SendMessage.to` takes a chat's id or name after every
   other kind of target (`Ledger::resolve_recipient`: a target naming a task
   never reaches a chat); messages label a chat by its id (`message_label`:
@@ -1506,7 +1515,7 @@ cargo test
   it was, messages with a member) and `chat_claude.rs` (one test, a fake
   `claude` on the `PATH` sent with `RunAgent`, `CLAUDE_CONFIG_DIR` set:
   resume from a session of its repository, its title from the transcript
-  its hooks report, no start note or task access,
+  its hooks report, its start note and no task access,
   which prompts are turns, inbox delivery, an answer, a restart, close
   keeping the transcript and making the chat again) and `chat_history.rs`
   (one test, `CLAUDE_CONFIG_DIR` set, session files written by hand: the
@@ -1550,6 +1559,9 @@ cargo test
   a daemon with its own files, tasks and chats on a fake `claude`, the hooks
   played by `Conn`, the notifications sent). It sets the process environment
   once per binary, so those files may hold several tests.
+- Who started a member: `ledger.rs` (kept across compaction, a split, its
+  starter gone), `peers.rs` (the notes), the daemon's and the CLI's
+  `starter.rs` (`tam new` from a chat's agent and from a member's).
 - Work in the background: `background.rs` (what a `Stop` says, for how long
   each thing holds), `provider.rs` (a subagent's tools after the turn,
   whose request is pending), the daemon's `tests/background.rs` (a wait, the

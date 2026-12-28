@@ -215,6 +215,7 @@ fn create(root: &Path, name: &str, repos: &[&Path]) -> Request {
         source: None,
         join: false,
         env: BTreeMap::new(),
+        from: None,
     }
 }
 

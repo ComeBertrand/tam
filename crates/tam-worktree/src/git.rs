@@ -118,6 +118,28 @@ fn git_lines(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Run a git command and return its NUL-terminated stdout records (`-z`), as
+/// bytes: paths may be anything.
+pub(crate) fn git_records(dir: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>> {
+    let output = command()
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .with_context(|| format!("cannot run git in {}", dir.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+
+    Ok(output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
 /// Resolve the toplevel of the current working tree (the checkout root).
 /// For the main repo this is the repo root; for a worktree it's the worktree directory.
 pub fn toplevel(dir: &Path) -> Result<PathBuf> {
@@ -255,9 +277,49 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>> {
 
 /// Uncommitted changes in the working tree at `dir`, as `git status
 /// --porcelain` lines: modified, staged and untracked files (untracked
-/// directories collapsed), ignored files left out.
+/// directories collapsed), ignored files left out, whatever the user's
+/// configuration hides from their own `git status`. A submodule is listed
+/// when it is on another commit, not for the changes in it: see
+/// [`crate::losses`], also for the edits the index hides.
 pub fn uncommitted_changes(dir: &Path) -> Result<Vec<String>> {
-    git_lines(dir, &["status", "--porcelain=v1"])
+    git_lines(
+        dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",
+        ],
+    )
+}
+
+/// Commits (`<short sha> <subject>`) of HEAD and the local branches of the
+/// repository at `dir` that are neither on a remote-tracking branch nor in
+/// the history of `known` commits (ids it does not have are ignored).
+pub(crate) fn commits_on_no_remote(dir: &Path, known: &[String]) -> Result<Vec<String>> {
+    let head = resolves(dir, "HEAD");
+    if !head && git_lines(dir, &["for-each-ref", "--count=1", "refs/heads"])?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["log", "--ignore-missing", "--format=%h %s"];
+    args.extend(head.then_some("HEAD"));
+    args.extend(["--branches", "--not", "--remotes"]);
+    args.extend(known.iter().map(String::as_str));
+    git_lines(dir, &args)
+}
+
+/// The stashes of the repository at `dir` (`<short sha> <description>`).
+pub(crate) fn stashes(dir: &Path) -> Result<Vec<String>> {
+    git_lines(dir, &["stash", "list", "--format=%h %gs"])
+}
+
+/// The git directory of the working tree at `dir`: a linked worktree's or a
+/// submodule's own.
+pub(crate) fn git_dir(dir: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(git(
+        dir,
+        &["rev-parse", "--absolute-git-dir"],
+    )?))
 }
 
 /// Commits (`<short sha> <subject>`, newest first) reachable from the HEAD of

@@ -56,6 +56,7 @@ impl Checked {
                 path: path.clone(),
                 branch: None,
                 uncommitted: Vec::new(),
+                nested: Vec::new(),
                 unmerged: Vec::new(),
                 problem: Some(error.clone()),
             }),
@@ -64,6 +65,7 @@ impl Checked {
                     path: path.clone(),
                     branch: check.branch.clone(),
                     uncommitted: check.uncommitted.clone(),
+                    nested: check.nested.clone(),
                     unmerged: check.lost_commits(delete_branch).to_vec(),
                     problem: None,
                 })
@@ -273,9 +275,7 @@ pub(crate) fn adoptable(dir: &Path) -> Result<NewMember> {
     let dir = resolve(dir)?;
     let top = resolve(&git::toplevel(&dir)?)?;
     let repo = resolve(&git::repo_root(&top)?)?;
-    // The checks a drop makes: a linked worktree of `repo`, its branch.
-    let check = worktree::check(&repo, &top)?;
-    let Some(branch) = check.branch else {
+    let Some(branch) = worktree::linked_branch(&repo, &top)? else {
         bail!(
             "{} is on a detached HEAD (a rebase in progress?): check out a branch first",
             top.display()

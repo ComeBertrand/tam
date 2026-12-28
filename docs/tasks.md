@@ -68,7 +68,7 @@ With `auto_init`, the commands of a `.tam.toml` tracked by git must be approved 
 
 ## Dropping a task
 
-`tam drop` checks first: it refuses when uncommitted changes would be lost, or, with `-b`, commits that no other branch, tag or remote branch holds. It lists them and, on a terminal, asks before going on. If a worktree cannot be removed, the task is kept. The [shells](shells.md) open in its worktrees are closed first, never a reason to refuse: `tam drop` says how many.
+`tam drop` checks first: it refuses when uncommitted changes would be lost, or, with `-b`, commits that no other branch, tag or remote branch holds. That includes what your own `git status` may not show: untracked files when `status.showUntrackedFiles` is `no`, edits to files marked `assume-unchanged` or `skip-worktree`, and the work in repositories inside the worktree (submodules, and repositories in ignored directories): their uncommitted changes, their stashes, and commits on none of their remote's branches, since those go with the worktree even when its branch is kept. Other ignored files (build output) never count, nor does a dependency a build tool cloned and nothing changed. It lists what would be lost and, on a terminal, asks before going on. If a worktree cannot be removed, the task is kept. The [shells](shells.md) open in its worktrees are closed first, never a reason to refuse: `tam drop` says how many.
 
 ## Worktrees deleted outside tam
 

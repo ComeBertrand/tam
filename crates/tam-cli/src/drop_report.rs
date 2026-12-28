@@ -27,6 +27,14 @@ pub fn lines(worktrees: &[WorktreeReport]) -> Vec<String> {
             plural(wt.uncommitted.len(), "uncommitted change"),
             &wt.uncommitted,
         );
+        list(
+            &mut lines,
+            format!(
+                "{} only in a repository inside it",
+                plural(wt.nested.len(), "commit")
+            ),
+            &wt.nested,
+        );
         let commits = plural(wt.unmerged.len(), "commit");
         let header = if wt.branch.is_some() {
             format!("{commits} on no other branch")
@@ -68,6 +76,7 @@ mod tests {
             path: PathBuf::from("/wt/app--feat"),
             branch: Some("feat".into()),
             uncommitted: vec![" M src/lib.rs".into()],
+            nested: vec![],
             unmerged: (1..=10).map(|i| format!("abc{i} commit {i}")).collect(),
             problem: None,
         };
@@ -82,11 +91,32 @@ mod tests {
     }
 
     #[test]
+    fn report_commits_of_a_repository_inside() {
+        let report = WorktreeReport {
+            path: PathBuf::from("/wt/app--feat"),
+            branch: Some("feat".into()),
+            uncommitted: vec![],
+            nested: vec!["vendor/lib: abc1 fix".into()],
+            unmerged: vec![],
+            problem: None,
+        };
+        assert_eq!(
+            lines(&[report]),
+            vec![
+                "/wt/app--feat (branch feat)",
+                "  1 commit only in a repository inside it:",
+                "    vendor/lib: abc1 fix",
+            ]
+        );
+    }
+
+    #[test]
     fn report_detached_head_without_changes() {
         let report = WorktreeReport {
             path: PathBuf::from("/wt/app--feat"),
             branch: None,
             uncommitted: vec![],
+            nested: vec![],
             unmerged: vec!["abc1 wip".into()],
             problem: None,
         };
@@ -106,6 +136,7 @@ mod tests {
             path: PathBuf::from("/wt/plain"),
             branch: None,
             uncommitted: vec![],
+            nested: vec![],
             unmerged: vec![],
             problem: Some("not a git repository".into()),
         };

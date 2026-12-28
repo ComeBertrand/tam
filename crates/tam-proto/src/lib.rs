@@ -510,9 +510,15 @@ pub struct WorktreeReport {
     /// Branch checked out in the worktree, `None` on a detached HEAD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Uncommitted changes, as `git status --porcelain` lines.
+    /// Uncommitted changes, as `git status --porcelain` lines, those in the
+    /// repositories inside the worktree included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncommitted: Vec<String>,
+    /// Commits and stashes (`<path>: <short sha> <subject>`) only the
+    /// repositories inside the worktree hold (submodules, repositories in
+    /// ignored directories), lost with it whether its branch is kept or not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested: Vec<String>,
     /// Commits (`<short sha> <subject>`) no other branch, tag or remote
     /// branch holds, lost with the branch (or with a detached HEAD).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1960,6 +1966,7 @@ mod tests {
                 path: PathBuf::from("/wt/app--feat"),
                 branch: Some("feat".into()),
                 uncommitted: vec!["?? notes.txt".into()],
+                nested: vec![],
                 unmerged: vec![],
                 problem: None,
             }],

@@ -86,7 +86,7 @@ tam creates the branch `fix-auth` from the default branch, a worktree for it in 
 tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the branch too)
 ```
 
-`tam drop` refuses when uncommitted changes would be lost (with `-b`, also commits no other branch holds), lists them, and asks before going on.
+`tam drop` refuses when uncommitted changes would be lost, or commits only a submodule or another repository inside the worktree holds (with `-b`, also commits no other branch holds), lists them, and asks before going on.
 
 ## The dashboard
 

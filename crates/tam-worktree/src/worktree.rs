@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::git;
+use crate::{git, losses};
 
 /// Create a worktree for the current project.
 ///
@@ -166,6 +166,12 @@ pub fn undo_add(repo: &Path, added: &Added) -> Result<()> {
             check.uncommitted.join(", ")
         );
     }
+    if !check.nested.is_empty() {
+        bail!(
+            "kept the worktree: repositories inside it hold commits nothing else has ({})",
+            check.nested.join(", ")
+        );
+    }
     // Forced: git refuses clean worktrees with submodules otherwise.
     remove(repo, &added.dir, true).context("kept the worktree")?;
     if !added.branch_created {
@@ -193,8 +199,14 @@ pub struct WorktreeCheck {
     /// Branch checked out in the worktree, `None` on a detached HEAD.
     pub branch: Option<String>,
     /// Uncommitted changes (`git status --porcelain` lines, untracked files
-    /// included, ignored ones not). Removing the worktree loses them.
+    /// included, ignored ones not), with those `git status` hides and those
+    /// in the repositories inside it ([`losses`]). Removing the worktree
+    /// loses them.
     pub uncommitted: Vec<String>,
+    /// Commits and stashes (`<path>: <short sha> <subject>`) only the
+    /// repositories inside it hold (submodules, repositories in ignored
+    /// directories). Removing the worktree loses them.
+    pub nested: Vec<String>,
     /// Commits (`<short sha> <subject>`) that no other branch, tag or
     /// remote-tracking branch holds. Deleting the branch loses them (removing
     /// the worktree does too on a detached HEAD).
@@ -215,7 +227,9 @@ impl WorktreeCheck {
     /// Whether dropping the worktree (and its branch with `delete_branch`)
     /// loses work.
     pub fn loses_work(&self, delete_branch: bool) -> bool {
-        !self.uncommitted.is_empty() || !self.lost_commits(delete_branch).is_empty()
+        !self.uncommitted.is_empty()
+            || !self.nested.is_empty()
+            || !self.lost_commits(delete_branch).is_empty()
     }
 }
 
@@ -224,6 +238,23 @@ impl WorktreeCheck {
 ///
 /// Errors if `worktree` is not the root of a linked worktree of `repo`.
 pub fn check(repo: &Path, worktree: &Path) -> Result<WorktreeCheck> {
+    let branch = linked_branch(repo, worktree)?;
+    let mut uncommitted = git::uncommitted_changes(worktree)?;
+    let losses = losses::find(worktree);
+    uncommitted.extend(losses.uncommitted);
+    Ok(WorktreeCheck {
+        uncommitted,
+        nested: losses.commits,
+        unmerged: git::commits_only_on(worktree, branch.as_deref())?,
+        branch,
+    })
+}
+
+/// The branch checked out in `worktree`, `None` on a detached HEAD.
+///
+/// Errors if `worktree` is not the root of a linked worktree of the
+/// repository whose main checkout is `repo`.
+pub fn linked_branch(repo: &Path, worktree: &Path) -> Result<Option<String>> {
     let canonical = |p: &Path| {
         p.canonicalize()
             .with_context(|| format!("cannot resolve {}", p.display()))
@@ -243,12 +274,7 @@ pub fn check(repo: &Path, worktree: &Path) -> Result<WorktreeCheck> {
         bail!("{} is the main checkout of its repository", repo.display());
     }
 
-    let branch = git::current_branch(worktree)?;
-    Ok(WorktreeCheck {
-        uncommitted: git::uncommitted_changes(worktree)?,
-        unmerged: git::commits_only_on(worktree, branch.as_deref())?,
-        branch,
-    })
+    git::current_branch(worktree)
 }
 
 /// Remove `worktree` from the repository whose main checkout is `repo`.

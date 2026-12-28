@@ -84,9 +84,24 @@ adopt). `tam-cli` depends on all three.
 - **Drop is the daemon's** — `DropTask { force, delete_branch }` (`handle_drop_task`;
   git side in `tam-daemon/src/worktrees.rs`, per worktree, over
   `tam_worktree::worktree::{check, remove, delete_branch}`). Without `force` it
-  replies `DropRefused` with what would be lost — uncommitted changes, and with
+  replies `DropRefused` with what would be lost — uncommitted changes, commits
+  only a repository inside the worktree holds (`nested`), and with
   `delete_branch` commits no other branch/tag/remote holds — or why a directory
-  can't be checked, and changes nothing. Otherwise: stop the members' agents
+  can't be checked, and changes nothing. `git status` is asked with the flags
+  that override the user's config (`git::uncommitted_changes`); what it cannot
+  say is `tam_worktree::losses::find`'s (#113): edits to `assume-unchanged` and
+  `skip-worktree` files (compared by git through a temporary index of those
+  files), and the repositories inside, submodules and those found walking the
+  ignored directories, each checked the same way. Their commits and stashes
+  are lost only when their git directory goes with the worktree (a
+  submodule's is in the worktree's own), and count when on no remote-tracking
+  branch, but for those HEAD was on before anything was made there
+  (`losses::fetched`, from the reflog: a submodule's pin is often on no
+  branch) and a shallow clone's. A dependency cloned by a build tool, a `.git`
+  git does not recognise and ignored files are never a loss. A part that
+  cannot be checked is a line of `uncommitted`, not `Checked::Unknown` (a
+  forced drop would leave the directory). Adopting only needs
+  `worktree::linked_branch`. Otherwise: stop the members' agents
   and close their shells (never a reason to refuse) and wait for them, check
   again, remove each member's worktree (`--force`:
   checked already, and git refuses clean worktrees with submodules otherwise),
@@ -115,7 +130,8 @@ adopt). `tam-cli` depends on all three.
   repair. It refuses a locked, detached or other-branch registration, a
   branch that is gone or checked out elsewhere, and a running agent.
   `AdoptWorktree` (`tam adopt`) makes an existing linked worktree a member:
-  `worktrees::adoptable` reuses drop's `worktree::check`, and refuses a main
+  `worktrees::adoptable` (`worktree::linked_branch`, the start of drop's
+  `worktree::check`) refuses a main
   checkout and a detached HEAD. The new task is named after the branch, or
   the worktree joins an existing task (`--join`, one `MemberAdded`). A lock
   (`DaemonState::worktrees`) serialises reconcile passes, repairs and drops.
@@ -1410,6 +1426,11 @@ cargo test
   task named later winning, close refused without `-y` then done, made
   again from its session (its file at `sessions::session_file`), a
   session of no file refused, a missing wrapper closing the chat again.
+- What a drop loses that `git status` hides (#113): `losses.rs` unit tests
+  (real submodules and repositories: a pin on no branch, a missing reflog, a
+  pushed commit, a build tool's clones, a worktree inside, a sparse
+  checkout) and the daemon's `drop_losses.rs` (each case for a task and for a
+  member, refused then forced).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

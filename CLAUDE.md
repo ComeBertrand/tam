@@ -111,6 +111,20 @@ adopt). `tam-cli` depends on all three.
   `git branch -D`, then the ledger. The task leaves the ledger only once its
   worktrees are gone; a kept branch is a warning in `Dropped`. Git runs outside the state lock; the task
   sits in `dropping` meanwhile, so Spawn into it is refused.
+  What agents and shells left running, detached (`setsid`), goes with a
+  drop only (#113; stop, close and autoclean leave it): `scope.rs`. A
+  member's agent or shell (`Launch::member`, set by the daemon; never a
+  chat's) starts in a systemd user scope `tam-<member>-<pid>-<random>.scope`
+  in `app.slice`: `Gate` holds the new process between fork and exec while a
+  thread has `busctl` create it (`StartTransientUnit`), and lets it go
+  without one on failure (logged) or after 300 ms (moved later). `end_all` (after `stop_all`, before the
+  second check, also with no agent nor shell left) writes `cgroup.kill` of
+  the member's scopes, found by name, so an earlier agent's or daemon's too.
+  Only where the daemon runs under `user@<uid>.service` (else it may not
+  move processes, and they would end at logout before it): elsewhere, and on
+  macOS, nothing changes. `tam daemon` started from such a scope leaves it
+  first (`leave_member_scope`). Tests: the daemon's `drop_scope.rs`, the
+  CLI's `daemon_scope.rs` (both skipped without a user manager: CI, Nix).
 - **Reconciliation is the daemon's, and only observes** — each member's
   worktree is checked against `git worktree list`, one listing per repository
   (`worktrees::observe`): on start, every 10s (`RECONCILE_INTERVAL`,

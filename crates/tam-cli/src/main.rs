@@ -578,6 +578,7 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 let _ = nix::unistd::setsid();
             }
+            tam_daemon::scope::leave_member_scope();
             let socket_path = tam_proto::default_socket_path();
             let d = tam_daemon::daemon::Daemon::new(socket_path, ledger_path).activity(log);
             return d.run().await;

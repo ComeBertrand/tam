@@ -26,6 +26,7 @@ use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
 use crate::provider;
 use crate::pty::{write_pty, CatchUp, Pty};
+use crate::scope;
 use crate::sessions;
 use crate::shell::{self, Place, Shell};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
@@ -1239,7 +1240,11 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     session,
                     args,
                     prompt,
-                    launch: crate::agent::Launch { env, wrapper },
+                    launch: crate::agent::Launch {
+                        env,
+                        wrapper,
+                        member: None,
+                    },
                 },
             )
             .await
@@ -1355,7 +1360,12 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             handle_resolve_target(state, &target, from.as_deref()).await
         }
         Request::OpenShell { on, env, wrapper } => {
-            handle_open_shell(state, on, crate::agent::Launch { env, wrapper }).await
+            let launch = crate::agent::Launch {
+                env,
+                wrapper,
+                member: None,
+            };
+            handle_open_shell(state, on, launch).await
         }
         Request::ListShells => {
             let mut state = state.lock().await;
@@ -1400,7 +1410,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         resume_session,
         prompt,
         member,
-        launch,
+        mut launch,
         prepared,
     } = spec;
     // Before the lock: it reads and writes files. A member's directory is
@@ -1451,6 +1461,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
                         message: format!("task '{}' is being dropped", task.name),
                     };
                 }
+                launch.member = Some(member.clone());
             }
             if state.agents.contains_key(member) {
                 return Response::Error {
@@ -1940,13 +1951,15 @@ async fn stop_and_remove(
         refuse_lossy_drop(&checked, delete_branch)?;
     }
 
-    let (agents, shells) = {
+    let (members, agents, shells) = {
         let mut state = state.lock().await;
         let members = state.ledger.member_ids(name);
-        (state.take_task_agents(name), state.take_shells_of(&members))
+        let agents = state.take_task_agents(name);
+        let shells = state.take_shells_of(&members);
+        (members, agents, shells)
     };
     let stopped = Stopped::of(&agents, &shells);
-    if stopped.any() {
+    if stopped.any() || !scope::of_members(&members).is_empty() {
         info!(
             task = %name,
             agents = agents.len(),
@@ -1954,7 +1967,7 @@ async fn stop_and_remove(
             "stopping the agents and closing the shells of dropped task"
         );
         // Gone before the worktrees are removed.
-        blocking(move || stop_all(agents, shells)).await?;
+        blocking(move || end_all(agents, shells, &members)).await?;
         phases.mark("stop");
         if !force {
             checked = check(dirs).await?;
@@ -2133,14 +2146,15 @@ async fn stop_and_remove_member(
         (Vec::from_iter(agent), shells)
     };
     let stopped = Stopped::of(&agents, &shells);
-    if stopped.any() {
+    let members = vec![member.id.clone()];
+    if stopped.any() || !scope::of_members(&members).is_empty() {
         info!(
             member = %member.id,
             shells = shells.len(),
             "stopping the agent and closing the shells of dropped member"
         );
         // Gone before the worktree is removed.
-        blocking(move || stop_all(agents, shells)).await?;
+        blocking(move || end_all(agents, shells, &members)).await?;
         phases.mark("stop");
         if !force {
             checked = check(member.dir.clone()).await?;
@@ -2182,6 +2196,16 @@ impl Stopped {
             (false, true) => " (its shells were closed)",
             (true, true) => " (its agent was stopped, its shells closed)",
         }
+    }
+}
+
+/// [`stop_all`], then end what agents and shells of `members`, these or
+/// earlier ones, left running (see [`scope`]). Blocking, as it is.
+fn end_all(agents: Vec<Agent>, shells: Vec<Shell>, members: &[String]) {
+    stop_all(agents, shells);
+    let left = scope::kill_left(members);
+    if left > 0 {
+        info!(scopes = left, "killed what dropped members left running");
     }
 }
 
@@ -4485,7 +4509,7 @@ async fn handle_open_shell(
         tam_proto::ShellPlace::Member(target) => {
             let state = state.lock().await;
             return match state.member_place(&target) {
-                Ok(place) => open_shell(state, place, &launch),
+                Ok(place) => open_shell(state, place, launch),
                 Err(why) => error(why),
             };
         }
@@ -4504,12 +4528,12 @@ async fn handle_open_shell(
             };
             let state = state.lock().await;
             return match state.dir_place(dir, checkout) {
-                Ok(place) => open_shell(state, place, &launch),
+                Ok(place) => open_shell(state, place, launch),
                 Err(why) => error(why),
             };
         }
     };
-    open_shell(state.lock().await, place, &launch)
+    open_shell(state.lock().await, place, launch)
 }
 
 /// Open the shell, in one hold of the lock: its task cannot be claimed by a
@@ -4517,7 +4541,7 @@ async fn handle_open_shell(
 fn open_shell(
     mut state: tokio::sync::MutexGuard<'_, DaemonState>,
     (place, dir, repo): (Place, PathBuf, Option<String>),
-    launch: &crate::agent::Launch,
+    mut launch: crate::agent::Launch,
 ) -> Response {
     // A shell that exited no longer holds its number.
     state.reap_shells();
@@ -4537,7 +4561,11 @@ fn open_shell(
         number,
         seq,
     };
-    match Shell::open(opening, launch) {
+    launch.member = match &opening.place {
+        Place::Member(id) => Some(id.clone()),
+        Place::Checkout(_) | Place::Dir(_) => None,
+    };
+    match Shell::open(opening, &launch) {
         Ok(opened) => {
             let info = opened.info(&id);
             info!(

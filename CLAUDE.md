@@ -134,8 +134,7 @@ adopt). `tam-cli` depends on all three.
   branch that is gone or checked out elsewhere, and a running agent.
   `AdoptWorktree` (`tam adopt`) makes an existing linked worktree a member:
   `worktrees::adoptable` (`worktree::linked_branch`, the start of drop's
-  `worktree::check`) refuses a main
-  checkout and a detached HEAD. The new task is named after the branch, or
+  `worktree::check`) refuses a main checkout and a detached HEAD. The new task is named after the branch, or
   the worktree joins an existing task (`--join`, one `MemberAdded`). A lock
   (`DaemonState::worktrees`) serialises reconcile passes, repairs and drops.
 - **Agent screen is the daemon's** — `tam-daemon/src/pty.rs` (`Pty`) is the
@@ -361,7 +360,8 @@ adopt). `tam-cli` depends on all three.
   member's next agent. Delivery is in `inbox.rs` (daemon handlers at the end
   of `daemon.rs`). Agents get three more per-spawn hooks (`SessionStart`,
   `Stop`, and `StopFailure`: a turn that fails ends without `Stop`, and the
-  message that started it used up the waiter, #113) running `tam inbox-wait` with `asyncRewake` (7-day timeout): it
+  message that started it used up the waiter, #113) running `tam
+  inbox-wait` with `asyncRewake` (7-day timeout): it
   holds a `WaitInbox` connection (handled like Attach), the daemon hands it
   the queued messages, it prints them on stderr and exits 2, and Claude shows
   them to the model: waking it when idle, else at its next step (Claude's own
@@ -1140,7 +1140,9 @@ adopt). `tam-cli` depends on all three.
   sessions, Claude's when a client names none) replies `Sessions`
   (`SessionInfo`: id, title, last prompt, `modified_at`), newest first,
   without the sessions with neither title nor prompt and those a chat holds
-  (its `session`, and the one its agent is in). Context use reads the
+  (its `session`, and the one its agent is in). Context use (the last
+  message with a usage; Claude's own, `<synthetic>`, have zeros; against the
+  window its hooks report, `HookData::context_window`, else 1M) reads the
   transcript of the session a chat is in (`chat_in_session`, then
   `chat_session_file`: the chat's provider's files), never guesses it
   (several sessions share its directory). Known limit: under the

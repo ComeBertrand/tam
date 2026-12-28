@@ -518,6 +518,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
                         job.pid,
                         &job.dir,
                         transcript.as_deref(),
+                        job.window,
                     );
                     usage.map(|u| (job.id, u.percent()))
                 })

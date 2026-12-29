@@ -165,6 +165,7 @@ async fn kill_agent() {
         &mut stream,
         &Request::Kill {
             id: "to-kill".into(),
+            from: None,
         },
     )
     .await;
@@ -183,7 +184,14 @@ async fn kill_nonexistent() {
     let sock = start_daemon(dir.path()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
 
-    let resp = send(&mut stream, &Request::Kill { id: "nope".into() }).await;
+    let resp = send(
+        &mut stream,
+        &Request::Kill {
+            id: "nope".into(),
+            from: None,
+        },
+    )
+    .await;
     match resp {
         Response::Error { message } => assert!(message.contains("not found")),
         other => panic!("expected Error, got {:?}", other),
@@ -632,6 +640,7 @@ async fn hook_event_updates_agent_state() {
             agent_id: "hook-test".into(),
             event: "Stop".into(),
             payload: None,
+            env: Default::default(),
         },
     )
     .await;
@@ -647,6 +656,7 @@ async fn hook_event_updates_agent_state() {
             agent_id: "nonexistent".into(),
             event: "Stop".into(),
             payload: None,
+            env: Default::default(),
         },
     )
     .await;
@@ -751,6 +761,7 @@ async fn kill_emits_event() {
         &mut cmd_stream,
         &Request::Kill {
             id: "kill-evt".into(),
+            from: None,
         },
     )
     .await;
@@ -1228,7 +1239,11 @@ async fn member_agent_runs_in_its_worktree_under_its_id() {
             .await;
         assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
     }
-    cmd.request(&Request::Kill { id: member }).await;
+    cmd.request(&Request::Kill {
+        id: member,
+        from: None,
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1259,7 +1274,11 @@ async fn kill_and_drop_record_run_end() {
         other => panic!("expected Agents, got {other:?}"),
     }
 
-    cmd.request(&Request::Kill { id: member.clone() }).await;
+    cmd.request(&Request::Kill {
+        id: member.clone(),
+        from: None,
+    })
+    .await;
     let runs = cmd.runs("feat").await;
     assert_eq!(runs[0].exit_code, Some(-1));
 
@@ -1283,6 +1302,7 @@ fn drop_request(name: &str, force: bool, delete_branch: bool) -> Request {
         name: name.into(),
         force,
         delete_branch,
+        from: None,
     }
 }
 
@@ -1994,7 +2014,12 @@ async fn repair_waits_for_the_agent_to_stop() {
     assert!(err.contains("running agent"), "{err}");
     assert!(!wt.exists());
 
-    let resp = cmd.request(&Request::Kill { id: member.clone() }).await;
+    let resp = cmd
+        .request(&Request::Kill {
+            id: member.clone(),
+            from: None,
+        })
+        .await;
     assert!(matches!(resp, Response::Ok), "{resp:?}");
     assert!(matches!(cmd.repair(&member).await, Response::Member { .. }));
     assert!(wt.exists());
@@ -2431,7 +2456,11 @@ async fn watched_screen_update_follows_a_single_change() {
     assert_eq!(count_screen_updates(&mut watcher, "quiet", 500).await, 1);
 
     // The agent's exit ends the watch, without breaking the connection.
-    cmd.request(&Request::Kill { id: "quiet".into() }).await;
+    cmd.request(&Request::Kill {
+        id: "quiet".into(),
+        from: None,
+    })
+    .await;
     assert_eq!(count_screen_updates(&mut watcher, "quiet", 500).await, 0);
     assert!(matches!(
         watcher.request(&Request::List).await,

@@ -13,6 +13,48 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+pub enum AskCommand {
+    /// List the questions agents wait on, the oldest first
+    List {
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a question with its options, and how to answer it
+    Read {
+        /// The question's id (tam ask list), or whose it is: a task name,
+        /// TASK/MEMBER, a member id, or a chat's id or name
+        name: String,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Answer a question
+    ///
+    /// The agent goes on with it, as with an answer given in its terminal.
+    /// By the question's id, the answer reaches that question or none; by
+    /// a name, whatever the agent asks now.
+    Answer {
+        /// The question's id (tam ask list), or whose it is: a task name,
+        /// TASK/MEMBER, a member id, or a chat's id or name
+        name: String,
+
+        /// The answer to each question it asks, in order: an option's
+        /// number or text (several separated by commas, where it takes
+        /// several), or your own words
+        #[arg(value_name = "ANSWER", required = true)]
+        answers: Vec<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum Commands {
     /// Create a new task: a worktree on branch NAME in the current repository,
     /// or in each --repo, and start an agent in each
@@ -365,6 +407,48 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Show what an agent changed in a turn
+    ///
+    /// As a patch, from git diff: the files of its worktree at the prompt
+    /// that started the turn against those at the next prompt, or now for
+    /// the last turn. New files are in it, ignored ones are not, nor are
+    /// the changes that were there before. Messages it got as it worked,
+    /// and what its background work gave it to do afterwards, belong to
+    /// the same turn. tam keeps the last 10 turns of a task's agent ([turns]
+    /// keep in the config), outside the repository. Exit status: git
+    /// diff's; 1 no snapshot of that turn, 3 no such task or turn, 5 daemon
+    /// unreachable.
+    Diff {
+        /// Task name, TASK/MEMBER or member id (default: the task whose
+        /// worktree is the current directory)
+        name: Option<String>,
+
+        /// The last turn, or turn N
+        #[arg(long, value_name = "N", required = true, value_parser = turn_number)]
+        turn: Option<Option<u32>>,
+
+        /// For git diff: options (--stat) and paths, after --
+        #[arg(last = true, value_name = "GIT_ARGS")]
+        git_args: Vec<std::ffi::OsString>,
+    },
+
+    /// The questions agents wait on: list them (the default), read one,
+    /// answer it
+    ///
+    /// Questions only: what an agent asks its user to approve, a permission
+    /// or a plan, is answered in its terminal (tam attach). You answer any
+    /// question; an agent only those of the agents it started. Exit status:
+    /// 0 done, 1 refused, 3 no such question or agent, 5 daemon unreachable.
+    #[command(args_conflicts_with_subcommands = true)]
+    Ask {
+        /// Output the list as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+
+        #[command(subcommand)]
+        command: Option<AskCommand>,
+    },
+
     /// Show or change a task's brief: what its members work from
     ///
     /// The brief is a reference you give (a URL, a ticket id, a path: tam
@@ -518,6 +602,38 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Put a task or a chat out of the list for a time
+    ///
+    /// The dashboard folds it away and no notification is sent about it;
+    /// its agents keep running. It comes back at WHEN; before that when an
+    /// agent of it asks something new, fails or crashes, or when you type
+    /// a prompt to one; and with tam wake. Exit status: 0 snoozed, 1
+    /// refused, 2 no such time, 3 no such task or chat, 5 daemon
+    /// unreachable.
+    Snooze {
+        /// Task name, or a chat's id or name
+        name: String,
+
+        /// When it comes back: 30m or 3h (from now); tomorrow, monday, 3d,
+        /// 2w or 2027-01-04, at 9:00 or a time that follows (monday 14:00);
+        /// 14:00 (today or tomorrow). Default: no end
+        when: Vec<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Bring a snoozed task or chat back to the list
+    Wake {
+        /// Task name, or a chat's id or name
+        name: String,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Open a shell in a task's worktree or on a repository's main
     /// checkout, then attach
     ///
@@ -560,6 +676,11 @@ pub enum Until {
     Question,
     Error,
     Exit,
+}
+
+fn turn_number(s: &str) -> Result<u32, String> {
+    s.parse()
+        .map_err(|_| "it takes a turn's number (a task's name goes before it)".into())
 }
 
 /// A duration: whole seconds (`90`), or a number followed by `s`, `m` or `h`.

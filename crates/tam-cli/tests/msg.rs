@@ -217,5 +217,12 @@ async fn messages_through_the_cli() {
     }
     assert!(!missing.exists());
 
-    let _ = send(&mut stream, &Request::Kill { id: web }).await;
+    let _ = send(
+        &mut stream,
+        &Request::Kill {
+            id: web,
+            from: None,
+        },
+    )
+    .await;
 }

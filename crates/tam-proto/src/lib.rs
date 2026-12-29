@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Protocol version. Increment on any breaking wire format change.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// What an agent is doing right now.
 /// Agents that exit (successfully or with error) are cleaned up immediately —
@@ -66,6 +66,14 @@ pub struct AgentInfo {
     pub state_since: Option<u64>,
 }
 
+impl AgentInfo {
+    /// Whether the agent is `ready` only until the work it left in the
+    /// background gives it another turn: nothing for the user yet.
+    pub fn is_busy(&self) -> bool {
+        self.state == AgentState::Ready && self.detail.is_busy()
+    }
+}
+
 /// Details an agent reports through its hooks, kept by the daemon per agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDetail {
@@ -88,6 +96,47 @@ pub struct AgentDetail {
     /// it (`Request::Answer`): the agent's hook waits for the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// What still goes on now that the turn is over; `None` when nothing
+    /// does, or while a turn runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
+    /// The user saw how the last turn ended: `ready`, the agent has nothing
+    /// new for them. `false` in any other state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seen: bool,
+}
+
+/// What an agent started that outlives its turn: commands, subagents, the
+/// wake-ups it scheduled. Each gives the agent a new turn when it ends or
+/// comes, without the user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Background {
+    /// Whether it holds the end of the turn: the agent is `ready`, but not
+    /// done (see [`AgentInfo::is_busy`]). For a time only, the daemon's to
+    /// say: after it the agent is done, whatever still goes on.
+    pub busy: bool,
+    pub work: Vec<BackgroundWork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundWork {
+    /// As the agent names it: `shell`, `subagent`, `monitor`, `workflow`…;
+    /// `wakeup` for a prompt it scheduled once, `schedule` for one that
+    /// comes again and again.
+    pub kind: String,
+    /// One line: what the agent says it is, else the command; the prompt of
+    /// a wake-up.
+    pub summary: String,
+    /// When a wake-up comes next (Unix timestamp in seconds), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+
+impl AgentDetail {
+    /// Whether work in the background holds the end of the agent's turn.
+    pub fn is_busy(&self) -> bool {
+        self.background.as_ref().is_some_and(|b| b.busy)
+    }
 }
 
 /// A request an agent waits on that a client can answer (`Request::Answer`)
@@ -157,8 +206,8 @@ pub enum AskAnswer {
         reason: Option<String>,
     },
     /// Answer the questions, in order: for each, the labels of the options
-    /// chosen (one unless `multi_select`) and the user's own answer, if
-    /// typed (`other`).
+    /// chosen (one unless `multi_select`) and the answer in one's own words,
+    /// if typed (`other`).
     Answers { answers: Vec<QuestionAnswer> },
 }
 
@@ -224,6 +273,25 @@ pub struct TaskInfo {
     /// Unix timestamp (seconds) of the latest task or run event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<u64>,
+    /// Out of the list for a time; `None`: awake. Boxed: keeps `Response`
+    /// small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<Box<Snooze>>,
+}
+
+/// A task or a chat the user put out of the list for a time
+/// (`Request::Snooze`): not counted as needing them, and no notification
+/// about its agents, which keep running. It wakes when its time is up, when
+/// one of its agents asks something new, fails or crashes, when the user
+/// types a prompt or an answer to one, when a member is added to the task (or
+/// an awake task merged into it), or by hand (`Request::Wake`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snooze {
+    /// Unix timestamp (seconds) of when it was snoozed.
+    pub at: u64,
+    /// Unix timestamp (seconds) of when it wakes by itself; `None`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 impl TaskInfo {
@@ -265,6 +333,10 @@ pub struct MemberInfo {
     /// (unknown, not gone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<MemberHealth>,
+    /// The member or chat (by id) whose agent started this one, with `tam
+    /// new`: it may be gone since. `None`: the user did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// What the daemon last saw of a member's worktree, checked against `git
@@ -347,9 +419,10 @@ pub struct ChatInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_at: Option<u64>,
     /// Unix timestamp (seconds) from which autoclean closes it, as soon as
-    /// its agent is not running or at the prompt with nobody attached or
-    /// typing (`[chat] autoclean` after its last turn, answer, un-keep or
-    /// creation). `None`: kept, or autoclean is off.
+    /// its agent is not running, or is done and at the prompt with nobody
+    /// attached or typing (`[chat] autoclean` after its last turn, answer,
+    /// un-keep, wake-up from a snooze or creation). `None`: kept, snoozed, or
+    /// autoclean is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes_at: Option<u64>,
     /// Number of agent runs started for it.
@@ -366,6 +439,11 @@ pub struct ChatInfo {
     /// line, 200 characters at most).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt: Option<String>,
+    /// Out of the list for a time; `None`: awake. Autoclean leaves it alone
+    /// meanwhile (`closes_at` is `None`), and its time starts again when it
+    /// wakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<Box<Snooze>>,
 }
 
 impl ChatInfo {
@@ -558,7 +636,8 @@ pub struct ScreenInfo {
 pub struct MessageInfo {
     /// `msg-` and 8 hex digits.
     pub id: String,
-    /// Id of the sending member or chat; `None` when the user sent it.
+    /// Id of the sending member or chat, or of the member a report is about;
+    /// `None` when the user sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// How to name the sender: `user`, or its member label (see
@@ -583,6 +662,55 @@ pub struct MessageInfo {
     /// When the recipient's agent got it; `None` while queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at: Option<u64>,
+    /// Set on a report: tam wrote the message, not the agent of `from`, to
+    /// tell the agent that started that member how it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportKind>,
+}
+
+/// What a report tells the agent that started a member (see
+/// `MessageInfo::report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// Its agent ended a turn: its last message.
+    Finished,
+    /// Its agent's turn failed (an API error, a usage limit).
+    Failed,
+    /// Its agent is gone (exited, stopped, dropped) with its work unfinished.
+    Exited,
+    /// Its agent asks its user a question.
+    Question,
+}
+
+/// A response a client showed (see `Request::Seen`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenResponse {
+    /// The task member or chat whose agent gave it.
+    pub id: String,
+    /// Which one: when its turn ended (`AgentResponse::at`). `None`: the
+    /// last one there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+
+/// A turn of a task member's agent, for `tam diff --turn`: its worktree as it
+/// was at the prompt that started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// From 1: they go on from one agent of the member to the next.
+    pub number: u32,
+    /// When its prompt came (Unix seconds).
+    pub at: u64,
+    /// The git tree the worktree was then; `None`: no snapshot (see `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    /// The directory that has what the repository lacks of that tree
+    /// (`tam_worktree::snapshot`).
+    pub store: PathBuf,
+    /// Why there is no tree, or what the turn's diff may lack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Client -> Daemon request.
@@ -612,6 +740,11 @@ pub enum Request {
     List,
     Kill {
         id: String,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: the agent that started the member needs no report of what it
+        /// did itself. `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Relay an agent's or a shell's terminal on this connection, at this
     /// size: replies `Attached`, then raw bytes both ways.
@@ -646,6 +779,11 @@ pub enum Request {
         /// as tool output stripped by `tam hook-notify`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<serde_json::Value>,
+        /// With a prompt, the hook's environment, which is the agent's: git
+        /// runs with it for the snapshot of its worktree, as with that of
+        /// `CreateMembers`. Empty: with the daemon's.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     Shutdown,
     /// Version handshake — sent by client on connect.
@@ -700,6 +838,9 @@ pub enum Request {
         /// `force`, refused while it has unmerged commits.
         #[serde(default)]
         delete_branch: bool,
+        /// Who drops it, as `Kill` takes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Receive pushed `Event`s on this connection from now on. Replies `Ok`.
     Subscribe,
@@ -732,6 +873,10 @@ pub enum Request {
         /// place (`exec`). Empty: the agent's command alone.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wrapper: Vec<String>,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: `prompt` is then that agent's, not one the user typed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Check every member's worktree against git now (the daemon also does on
     /// start and periodically). Replies `Tasks` once done, and pushes
@@ -840,7 +985,8 @@ pub enum Request {
         members: Vec<String>,
     },
     /// Wait until the agents of task members (or chats) settle: each one's state is
-    /// one of `until` (see `MemberState::satisfies`). Gives up as soon as
+    /// one of `until` (see `MemberOutcome::satisfies`: not while work in the
+    /// background holds the end of its turn). Gives up as soon as
     /// an agent exits or its turn fails (`exit`, `error`) when `until` does
     /// not take that state: it would not move on without someone acting.
     /// Replies `Outcomes` then, or with `timed_out` once `timeout_secs` have
@@ -854,6 +1000,23 @@ pub enum Request {
         /// `None`: no limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
+        /// The caller's agent id (`$TAM_AGENT_ID`): what it waited for is
+        /// not reported to it at once, so that it can read it itself
+        /// (`Seen`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// The caller was shown these responses. A client sends it for an agent
+    /// only where that agent got them in full (`tam result`, `tam wait
+    /// --json`, `tam msg --wait`): if it started the member, tam does not
+    /// report them to it as well. For the user (`tam result`, `tam msg
+    /// --wait`, the dashboard's pane), they are no longer new
+    /// (`AgentDetail::seen`). Replies `Ok`.
+    Seen {
+        responses: Vec<SeenResponse>,
+        /// The caller's agent id (`$TAM_AGENT_ID`); `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Create a worktree for each of `members` (in its repository, at its
     /// `dir`, which must not exist, on its `branch`) and make them the
@@ -882,6 +1045,17 @@ pub enum Request {
         /// credentials. Empty: the daemon's. Never recorded or logged.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: its member or chat is recorded as who started the new
+        /// members (`MemberInfo::by`). `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// The turns tam keeps of a task member (`tam diff --turn`), oldest
+    /// first. Replies `Turns`.
+    ListTurns {
+        /// The member's id.
+        member: String,
     },
     /// A task's brief and directory (see `TaskBrief`), which the daemon
     /// creates if missing. Replies `Brief`.
@@ -927,11 +1101,17 @@ pub enum Request {
     },
     /// Answer the request `ask` (`Ask::id`) of agent `agent`. Replies `Ok`
     /// once the agent's hook has the answer, else `Error` (the request was
-    /// answered or changed meanwhile: nothing was sent).
+    /// answered or changed meanwhile: nothing was sent). Only the user
+    /// answers a permission request or a plan; the agent that started this
+    /// one may answer its questions (`tam ask answer`).
     Answer {
         agent: String,
         ask: String,
         answer: AskAnswer,
+        /// Agent id of the caller (`$TAM_AGENT_ID`), when an agent answers;
+        /// absent: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Make a chat on the repository whose main checkout is `dir` (no
     /// worktree, no branch: its agent runs there). Records it only:
@@ -1042,6 +1222,24 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// Put a task or a chat out of the list for a time (see `Snooze`), or
+    /// change when it wakes. Replies `Task` or `Chat`; pushes `TaskUpdated`
+    /// or `ChatUpdated`.
+    Snooze {
+        /// A task's name, or a chat's id or name. Never one member of a
+        /// task that has others.
+        target: String,
+        /// Unix timestamp (seconds) of when it wakes by itself, to come;
+        /// `None`: never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+    },
+    /// Bring a snoozed task or chat back to the list (nothing changes for
+    /// one that is awake). Replies as `Snooze`.
+    Wake {
+        /// As `Snooze` takes it.
+        target: String,
+    },
 }
 
 /// What the agent of a task member is doing: its state, or `Exit` when no
@@ -1150,6 +1348,24 @@ pub struct MemberOutcome {
     /// interrupted, and for agents whose hooks report none (all but Claude).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<AgentResponse>,
+    /// What still goes on after the agent's turn (`AgentDetail::background`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
+}
+
+impl MemberOutcome {
+    /// Whether the agent is `ready` only until the work it left in the
+    /// background gives it another turn ([`AgentInfo::is_busy`]).
+    pub fn is_busy(&self) -> bool {
+        self.state == MemberState::Ready && self.background.as_ref().is_some_and(|b| b.busy)
+    }
+
+    /// Whether the member is where a wait for `until` wants it
+    /// ([`MemberState::satisfies`]): not while it is busy, which is as good
+    /// as working.
+    pub fn satisfies(&self, until: &[MemberState]) -> bool {
+        !self.is_busy() && self.state.satisfies(until)
+    }
 }
 
 /// Which session a member's agent starts in.
@@ -1249,6 +1465,10 @@ pub enum Response {
         /// The session it resumed; `None` for a new session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resumed: Option<String>,
+        /// The loop guard holds back what the agent that started the member
+        /// is told of it, until a user prompts one of them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
     },
     Screen {
         screen: ScreenInfo,
@@ -1279,9 +1499,10 @@ pub enum Response {
     },
     /// Text for the agent's model, which the hook that sent the `HookEvent`
     /// adds to its context (Claude: `additionalContext`). Replied to the
-    /// `SessionStart` of a member's agent: its task and the other members.
-    /// After a merge or split changed them, also to the agent's next
-    /// `UserPromptSubmit` or `PostToolUse`.
+    /// `SessionStart` of a member's or a chat's agent (what it is, its task,
+    /// the other members), to its next `UserPromptSubmit` or `PostToolUse`
+    /// after a merge or split changed them, and to the `PostToolUse` of a
+    /// question that the agent that started it answered.
     HookContext {
         context: String,
     },
@@ -1291,6 +1512,13 @@ pub enum Response {
         /// `WaitAgents` ran out of time before they settled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         timed_out: bool,
+    },
+    /// The turns kept of a member (`ListTurns`).
+    Turns {
+        turns: Vec<Turn>,
+        /// Why no other is kept from now on; `None`: they are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        off: Option<String>,
     },
     /// A task's brief (`GetBrief`, `SetBrief`).
     Brief {
@@ -1391,6 +1619,12 @@ pub enum Event {
     /// A message reached its recipient's agent.
     MessageDelivered {
         message: MessageInfo,
+    },
+    /// A report its recipient's agent did not get yet is taken back: a newer
+    /// one replaces it, its question is over, or the result was read.
+    MessageWithdrawn {
+        id: String,
+        to: String,
     },
     ChatCreated {
         chat: ChatInfo,
@@ -1590,11 +1824,14 @@ mod tests {
 
     #[test]
     fn request_kill_serde() {
-        let req = Request::Kill { id: "test".into() };
+        let req = Request::Kill {
+            id: "test".into(),
+            from: None,
+        };
         let json = serde_json::to_string(&req).unwrap();
         let back: Request = serde_json::from_str(&json).unwrap();
         match back {
-            Request::Kill { id } => assert_eq!(id, "test"),
+            Request::Kill { id, from: None } => assert_eq!(id, "test"),
             _ => panic!("wrong variant"),
         }
     }
@@ -1611,16 +1848,19 @@ mod tests {
             agent_id: "fix-auth".into(),
             event: "Stop".into(),
             payload: Some(serde_json::json!({"last_assistant_message": "done"})),
+            env: BTreeMap::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains("\"type\":\"hook_event\""));
+        assert!(json.contains("\"type\":\"hook_event\"") && !json.contains("env"));
         let back: Request = serde_json::from_str(&json).unwrap();
         match back {
             Request::HookEvent {
                 agent_id,
                 event,
                 payload,
+                env,
             } => {
+                assert!(env.is_empty());
                 assert_eq!(agent_id, "fix-auth");
                 assert_eq!(event, "Stop");
                 assert_eq!(payload.unwrap()["last_assistant_message"], "done");
@@ -1846,6 +2086,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/tmp/myapp--feat"),
             health: None,
+            by: None,
         }
     }
 
@@ -1856,6 +2097,7 @@ mod tests {
             created_at: 100,
             run_count: 2,
             last_activity: Some(200),
+            snooze: None,
         }
     }
 
@@ -1946,10 +2188,12 @@ mod tests {
                 name,
                 force,
                 delete_branch,
+                from,
             } => {
                 assert_eq!(name, "feat");
                 assert!(!force);
                 assert!(!delete_branch);
+                assert!(from.is_none());
             }
             _ => panic!("wrong variant"),
         }
@@ -2277,6 +2521,7 @@ mod tests {
                 prompt,
                 env,
                 wrapper,
+                from,
             } => {
                 assert_eq!(member, "m-1");
                 assert_eq!(provider, None);
@@ -2285,6 +2530,7 @@ mod tests {
                 assert_eq!(prompt, None);
                 assert!(env.is_empty());
                 assert!(wrapper.is_empty());
+                assert_eq!(from, None);
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -2302,6 +2548,7 @@ mod tests {
                 prompt: None,
                 env: AgentEnv::default(),
                 wrapper: vec![],
+                from: None,
             };
             let json = serde_json::to_string(&req).unwrap();
             assert!(json.contains(&format!("\"session\":{wire}")), "{json}");
@@ -2334,6 +2581,7 @@ mod tests {
             prompt: None,
             env: env.clone(),
             wrapper: vec!["direnv".into(), "exec".into(), ".".into()],
+            from: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -2389,6 +2637,7 @@ mod tests {
         let json = serde_json::to_string(&Response::Running {
             id: "m-1".into(),
             resumed: None,
+            held: false,
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"running","id":"m-1"}"#);
@@ -2396,12 +2645,14 @@ mod tests {
         let resp = Response::Running {
             id: "m-1".into(),
             resumed: Some("s1".into()),
+            held: true,
         };
         let json = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<ServerMessage>(&json).unwrap() {
-            ServerMessage::Response(Response::Running { id, resumed }) => {
+            ServerMessage::Response(Response::Running { id, resumed, held }) => {
                 assert_eq!(id, "m-1");
                 assert_eq!(resumed.as_deref(), Some("s1"));
+                assert!(held);
             }
             other => panic!("wrong message: {other:?}"),
         }
@@ -2445,6 +2696,7 @@ mod tests {
             reply_to: None,
             sent_at: 100,
             delivered_at: None,
+            report: None,
         }
     }
 
@@ -2482,7 +2734,7 @@ mod tests {
     #[test]
     fn message_info_omits_empty_fields() {
         let json = serde_json::to_string(&sample_message()).unwrap();
-        for field in ["\"from\"", "reply_to", "delivered_at"] {
+        for field in ["\"from\"", "reply_to", "delivered_at", "report"] {
             assert!(!json.contains(field), "{field} in {json}");
         }
         let back: MessageInfo = serde_json::from_str(&json).unwrap();
@@ -2498,7 +2750,14 @@ mod tests {
                 message: sample_message(),
             },
             Event::MessageDelivered {
-                message: sample_message(),
+                message: MessageInfo {
+                    report: Some(ReportKind::Finished),
+                    ..sample_message()
+                },
+            },
+            Event::MessageWithdrawn {
+                id: "msg-1".into(),
+                to: "m-1".into(),
             },
         ] {
             let json = serde_json::to_string(&event).unwrap();
@@ -2564,10 +2823,22 @@ mod tests {
             members: vec!["feat".into()],
             until: vec![],
             timeout_secs: None,
+            from: None,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
             r#"{"type":"wait_agents","members":["feat"]}"#
+        );
+        let req = Request::Seen {
+            responses: vec![SeenResponse {
+                id: "m-1".into(),
+                at: None,
+            }],
+            from: Some("c-1".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"type":"seen","responses":[{"id":"m-1"}],"from":"c-1"}"#
         );
         let req: Request = serde_json::from_str(
             r#"{"type":"wait_agents","members":["m-1"],"until":["ready","exit"],"timeout_secs":30}"#,
@@ -2578,6 +2849,7 @@ mod tests {
                 members,
                 until,
                 timeout_secs,
+                from: None,
             } => {
                 assert_eq!(members, ["m-1"]);
                 assert_eq!(until, [MemberState::Ready, MemberState::Exit]);
@@ -2644,6 +2916,7 @@ mod tests {
                 text: "done".into(),
                 at: 7,
             }),
+            background: None,
         };
         let resp = Response::Outcomes {
             members: vec![outcome.clone()],
@@ -2652,6 +2925,7 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(!json.contains("timed_out"), "{json}");
         assert!(!json.contains("session_id"), "{json}");
+        assert!(!json.contains("background"), "{json}");
         match serde_json::from_str::<ServerMessage>(&json).unwrap() {
             ServerMessage::Response(Response::Outcomes { members, timed_out }) => {
                 assert_eq!(members, [outcome]);
@@ -2668,6 +2942,33 @@ mod tests {
     }
 
     #[test]
+    fn work_in_the_background_holds_a_ready_agent() {
+        let work = r#"{"busy":true,"work":[{"kind":"wakeup","summary":"check","at":9},{"kind":"shell","summary":"make"}]}"#;
+        let background: Background = serde_json::from_str(work).unwrap();
+        assert_eq!(serde_json::to_string(&background).unwrap(), work);
+        assert_eq!(background.work[0].at, Some(9));
+
+        let json = r#"{"id":"m-1","provider":"claude","dir":"/w","state":"ready","uptime_secs":1,"viewers":0}"#;
+        let mut agent: AgentInfo = serde_json::from_str(json).unwrap();
+        assert!(!agent.is_busy());
+        agent.detail.background = Some(background.clone());
+        assert!(agent.is_busy());
+        agent.state = AgentState::Question;
+        assert!(!agent.is_busy());
+
+        let json = r#"{"member":"m-1","task":"t","label":"t","state":"ready"}"#;
+        let mut outcome: MemberOutcome = serde_json::from_str(json).unwrap();
+        assert!(outcome.satisfies(&MemberState::SETTLED));
+        outcome.background = Some(background);
+        assert!(!outcome.satisfies(&MemberState::SETTLED));
+        assert!(!outcome.satisfies(&[MemberState::Ready]));
+        outcome.background.as_mut().unwrap().busy = false;
+        assert!(outcome.satisfies(&[MemberState::Ready]));
+        outcome.state = MemberState::Exit;
+        assert!(!outcome.is_busy());
+    }
+
+    #[test]
     fn create_members_wire_format() {
         let json = serde_json::to_string(&Request::CreateMembers {
             task: "feat".into(),
@@ -2679,6 +2980,7 @@ mod tests {
             source: None,
             join: false,
             env: BTreeMap::new(),
+            from: None,
         })
         .unwrap();
         assert_eq!(
@@ -2793,6 +3095,7 @@ mod tests {
             run_count: 0,
             title: None,
             last_prompt: None,
+            snooze: None,
         }
     }
 

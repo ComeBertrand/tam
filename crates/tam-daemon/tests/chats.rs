@@ -168,6 +168,7 @@ fn run(chat: &str) -> Request {
         prompt: None,
         env: Default::default(),
         wrapper: Vec::new(),
+        from: None,
     }
 }
 
@@ -313,7 +314,7 @@ async fn two_chats_run_at_once_on_one_repository() {
 
     for chat in [&one, &two] {
         match conn.request(&run(&chat.id)).await {
-            Response::Running { id, resumed } => {
+            Response::Running { id, resumed, .. } => {
                 assert_eq!(id, chat.id);
                 assert_eq!(resumed, None);
             }
@@ -353,7 +354,11 @@ async fn two_chats_run_at_once_on_one_repository() {
 
     // Stopping one leaves the other running; its run is recorded.
     assert!(matches!(
-        conn.request(&Request::Kill { id: one.id.clone() }).await,
+        conn.request(&Request::Kill {
+            id: one.id.clone(),
+            from: None
+        })
+        .await,
         Response::Ok
     ));
     let runs = match conn

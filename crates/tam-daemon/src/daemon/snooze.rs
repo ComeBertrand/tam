@@ -1,0 +1,244 @@
+//! Snoozes (#114): tasks and chats the user put out of the list for a time.
+//! The ledger keeps them (`Ledger::snooze`), clients see `TaskInfo::snooze`
+//! and `ChatInfo::snooze`. Here: the requests, and what ends a snooze. It is
+//! over when
+//! - its time is up (looked at every second, and at start before anything
+//!   else looks at the tasks and chats);
+//! - an agent of it needs the user for something new: a question or a
+//!   permission it did not wait on yet, a turn that failed, a crash. Not a
+//!   turn that ends: the result is there when it comes back;
+//! - the user types a prompt, or an answer, to one of its agents (a `tam
+//!   msg` is none, nor is looking at it);
+//! - a worktree joins the task, or a task that is awake is merged into it
+//!   (the ledger does both, in the append that adds the members).
+
+use std::sync::Arc;
+
+use serde_json::json;
+use tam_proto::{AgentState, Pending, Response};
+use tokio::sync::Mutex;
+use tracing::{error, info};
+
+use super::DaemonState;
+use crate::agent::Agent;
+use crate::ledger::{now, Entry, Owner};
+use crate::provider::HookResult;
+
+/// What an agent newly needs the user for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Need {
+    Question,
+    Permission,
+    Failure,
+}
+
+impl Need {
+    fn why(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Permission => "permission",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+/// What a hook newly made an agent need the user for: `result` is what the
+/// hook led to, `was` and `before` the agent's state and what it waited on
+/// just before it, `pending` what it waits on now. Told from the hook, not
+/// from the states seen every second: a question answered and followed by
+/// another one within a second is two. (Claude reports a question twice: the
+/// second time, nothing changes.)
+pub(super) fn newly_needs(
+    result: HookResult,
+    was: AgentState,
+    before: Option<&Pending>,
+    pending: Option<&Pending>,
+) -> Option<Need> {
+    let HookResult::Handled { state: Some(state) } = result else {
+        return None;
+    };
+    let need = match state {
+        AgentState::Question => Need::Question,
+        AgentState::Blocked => Need::Permission,
+        AgentState::Error => return Some(Need::Failure),
+        _ => return None,
+    };
+    (was != state || before != pending).then_some(need)
+}
+
+impl DaemonState {
+    /// The task or chat agent `id` runs for.
+    fn agent_entry(&self, id: &str) -> Option<Entry> {
+        self.ledger
+            .entry_of(self.agents.get(id).and_then(Agent::owner)?)
+    }
+
+    /// Whether what agent `id` runs for is snoozed.
+    pub(super) fn is_snoozed(&self, id: &str) -> bool {
+        self.agent_entry(id)
+            .is_some_and(|entry| self.ledger.snoozed(&entry).is_some())
+    }
+
+    /// End the snooze of an entry, if it has one, telling clients. `why` is
+    /// for the log.
+    pub(super) fn wake(&mut self, entry: &Entry, why: &'static str) {
+        match self.ledger.wake(entry) {
+            Ok(Some(snooze)) => {
+                info!(entry = ?entry, why, "snooze over");
+                let (Entry::Task(name) | Entry::Chat(name)) = entry;
+                let kind = match entry {
+                    Entry::Task(_) => "task",
+                    Entry::Chat(_) => "chat",
+                };
+                self.activity.record(
+                    "snooze.end",
+                    json!({
+                        kind: name,
+                        "why": why,
+                        "slept_s": now().saturating_sub(snooze.at),
+                    }),
+                );
+                self.entry_changed(entry);
+            }
+            Ok(None) => {}
+            Err(e) => error!(entry = ?entry, "cannot record the end of a snooze: {e:#}"),
+        }
+    }
+
+    /// [`DaemonState::wake`] what agent `id` runs for.
+    pub(super) fn wake_agent(&mut self, id: &str, why: &'static str) {
+        if let Some(entry) = self.agent_entry(id) {
+            self.wake(&entry, why);
+        }
+    }
+
+    /// Agent `id` needs the user: what it runs for is back in the list.
+    pub(super) fn wake_for(&mut self, id: &str, need: Need) {
+        self.wake_agent(id, need.why());
+    }
+
+    /// End the snoozes whose time is up.
+    pub(super) fn wake_due(&mut self) {
+        for entry in self.ledger.snoozes_over(now()) {
+            self.wake(&entry, "time");
+        }
+    }
+
+    fn entry_changed(&self, entry: &Entry) {
+        if let Some(event) = self.ledger.entry_updated(entry) {
+            self.broadcast(event);
+        }
+    }
+
+    /// The task or chat a snooze request names.
+    fn entry_named(&self, target: &str) -> Result<Entry, String> {
+        if self.ledger.task(target).is_some() {
+            return Ok(Entry::Task(target.to_string()));
+        }
+        match self.ledger.resolve_recipient(None, target) {
+            Ok(Owner::Chat(chat)) => Ok(Entry::Chat(chat.id)),
+            Ok(Owner::Member(task, _)) if task.members.len() == 1 => Ok(Entry::Task(task.name)),
+            Ok(Owner::Member(task, member)) => Err(format!(
+                "'{}' is one member of task '{}': a snooze is for the whole task",
+                task.member_label(&member),
+                task.name
+            )),
+            Err(_) if self.shells.contains_key(target) => Err(format!(
+                "'{target}' is a shell: a snooze is for a task or a chat"
+            )),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    fn entry_response(&self, entry: &Entry) -> Response {
+        let gone = || Response::Error {
+            message: "it is gone".into(),
+        };
+        match entry {
+            Entry::Task(name) => self.ledger.task(name).map_or_else(gone, |task| {
+                let runs = self.ledger.runs(name);
+                Response::Task { task, runs }
+            }),
+            Entry::Chat(id) => self.ledger.chat(id).map_or_else(gone, |chat| {
+                let (chat, runs) = (Box::new(chat), self.ledger.runs_of(id));
+                Response::Chat { chat, runs }
+            }),
+        }
+    }
+}
+
+pub(super) async fn handle_snooze(
+    state: &Arc<Mutex<DaemonState>>,
+    target: &str,
+    until: Option<u64>,
+) -> Response {
+    let mut state = state.lock().await;
+    let entry = match state.entry_named(target) {
+        Ok(entry) => entry,
+        Err(message) => return Response::Error { message },
+    };
+    if let Entry::Task(name) = &entry {
+        if state.dropping.contains(name) {
+            return Response::Error {
+                message: format!("task '{name}' is being dropped"),
+            };
+        }
+    }
+    if until.is_some_and(|at| at <= now()) {
+        return Response::Error {
+            message: "a snooze ends later than now".into(),
+        };
+    }
+    if let Err(e) = state.ledger.snooze(&entry, until) {
+        return Response::Error {
+            message: format!("{e:#}"),
+        };
+    }
+    info!(entry = ?entry, until = ?until, "snoozed");
+    state.entry_changed(&entry);
+    state.entry_response(&entry)
+}
+
+pub(super) async fn handle_wake(state: &Arc<Mutex<DaemonState>>, target: &str) -> Response {
+    let mut state = state.lock().await;
+    match state.entry_named(target) {
+        Ok(entry) => {
+            state.wake(&entry, "by_hand");
+            state.entry_response(&entry)
+        }
+        Err(message) => Response::Error { message },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_need_is_told_from_one_already_there() {
+        let pending = |summary: &str| Pending {
+            tool: Some("AskUserQuestion".into()),
+            summary: summary.into(),
+        };
+        let (one, two) = (pending("which db?"), pending("which port?"));
+        let led_to = |state| HookResult::Handled { state };
+        let needs = |state, was, before, now| newly_needs(led_to(Some(state)), was, before, now);
+        use AgentState::*;
+
+        let asked = needs(Question, Working, None, Some(&one));
+        assert_eq!(asked, Some(Need::Question));
+        // The same question reported again (`PermissionRequest` after
+        // `PreToolUse`), then another one with no other state in between.
+        assert_eq!(needs(Question, Question, Some(&one), Some(&one)), None);
+        let next = needs(Question, Question, Some(&one), Some(&two));
+        assert_eq!(next, Some(Need::Question));
+        let permission = needs(Blocked, Question, Some(&one), Some(&one));
+        assert_eq!(permission, Some(Need::Permission));
+        // Every failed turn is a new one.
+        assert_eq!(needs(Error, Error, None, None), Some(Need::Failure));
+        assert_eq!(needs(Ready, Working, None, None), None);
+        assert_eq!(needs(Working, Question, Some(&one), None), None);
+        let unchanged = newly_needs(led_to(None), Question, Some(&one), Some(&two));
+        assert_eq!(unchanged, None);
+    }
+}

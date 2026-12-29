@@ -7,19 +7,21 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use tam_proto::{AgentDetail, AgentState};
 
+use crate::background;
 use crate::chat::{time_left, Closes};
 use crate::config::ScrollMode;
 use crate::task::TaskStatus;
+use crate::when::{self, Clock};
 
 use super::app::{
-    App, CommandsDialog, Focused, MemberChoice, Mode, Order, PickerState, Purpose, SessionPicker,
-    NEW_SESSION,
+    App, CommandsDialog, Focused, MemberChoice, Mode, Order, Pick, PickerState, Purpose,
+    SessionPicker, NEW_SESSION,
 };
 use super::editor::Editor;
 use super::input::TextInput;
 use super::keys::LeaveKey;
 use super::peek::{Peek, ScreenView};
-use super::{answer, fuzzy, table, theme, triage};
+use super::{answer, fuzzy, snooze, table, theme, triage};
 
 /// The task list's narrowest and widest beside the pane.
 const LIST_MIN: u16 = 50;
@@ -77,6 +79,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.hits.picker = match &mut app.mode {
         Mode::PickProject(picker, _) => Some(render_picker_popup(frame, picker)),
         Mode::PickSession(sessions) => Some(render_session_popup(frame, sessions)),
+        Mode::Snooze(dialog) => Some((snooze::render(frame, dialog, Clock::system()), 0)),
         _ => None,
     };
     let stale = app.answer_stale();
@@ -94,6 +97,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         | Mode::ConfirmCommands(_)
         | Mode::PickProject(..)
         | Mode::PickSession(_)
+        | Mode::Snooze(_)
         | Mode::Answer(_) => {}
         Mode::Help => render_help_popup(frame, app),
         Mode::ConfirmCloseChat { label, .. } => render_close_chat_popup(frame, label),
@@ -210,11 +214,13 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// The chat and task counts, how many need the user, and how the list is
-/// ordered.
+/// ordered. The snoozed ones are counted in the list, here only when there
+/// is nothing else.
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let tasks = app.tasks.len();
-    let chats = app.chats.len();
+    let tasks = app.awake_tasks().count();
+    let chats = app.awake_chats().count();
     let total = tasks + chats;
+    let snoozed = app.tasks.len() + app.chats.len() - total;
     let needs = app.needs_attention_count();
 
     let t = theme::get();
@@ -234,7 +240,10 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     if total == 0 {
-        spans.push(Span::raw("no tasks"));
+        spans.push(Span::raw(match snoozed {
+            0 => "no tasks".to_string(),
+            n => format!("{n} snoozed"),
+        }));
     } else {
         let counts: Vec<String> = [(chats, "chat"), (tasks, "task")]
             .into_iter()
@@ -306,6 +315,12 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
             Mode::PickSession(_) => vec![
                 Span::styled(" enter", Style::new().bold()),
                 Span::raw(":start the chat  "),
+                Span::styled("esc", Style::new().bold()),
+                Span::raw(":cancel"),
+            ],
+            Mode::Snooze(_) => vec![
+                Span::styled(" enter", Style::new().bold()),
+                Span::raw(":snooze  "),
                 Span::styled("esc", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
@@ -510,6 +525,13 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
     } else if app.focused_member().is_some_and(|(_, m)| !m.is_unhealthy()) {
         hints.push(("enter", "run".into(), 0));
     }
+    if app.pick() == Some(Pick::Snoozed) {
+        let fold = if app.snoozed_open { "fold" } else { "unfold" };
+        // The filter shows them anyway.
+        if app.filter.is_empty() {
+            hints.push(("enter", fold.into(), 0));
+        }
+    }
     if let Some(chat) = chat {
         hints.push(("d", "close".into(), 1));
         if free('p') {
@@ -549,6 +571,14 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         0 => {}
         1 => hints.push(("a", "answer".into(), 1)),
         n => hints.push(("a", format!("answer ({n})"), 1)),
+    }
+    if (selected.is_some() || chat.is_some()) && free('z') {
+        // Waking a snoozed one matters more than snoozing: its hint goes
+        // later when the footer is narrow.
+        match app.selected_entry().and_then(|e| e.snooze()) {
+            Some(_) => hints.push(("z", "wake".into(), 1)),
+            None => hints.push(("z", "snooze".into(), 3)),
+        }
     }
     hints.push(("t", "new task".into(), 2));
     if free('c') {
@@ -648,8 +678,10 @@ pub(super) fn first_line(s: &str) -> &str {
 /// chat: its agent's screen; without an agent, how its last run ended, its
 /// branch (a member's) and its messages (see `triage`). The bottom border
 /// says what the screen may no longer show: why its turn failed, what auto
-/// mode refused, messages waiting for the agent, and when a chat in its
-/// last day closes. With nvim open on its text (`editor`), nvim's screen.
+/// mode refused, what goes on in the background, messages waiting for the
+/// agent, when a chat in its last day closes, and until when it is snoozed.
+/// With nvim open on its text (`editor`), nvim's screen. On the snoozed
+/// ones' head, when each wakes.
 fn render_pane(
     frame: &mut Frame,
     area: Rect,
@@ -659,7 +691,12 @@ fn render_pane(
 ) {
     let editor = editor.filter(|_| matches!(app.mode, Mode::Editor { .. }));
     let focused = app.focused();
-    let mut label = focused.map_or_else(|| "—".to_string(), |f| f.label());
+    let entry = app.selected_entry();
+    let mut label = match (focused, entry) {
+        (Some(focused), _) => focused.label(),
+        (None, Some(entry)) => entry.label(),
+        (None, None) => "—".into(),
+    };
     // A shell: what it is doing too.
     if let Some(doing) = app.selected_shell().and_then(crate::shell::doing) {
         label = format!("{label} · {doing}");
@@ -709,10 +746,18 @@ fn render_pane(
     }
     // Not a request it waits on: its screen shows that one.
     let waiting = |state| matches!(state, AgentState::Blocked | AgentState::Question);
-    if let Some((text, color)) = agent
-        .filter(|a| !waiting(a.state))
-        .and_then(|a| agent_detail_line(a.state, &a.detail))
-    {
+    if let Some((text, color)) = agent.filter(|a| !waiting(a.state)).and_then(|a| {
+        // What it is not done with first; what merely goes on (a server it
+        // started) when there is nothing else to say.
+        let left = background::line(a.detail.background.as_ref(), Clock::system());
+        let left = left.map(|text| (text, t.muted));
+        let detail = agent_detail_line(a.state, &a.detail);
+        if a.is_busy() {
+            left.or(detail)
+        } else {
+            detail.or(left)
+        }
+    }) {
         block = block.title_bottom(Line::styled(format!(" {text} "), Style::new().fg(color)));
     }
     let shown = app.pick();
@@ -731,6 +776,18 @@ fn render_pane(
     if let Some(text) = focused.and_then(|f| f.chat()).and_then(|c| closing(app, c)) {
         block = block.title_bottom(
             Line::styled(format!(" {text} "), Style::new().fg(t.warn)).right_aligned(),
+        );
+    }
+    if let Some(snooze) = entry.and_then(|e| e.snooze()) {
+        let mut text = match snooze.until {
+            Some(at) => format!("snoozed until {}", when::show(at, Clock::system())),
+            None => "snoozed until something new happens".into(),
+        };
+        if app.key_taken('z').is_none() {
+            text.push_str(" · z wakes it");
+        }
+        block = block.title_bottom(
+            Line::styled(format!(" {text} "), Style::new().fg(t.accent)).right_aligned(),
         );
     }
     if queued > 0 {
@@ -759,6 +816,19 @@ fn render_pane(
         return;
     }
 
+    if shown == Some(Pick::Snoozed) {
+        let entries = app.snoozed_entries();
+        let entries = entries
+            .iter()
+            .filter_map(|e| Some((e.label(), e.snooze()?)));
+        let entries: Vec<_> = entries.collect();
+        let open = app.snoozed_shown();
+        let lines = snooze::pane(&entries, open, inner.width, inner.height, Clock::system());
+        frame.render_widget(Paragraph::new(lines), inner);
+        peek.height = 0;
+        peek.area = Rect::default();
+        return;
+    }
     let view = match focused {
         Some(Focused::Member(task, member)) if agent.is_none() => triage::triage(
             task,
@@ -1335,6 +1405,7 @@ fn item_help(app: &App) -> Vec<(String, String)> {
         yielding('x', "stop / close a shell"),
         entry("d", "drop / close a chat or shell"),
         yielding('p', "keep a chat, or not"),
+        yielding('z', "snooze a task or chat / wake"),
         yielding('N', "name a chat or shell"),
     ];
     match app.key_taken('c') {
@@ -1810,6 +1881,7 @@ pub fn shorten_home(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::tui::answer::{AnswerDialog, Step};
+    use crate::tui::snooze::SnoozeDialog;
     use tam_proto::{AgentError, Ask, AskKind, AskOption, AskQuestion, DeniedTool, Pending};
 
     fn text(state: AgentState, d: &AgentDetail) -> Option<String> {
@@ -2177,6 +2249,7 @@ mod tests {
             health: Some(MemberHealth::Ok {
                 branch: Some("feat".into()),
             }),
+            by: None,
         }
     }
 
@@ -2238,6 +2311,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: Some(crate::task::now()),
+            snooze: None,
         };
         let mut app = App::new();
         app.set_tasks(vec![Task::from_info(info, &agents)]);
@@ -2262,6 +2336,7 @@ mod tests {
             reply_to: None,
             sent_at: crate::task::now() - ago,
             delivered_at: Some(crate::task::now() - ago),
+            report: None,
         }
     }
 
@@ -2585,6 +2660,103 @@ mod tests {
         );
     }
 
+    /// Ready, having said `said`; `Run the tests` goes on, and holds the
+    /// end of its turn or not.
+    fn left_in_the_background(busy: bool, said: &str) -> AgentDetail {
+        AgentDetail {
+            last_message: Some(said.into()),
+            background: Some(tam_proto::Background {
+                busy,
+                work: vec![tam_proto::BackgroundWork {
+                    kind: "shell".into(),
+                    summary: "Run the tests".into(),
+                    at: None,
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_agent_with_work_in_the_background_does_not_need_the_user() {
+        let ready = |detail| agent_in("m-1", AgentState::Ready, 60, detail);
+        let app_with = |detail| triage_app(vec![member_info("m-1", "app")], vec![ready(detail)]);
+        let mut app = app_with(left_in_the_background(true, "They run."));
+        let s = screen(&mut app, 110, 30);
+        show("in the background", &s);
+        assert!(s.contains("◈ ready"), "{s}");
+        assert!(!s.contains("needs you"), "{s}");
+        let row = s.lines().find(|l| l.contains("◈ ready")).unwrap();
+        assert!(row.contains("in the background: Run the tests"), "{row}");
+        assert!(s.contains("╰ in the background: Run the tests ─"), "{s}");
+
+        // Its time up, the agent is done: only the border says what goes on.
+        app.update_agent(ready(left_in_the_background(false, "They run.")));
+        let s = screen(&mut app, 110, 30);
+        assert!(s.contains("1 needs you"), "{s}");
+        let row = s.lines().find(|l| l.contains("◆ ready")).unwrap();
+        assert!(row.contains("They run."), "{row}");
+        assert!(s.contains("╰ in the background: Run the tests ─"), "{s}");
+
+        // Less urgent than an agent at work, and than one that needs the user.
+        let members = ["app", "web", "lib"].map(|n| member_info(&format!("m-{n}"), n));
+        let busy = left_in_the_background(true, "");
+        let app = triage_app(
+            members.to_vec(),
+            vec![
+                agent_in("m-app", AgentState::Ready, 60, busy.clone()),
+                agent_in("m-web", AgentState::Working, 60, Default::default()),
+            ],
+        );
+        assert_eq!(app.tasks[0].status(), TaskStatus::Run);
+        let app = triage_app(
+            members.to_vec(),
+            vec![
+                agent_in("m-app", AgentState::Ready, 60, busy),
+                agent_in("m-web", AgentState::Ready, 60, Default::default()),
+            ],
+        );
+        assert_eq!(app.tasks[0].status(), TaskStatus::Ready);
+    }
+
+    #[test]
+    fn a_result_seen_does_not_need_the_user() {
+        let ready = |id: &str, seen| {
+            let detail = AgentDetail {
+                last_message: Some("They pass.".into()),
+                seen,
+                ..Default::default()
+            };
+            agent_in(id, AgentState::Ready, 60, detail)
+        };
+        let mut app = triage_app(vec![member_info("m-1", "app")], vec![ready("m-1", false)]);
+        let s = screen(&mut app, 110, 30);
+        assert!(s.contains("1 needs you"), "{s}");
+        app.update_agent(ready("m-1", true));
+        let s = screen(&mut app, 110, 30);
+        show("seen", &s);
+        assert!(!s.contains("needs you"), "{s}");
+        let row = s.lines().find(|l| l.contains("◇ ready")).unwrap();
+        assert!(row.contains("They pass."), "{row}");
+        assert_eq!(
+            theme::get().status(&TaskStatus::Seen),
+            theme::get().status(&TaskStatus::Idle)
+        );
+
+        // Less urgent than an agent at work, more than no agent; the member
+        // whose result is new gives the task its status.
+        let members = ["app", "web"].map(|n| member_info(&format!("m-{n}"), n));
+        let status =
+            |agents: Vec<AgentInfo>| triage_app(members.to_vec(), agents).tasks[0].status();
+        let working = agent_in("m-web", AgentState::Working, 60, Default::default());
+        assert_eq!(status(vec![ready("m-app", true), working]), TaskStatus::Run);
+        assert_eq!(status(vec![ready("m-app", true)]), TaskStatus::Seen);
+        assert_eq!(
+            status(vec![ready("m-app", true), ready("m-web", false)]),
+            TaskStatus::Ready
+        );
+    }
+
     #[test]
     fn without_an_agent_the_pane_says_how_its_last_run_ended() {
         let mut app = triage_app(vec![member_info("m-1", "app")], vec![]);
@@ -2598,11 +2770,16 @@ mod tests {
                 ended_at: Some(crate::task::now() - 3700),
                 exit_code: Some(1),
             }],
-            messages: vec![{
-                let mut m = message("msg-1", None, "m-1", "rebase on main", 60);
-                m.delivered_at = None;
-                m
-            }],
+            messages: vec![
+                MessageInfo {
+                    delivered_at: None,
+                    ..message("msg-1", None, "m-1", "rebase on main", 60)
+                },
+                MessageInfo {
+                    report: Some(tam_proto::ReportKind::Finished),
+                    ..message("msg-2", Some("m-1"), "m-9", "'feat' finished", 30)
+                },
+            ],
             stale: false,
         });
         let s = screen(&mut app, 100, 30);
@@ -2611,6 +2788,8 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("1m ← user: (queued) rebase on main"), "{s}");
+        let told = "30s → feat/m-9: (report) 'feat' finished";
+        assert!(s.contains(told), "{s}");
         // No screen to show.
         assert!(!s.contains("no agent running"), "{s}");
         assert!(s.contains("enter:run"), "{s}");
@@ -2887,6 +3066,7 @@ mod tests {
             health: Some(MemberHealth::Ok {
                 branch: Some(branch.into()),
             }),
+            by: None,
         }
     }
 
@@ -2897,6 +3077,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: Some(crate::task::now() - idle_for),
+            snooze: None,
         }
     }
 
@@ -3145,7 +3326,7 @@ mod tests {
             key: "v".into(),
             command: "true".into(),
         }];
-        let s = screen(&mut app, 160, 40);
+        let s = screen(&mut app, 180, 40);
         let footer = s.lines().last().unwrap();
         assert!(
             !footer.contains("v:scroll") && footer.contains("v:view"),
@@ -3394,6 +3575,7 @@ mod tests {
             run_count: 1,
             title: title.map(str::to_string),
             last_prompt: None,
+            snooze: None,
         }
     }
 
@@ -4302,7 +4484,7 @@ mod tests {
             command("N", "notes"),
         ];
         app.mode = Mode::Normal;
-        let s = screen(&mut app, 180, 30);
+        let s = screen(&mut app, 200, 30);
         let footer = s.lines().last().unwrap();
         assert!(
             !footer.contains("x:stop") && !footer.contains("N:rename"),
@@ -4509,6 +4691,218 @@ mod tests {
         assert!(first > 0 && first <= 30 && 30 < first + area.height as usize);
     }
 
+    /// [`chat_dashboard`] with two tasks snoozed until a day (the one with
+    /// two members, `unit-pricing`, the next to wake) and a chat without an
+    /// end.
+    fn snoozed_dashboard() -> App {
+        let mut app = chat_dashboard();
+        let snooze = |days: u64| tam_proto::Snooze {
+            at: crate::task::now() - 60,
+            until: (days > 0).then(|| crate::task::now() + days * 86400),
+        };
+        for task in &mut app.tasks {
+            task.snooze = match task.name.as_str() {
+                "unit-pricing" => Some(snooze(9)),
+                "perf" => Some(snooze(10)),
+                _ => None,
+            };
+        }
+        app.chats[1].info.snooze = Some(Box::new(snooze(0)));
+        app.chats[1].info.closes_at = None;
+        app.selected = 0;
+        app.sync_focus();
+        app
+    }
+
+    fn wakes(app: &App, task: &str) -> String {
+        let task = app.tasks.iter().find(|t| t.name == task).unwrap();
+        when::show(task.snooze.unwrap().until.unwrap(), Clock::system())
+    }
+
+    fn pick(app: &mut App, pick: Pick) {
+        let entries = app.visible_entries();
+        app.selected = entries.iter().position(|e| e.pick() == pick).unwrap();
+        app.sync_focus();
+    }
+
+    #[test]
+    fn the_snoozed_ones_are_one_row_the_last() {
+        let mut app = snoozed_dashboard();
+        let next = wakes(&app, "unit-pricing");
+        let names = ["unit-pricing", "perf", "Why rounding differs"];
+        for _ in 0..2 {
+            app.snoozed_open = false;
+            let s = screen(&mut app, 80, 60);
+            show("snoozed 80x60", &s);
+            // Out of the counts too, and of "need you".
+            assert!(s.contains(" tam  3 chats  5 tasks  4 need you "), "{s}");
+            assert!(names.iter().all(|name| !s.contains(name)), "{s}");
+            let rows: Vec<&str> = s.lines().take_while(|l| !l.contains('╭')).collect();
+            let head = format!(" ▸ snoozed 3 · next {next} ───");
+            assert!(rows.last().unwrap().starts_with(&head), "{s}");
+
+            // Unfolded: below it, the next to wake first, members below their
+            // task.
+            app.snoozed_open = true;
+            let s = screen(&mut app, 80, 70);
+            show("snoozed, unfolded 80x70", &s);
+            let rows: Vec<&str> = s.lines().take_while(|l| !l.contains('╭')).collect();
+            let at = |text: &str| rows.iter().position(|l| l.contains(text)).unwrap();
+            let head = at(&format!(" ▾ snoozed 3 · next {next} ───"));
+            assert_eq!(at("unit-pricing  until 20"), head + 1);
+            assert!(rows[head + 2].contains("├"), "{s}");
+            assert!(rows[head + 3].contains("└"), "{s}");
+            assert_eq!(at("perf  until 20"), head + 4);
+            assert_eq!(at("Why rounding differs"), head + 5);
+            assert_eq!(rows.len(), head + 6, "{s}");
+            app.toggle_order();
+        }
+        // Dim, whatever they wait on: nothing there needs the user.
+        let muted = |cells: Vec<(String, Color)>| cells.iter().all(|c| c.1 == theme::get().muted);
+        assert!(muted(cells_of(&mut app, 80, 70, "unit-pricing  until")));
+        assert!(!muted(cells_of(&mut app, 80, 70, "fix-allotment")));
+
+        // Only snoozed ones left: the header says how many, not "no tasks".
+        app.set_chats(vec![]);
+        app.tasks.retain(|t| t.snooze.is_some());
+        let s = screen(&mut app, 80, 30);
+        assert!(s.contains(" tam  2 snoozed "), "{s}");
+        assert!(!s.contains("no tasks"), "{s}");
+    }
+
+    #[test]
+    fn the_filter_finds_the_snoozed_ones() {
+        let mut app = snoozed_dashboard();
+        app.filter = TextInput::from("perf");
+        let s = screen(&mut app, 80, 40);
+        let head = format!("▾ snoozed 1 · next {}", wakes(&app, "perf"));
+        assert!(s.contains(&head), "{s}");
+        assert!(s.contains("perf  until "), "{s}");
+        // Its section stays open with it, once the filter is emptied.
+        pick(&mut app, Pick::Task("perf".into()));
+        app.clear_filter();
+        assert_eq!(app.pick(), Some(Pick::Task("perf".into())));
+        assert!(app.snoozed_open);
+        // One that is not snoozed opens nothing.
+        app.snoozed_open = false;
+        app.filter = TextInput::from("allotment");
+        app.selected = 0;
+        app.clear_filter();
+        assert!(!app.snoozed_open);
+        assert_eq!(
+            app.pick(),
+            Some(Pick::Task("fix-allotment-rounding".into()))
+        );
+    }
+
+    #[test]
+    fn the_pane_says_until_when_and_how_to_wake() {
+        let mut app = snoozed_dashboard();
+        let next = wakes(&app, "unit-pricing");
+        // On the head: each of them.
+        pick(&mut app, Pick::Snoozed);
+        let mut app = with_pane(app);
+        let s = screen(&mut app, 160, 40);
+        show("snoozed pane 160x40", &s);
+        assert!(s.contains("╭ snoozed ─"), "{s}");
+        assert!(
+            s.contains("enter shows them in the list, z wakes one."),
+            "{s}"
+        );
+        assert!(
+            s.contains(&format!("unit-pricing                       {next}")),
+            "{s}"
+        );
+        assert!(
+            s.contains("Why rounding differs between runs  no end"),
+            "{s}"
+        );
+        let footer = s.lines().last().unwrap();
+        assert!(footer.starts_with(" enter:unfold  "), "{footer}");
+        assert!(!footer.contains("z:"), "{footer}");
+        app.fold_snoozed(true);
+        assert!(screen(&mut app, 160, 40).contains(" enter:fold  "));
+
+        // On one of them, with an agent or without.
+        for task in ["unit-pricing", "perf"] {
+            let mut app = snoozed_dashboard();
+            app.snoozed_open = true;
+            pick(&mut app, Pick::Task(task.into()));
+            let mut app = with_pane(app);
+            let until = wakes(&app, task);
+            let s = screen(&mut app, 160, 40);
+            assert!(
+                s.contains(&format!(" snoozed until {until} · z wakes it ")),
+                "{s}"
+            );
+            let footer = s.lines().last().unwrap();
+            assert!(footer.contains("  z:wake  "), "{footer}");
+        }
+        let mut app = snoozed_dashboard();
+        app.snoozed_open = true;
+        select_chat(&mut app, "c-0000bbbb");
+        let mut app = with_pane(app);
+        let s = screen(&mut app, 160, 40);
+        assert!(
+            s.contains(" snoozed until something new happens · z wakes it "),
+            "{s}"
+        );
+        // Awake: how to snooze it.
+        select_chat(&mut app, "c-0000aaaa");
+        let s = screen(&mut app, 200, 40);
+        assert!(!s.contains("wakes it"), "{s}");
+        assert!(s.contains("  z:snooze  "), "{s}");
+        app.mode = Mode::Help;
+        assert!(screen(&mut app, 160, 60).contains("z         snooze a task or chat / wake"));
+
+        app.mode = Mode::Normal;
+        app.commands = vec![crate::config::CustomCommand {
+            name: "zoom".into(),
+            key: "z".into(),
+            command: "true".into(),
+        }];
+        select_chat(&mut app, "c-0000bbbb");
+        let s = screen(&mut app, 200, 40);
+        assert!(s.contains(" snoozed until something new happens ╯"), "{s}");
+        assert!(!s.contains("z:wake"), "{s}");
+    }
+
+    #[test]
+    fn the_snooze_dialog_offers_times_and_takes_one_typed() {
+        let mut app = snoozed_dashboard();
+        let mut dialog = SnoozeDialog::new("perf".into(), "perf".into());
+        app.mode = Mode::Snooze(dialog);
+        let (s, cursor) = screen_and_cursor(&mut app, 80, 30);
+        show("snooze dialog", &s);
+        for text in [
+            " Snooze perf until ",
+            "3 hours ",
+            "tomorrow    09:00",
+            "no end      until something new happens",
+            "Or type a time: 2d, friday, 14:00, 2027-01-04.",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        assert!(cursor.is_some());
+        let (area, _) = app.hits.picker.unwrap();
+        assert!(area.height >= 3 && area.height <= 4);
+        assert!(s
+            .lines()
+            .last()
+            .unwrap()
+            .contains(" enter:snooze  esc:cancel"));
+
+        dialog = SnoozeDialog::new("perf".into(), "perf".into());
+        dialog.when = TextInput::from("someday");
+        app.mode = Mode::Snooze(dialog);
+        let s = screen(&mut app, 80, 30);
+        assert!(
+            s.contains("'someday' is no time: use 3h, 3d, tomorrow"),
+            "{s}"
+        );
+        assert_eq!(app.hits.picker.unwrap().0.height, 0);
+    }
+
     #[test]
     fn every_mode_draws_at_any_size() {
         use super::super::app::PickerItem;
@@ -4541,6 +4935,7 @@ mod tests {
                         modified_at: 0,
                     }],
                 )),
+                Mode::Snooze(SnoozeDialog::new("feat".into(), "a label to cut".repeat(9))),
                 Mode::ConfirmCloseChat {
                     id: "c-1".into(),
                     label: "a chat".into(),
@@ -4613,6 +5008,18 @@ mod tests {
                 for mode in modes() {
                     let mut app = chat_dashboard();
                     select_chat(&mut app, chat);
+                    let mut app = with_pane(app);
+                    app.mode = mode;
+                    screen(&mut app, width, height);
+                }
+            }
+        }
+        for entry in [Pick::Snoozed, Pick::Task("unit-pricing".into())] {
+            for (width, height) in [(1, 1), (10, 3), (24, 6), (40, 10), (80, 24), (250, 70)] {
+                for mode in modes() {
+                    let mut app = snoozed_dashboard();
+                    app.snoozed_open = true;
+                    pick(&mut app, entry.clone());
                     let mut app = with_pane(app);
                     app.mode = mode;
                     screen(&mut app, width, height);

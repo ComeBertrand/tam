@@ -7,6 +7,8 @@ mod input;
 pub(crate) mod keys;
 mod log;
 mod peek;
+mod seen;
+mod snooze;
 mod table;
 mod theme;
 mod triage;
@@ -32,17 +34,20 @@ use crate::chat::{self as chats, Chat, Closes};
 use crate::client::{self, Client, DropOutcome};
 use crate::config::{self, CommandValues, Config, CustomCommand, ScrollMode};
 use crate::repos;
+use crate::script::{self, ErrorKind};
 use crate::task::Task;
+use crate::when::{self, Clock};
 use tam_proto::SessionChoice;
 
 use self::answer::{AnswerDialog, Outcome};
 use self::app::{
-    App, Approved, CommandsDialog, Focused, MemberChoice, Mode, Pick, PickerItem, PickerState,
-    Purpose, SessionPicker, TaskDetail, HERE, NEW_SESSION,
+    App, Approved, CommandsDialog, Entry, Focused, MemberChoice, Mode, Pick, PickerItem,
+    PickerState, Purpose, SessionPicker, TaskDetail, HERE, NEW_SESSION,
 };
 use self::input::TextInput;
 use self::keys::LeaveKey;
 use self::peek::{Peek, Scroll};
+use self::snooze::SnoozeDialog;
 
 /// Actions returned from the event loop.
 enum Action {
@@ -95,6 +100,18 @@ enum Action {
         id: String,
         label: String,
         name: Option<String>,
+    },
+    /// Put a task (by name) or a chat (by id) out of the list, until then
+    /// or without an end.
+    Snooze {
+        target: String,
+        label: String,
+        until: Option<u64>,
+    },
+    /// Bring it back.
+    Wake {
+        target: String,
+        label: String,
     },
     /// Name a shell (`None`: its number again).
     RenameShell {
@@ -185,7 +202,7 @@ pub async fn run() -> Result<()> {
     );
 
     let config = config::load_config()?;
-    let mut client = Client::connect().await?;
+    let mut client = Client::connect().await?.for_the_user();
     // Subscribe before the snapshot: a change racing it is applied after.
     client.subscribe().await?;
 
@@ -200,6 +217,7 @@ pub async fn run() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     mouse_capture(true);
     bracketed_paste(true);
+    focus_reports(true);
     // Asked before the input reader starts: the answer comes on the tty.
     KEYBOARD_PROTOCOL.store(
         terminal::supports_keyboard_enhancement().unwrap_or(false),
@@ -228,6 +246,7 @@ pub async fn run() -> Result<()> {
 
     mouse_capture(false);
     bracketed_paste(false);
+    focus_reports(false);
     keyboard_protocol(false);
     terminal::disable_raw_mode()?;
     std::io::stdout().execute(LeaveAlternateScreen)?;
@@ -242,6 +261,17 @@ pub async fn run() -> Result<()> {
 fn bracketed_paste(on: bool) {
     use std::io::Write;
     let seq = if on { "\x1b[?2004h" } else { "\x1b[?2004l" };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+/// Have the terminal say when it gets the focus or loses it to another
+/// window (`?1004`), or stop: what the pane shows is only seen with it (see
+/// [`App::result_shown`]). Off while attached, as the mouse reports are.
+fn focus_reports(on: bool) {
+    use std::io::Write;
+    let seq = if on { "\x1b[?1004h" } else { "\x1b[?1004l" };
     let mut out = std::io::stdout();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
@@ -422,6 +452,13 @@ async fn run_loop(
         }
         fit_agent(client, app).await;
         phases.mark("fit");
+        if let Some(id) = app.result_shown(std::time::Instant::now()) {
+            // `None`: the last response there is. The daemon ignores it if the
+            // agent works again.
+            let shown = tam_proto::SeenResponse { id, at: None };
+            client.seen(vec![shown]).await;
+            phases.mark("seen");
+        }
         if let Some((id, dir)) = app.branch_due() {
             let tx = branch_tx.clone();
             // A thread of its own: quitting never waits for a slow git (the
@@ -540,6 +577,10 @@ async fn run_loop(
                     (Action::None, Some(log::Input::Paste(text.chars().count())))
                 }
                 Event::Mouse(mouse) => (handle_mouse(*mouse, app), mouse_input(mouse)),
+                Event::FocusGained | Event::FocusLost => {
+                    app.focus_changed(matches!(ev, Event::FocusGained));
+                    (Action::None, None)
+                }
                 _ => (Action::None, None),
             };
             let described = log::describe(&action);
@@ -599,6 +640,17 @@ async fn run_loop(
                     }
                     Action::RenameShell { id, label, name } => {
                         rename_shell(client, app, &id, &label, name).await;
+                    }
+                    Action::Snooze {
+                        target,
+                        label,
+                        until,
+                    } => {
+                        snooze_entry(client, app, &target, &label, until).await;
+                        screen_moved = true;
+                    }
+                    Action::Wake { target, label } => {
+                        wake_entry(client, app, &target, &label).await;
                     }
                     Action::StopAgent { id, label } => {
                         stop_agent(client, app, &id, &label).await?;
@@ -704,7 +756,12 @@ async fn run_loop(
                         label,
                         what,
                     } => {
-                        let request = tam_proto::Request::Answer { agent, ask, answer };
+                        let request = tam_proto::Request::Answer {
+                            agent,
+                            ask,
+                            answer,
+                            from: None,
+                        };
                         answer_request(client, app, request, &label, &what).await?;
                     }
                     Action::None => {}
@@ -798,6 +855,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         }
         Mode::PickProject(..) => handle_picker_key(key, app, config),
         Mode::PickSession(_) => handle_session_key(key, app),
+        Mode::Snooze(_) => handle_snooze_key(key, app),
         Mode::Answer(_) => handle_answer_key(key, app),
         Mode::Terminal { .. } => handle_terminal_key(key, app),
         Mode::Scroll { .. } => handle_scroll_key(key, app),
@@ -810,15 +868,16 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
 }
 
 /// A paste outside the pane: text for the prompt being typed in (the
-/// filter, the project picker, a task, chat or shell name, a path), its line ends and
-/// other control characters left out. Anywhere else it is dropped: read as
-/// keys, it would run the dashboard's commands.
+/// filter, a picker's, a snooze's time, a task, chat or shell name, a path),
+/// its line ends and other control characters left out. Anywhere else it is
+/// dropped: read as keys, it would run the dashboard's commands.
 fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
     let prompt = app.filter_active
         || matches!(
             app.mode,
             Mode::PickProject(..)
                 | Mode::PickSession(_)
+                | Mode::Snooze(_)
                 | Mode::NewTaskEnterName { .. }
                 | Mode::SpawnEnterPath(..)
                 | Mode::RenameChat { .. }
@@ -915,12 +974,22 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
     let close_shell = app.selected_shell().map(|s| close_shell_dialog(app, s));
     match (key.code, key.modifiers) {
         (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
-        // They scrolled the pane by pages once (ctrl-b/ctrl-f do in scroll
-        // mode): never the letters' own keys (ctrl-d is not drop, ctrl-f not
-        // full screen).
-        (KeyCode::Char('u' | 'b' | 'd' | 'f'), KeyModifiers::CONTROL) => Action::None,
+        // Keys typed by habit (ctrl-u/d/b/f scroll in vim or a pager, ctrl-z
+        // suspends a program): never read as the letters' own (ctrl-d is not
+        // drop, ctrl-f not full screen).
+        (KeyCode::Char('u' | 'b' | 'd' | 'f' | 'z'), KeyModifiers::CONTROL) => Action::None,
         (KeyCode::Char('j') | KeyCode::Down, _) => Action::SelectNext,
         (KeyCode::Char('k') | KeyCode::Up, _) => Action::SelectPrev,
+        (KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l'), _)
+            if app.pick() == Some(Pick::Snoozed) =>
+        {
+            app.fold_snoozed(match key.code {
+                KeyCode::Enter => !app.snoozed_open,
+                code => matches!(code, KeyCode::Right | KeyCode::Char('l')),
+            });
+            Action::None
+        }
+        (KeyCode::Char('z'), _) => snooze_or_wake(app),
         // The agent's (or shell's) terminal on the whole screen; a chat's
         // agent started first. (shift-enter where the terminal tells it
         // from enter: see `keyboard_protocol`.)
@@ -1115,6 +1184,42 @@ fn full_screen(app: &mut App) -> Action {
         },
         None => Action::None,
     }
+}
+
+/// `z`: ask until when to snooze the selected task or chat, or wake it. A
+/// shell has no snooze: its task has.
+fn snooze_or_wake(app: &mut App) -> Action {
+    let Some(entry) = app.selected_entry() else {
+        return Action::None;
+    };
+    let (label, snoozed) = (entry.label(), entry.snooze().is_some());
+    let target = match entry {
+        Entry::Task(task) => task.name.clone(),
+        Entry::Chat(chat) => chat.info.id.clone(),
+        Entry::Shell(_) | Entry::Snoozed { .. } => return Action::None,
+    };
+    if snoozed {
+        return Action::Wake { target, label };
+    }
+    app.mode = Mode::Snooze(SnoozeDialog::new(target, label));
+    Action::None
+}
+
+fn handle_snooze_key(key: KeyEvent, app: &mut App) -> Action {
+    let Mode::Snooze(dialog) = &mut app.mode else {
+        return Action::None;
+    };
+    let action = match dialog.handle(key, Clock::system()) {
+        snooze::Outcome::Stay => return Action::None,
+        snooze::Outcome::Cancel => Action::None,
+        snooze::Outcome::Until(until) => Action::Snooze {
+            target: dialog.target.clone(),
+            label: dialog.label.clone(),
+            until,
+        },
+    };
+    app.mode = Mode::Normal;
+    action
 }
 
 /// The selected task's worktrees are being set up: no agent is started in
@@ -1384,9 +1489,10 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
 }
 
 /// A click or the wheel: in the task list, select (a member's row focuses
-/// that member) or move the selection; over the
-/// pane, scroll the agent's screen (nvim's window, when it reads it); in
-/// the project picker, highlight or move. A click closes the help.
+/// that member, the snoozed ones' head folds or unfolds them) or move the
+/// selection; over the pane, scroll the agent's screen (nvim's window, when
+/// it reads it); in a picker or the snooze dialog, highlight or move. A
+/// click closes the help.
 fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
     let at = ratatui::layout::Position::new(mouse.column, mouse.row);
     let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
@@ -1437,6 +1543,18 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
             }
             return Action::None;
         }
+        Mode::Snooze(dialog) => {
+            let clock = Clock::system();
+            match (mouse.kind, app.hits.picker) {
+                (MouseEventKind::ScrollDown, _) => dialog.move_by(1, clock),
+                (MouseEventKind::ScrollUp, _) => dialog.move_by(-1, clock),
+                (MouseEventKind::Down(MouseButton::Left), Some((area, _))) if area.contains(at) => {
+                    dialog.selected = usize::from(at.y - area.y);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
         _ => return Action::None,
     }
     let in_list = app.hits.list.contains(at);
@@ -1459,6 +1577,9 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
             let row = usize::from(at.y - app.hits.list.y);
             if let Some(Some((index, member))) = app.hits.rows.get(row).cloned() {
                 app.select_at(index, member);
+                if app.pick() == Some(Pick::Snoozed) {
+                    app.fold_snoozed(!app.snoozed_open);
+                }
             }
             Action::None
         }
@@ -2185,8 +2306,8 @@ async fn refresh_detail(client: &mut Client, app: &mut App) {
     let (runs, of) = match &pick {
         Pick::Task(name) => (client.get_task(name).await.map(|(_, runs)| runs), name),
         Pick::Chat(id) => (client.get_chat(id).await.map(|(_, runs)| runs), id),
-        // A shell has neither.
-        Pick::Shell(_) => {
+        // Neither has runs or messages.
+        Pick::Shell(_) | Pick::Snoozed => {
             app.detail = Some(TaskDetail::of(pick));
             return;
         }
@@ -2408,6 +2529,7 @@ async fn attach(
     // Before the reader stops: no report may reach the agent.
     mouse_capture(false);
     bracketed_paste(false);
+    focus_reports(false);
     keyboard_protocol(false);
     // The dashboard reads nothing while attached.
     unwatch_screen(client, app).await;
@@ -2419,8 +2541,10 @@ async fn attach(
     let attached = attach_agent(terminal, app, id, label, &provider).await;
     mouse_capture(true);
     bracketed_paste(true);
+    focus_reports(true);
     keyboard_protocol(true);
     input.resume();
+    app.back_from_attach();
     attached?;
     // Attached, the agent took the terminal's size.
     app.peek.asked = None;
@@ -2454,15 +2578,12 @@ async fn resume_agent(client: &mut Client, app: &mut App, id: &str, label: &str)
         None => client.run_agent(id, current, None, vec![]).await,
     };
     match started {
-        Ok((_, Some(_))) => {
-            app.set_status(format!("Resumed '{label}'"), Duration::from_secs(3));
-            true
-        }
-        Ok((_, None)) => {
-            app.set_status(
-                format!("Started a new session in '{label}'"),
-                Duration::from_secs(3),
-            );
+        Ok(running) => {
+            let what = match running.resumed {
+                Some(_) => format!("Resumed '{label}'"),
+                None => format!("Started a new session in '{label}'"),
+            };
+            app.set_status(what, Duration::from_secs(3));
             true
         }
         Err(e) => {
@@ -2522,10 +2643,7 @@ async fn create_chat(client: &mut Client, app: &mut App, dir: &Path, session: Op
     let id = chat.id.clone();
     app.upsert_chat(chat.clone());
     let pick = Pick::Chat(id.clone());
-    if !app.visible_entries().iter().any(|e| e.pick() == pick) {
-        app.filter.clear();
-        app.filter_active = false;
-    }
+    app.reveal(&pick);
     app.select(&pick);
     match client
         .run_chat_agent(&chat, SessionChoice::Current, None, vec![])
@@ -2621,6 +2739,9 @@ async fn keep_chat(client: &mut Client, app: &mut App, id: &str, label: &str, ke
     };
     let what = match Closes::of(&chat, crate::task::now()) {
         Closes::Kept => format!("Kept '{label}': never closed for want of turns"),
+        Closes::Off if chat.snooze.is_some() => {
+            format!("'{label}' is no longer kept: not closed while it is snoozed")
+        }
         Closes::Off => format!("'{label}' is no longer kept (autoclean is off)"),
         Closes::Due => format!("'{label}' is no longer kept: closes when idle"),
         Closes::In(left) => format!(
@@ -2630,6 +2751,39 @@ async fn keep_chat(client: &mut Client, app: &mut App, id: &str, label: &str, ke
     };
     app.upsert_chat(chat);
     app.set_status(what, Duration::from_secs(4));
+}
+
+/// Put a task or chat out of the list, until then or without an end.
+async fn snooze_entry(
+    client: &mut Client,
+    app: &mut App,
+    target: &str,
+    label: &str,
+    until: Option<u64>,
+) {
+    match client.snooze(target, until).await {
+        Ok(entry) => {
+            app.take_snoozed(entry);
+            let until = match until {
+                Some(at) => when::show(at, Clock::system()),
+                None => "something new happens".into(),
+            };
+            let what = format!("Snoozed '{label}' until {until}");
+            app.set_status(what, Duration::from_secs(4));
+        }
+        Err(e) => app.set_status(format!("Error: {e:#}"), Duration::from_secs(5)),
+    }
+}
+
+/// Bring a task or chat back to the list, still selected.
+async fn wake_entry(client: &mut Client, app: &mut App, target: &str, label: &str) {
+    match client.wake(target).await {
+        Ok(entry) => {
+            app.update_listed(entry);
+            app.set_status(format!("Woke '{label}'"), Duration::from_secs(4));
+        }
+        Err(e) => app.set_status(format!("Error: {e:#}"), Duration::from_secs(5)),
+    }
 }
 
 /// Name a chat (`None`: Claude's title again); a refusal (a name taken by
@@ -2821,18 +2975,10 @@ async fn answer_request(
 }
 
 async fn stop_agent(client: &mut Client, app: &mut App, id: &str, label: &str) -> Result<()> {
-    // The daemon records the end of the run.
-    let resp = client
-        .send(tam_proto::Request::Kill { id: id.into() })
-        .await?;
-    match resp {
-        tam_proto::Response::Ok => {
-            app.set_status(format!("Stopped '{label}'"), Duration::from_secs(3));
-        }
-        tam_proto::Response::Error { message } => {
-            app.set_status(format!("Error: {message}"), Duration::from_secs(5));
-        }
-        _ => {}
+    match client.stop_agent(id).await {
+        Ok(()) => app.set_status(format!("Stopped '{label}'"), Duration::from_secs(3)),
+        Err(e) if script::kind_of(&e) == ErrorKind::Daemon => return Err(e),
+        Err(e) => app.set_status(format!("Error: {e:#}"), Duration::from_secs(5)),
     }
     Ok(())
 }
@@ -2911,14 +3057,16 @@ fn apply_event(app: &mut App, event: tam_proto::Event) {
             app.note_message(message);
         }
         tam_proto::Event::MessageDelivered { message } => {
-            app.set_status(
-                format!(
-                    "Message {} from {} delivered to {}",
-                    message.id, message.from_label, message.to_label
-                ),
-                Duration::from_secs(5),
-            );
+            let (id, from, to) = (&message.id, &message.from_label, &message.to_label);
+            let delivered = match message.report {
+                None => format!("Message {id} from {from} delivered to {to}"),
+                Some(_) => format!("Told {to} how {from} goes ({id})"),
+            };
+            app.set_status(delivered, Duration::from_secs(5));
             app.note_message(message);
+        }
+        tam_proto::Event::MessageWithdrawn { id, .. } => {
+            app.forget_message(&id);
         }
         tam_proto::Event::ChatCreated { chat } | tam_proto::Event::ChatUpdated { chat } => {
             app.upsert_chat(chat);
@@ -3004,6 +3152,7 @@ async fn repair_task(client: &mut Client, app: &mut App, name: &str, setups: &Se
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Listed;
     use crate::task;
 
     fn press(c: char) -> KeyEvent {
@@ -3277,10 +3426,12 @@ mod tests {
                 branch: "feat".into(),
                 dir: PathBuf::from("/w/app--feat"),
                 health,
+                by: None,
             }],
             created_at: 0,
             run_count: 0,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         let mut app = App::new();
         app.set_tasks(vec![Task::from_info(info, &[])]);
@@ -3359,6 +3510,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         let mut web = info.members[0].clone();
         web.id = "m-2".into();
@@ -3994,6 +4146,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from(format!("/w/{name}--feat")),
             health: None,
+            by: None,
         };
         let task = |name: &str, members| tam_proto::TaskInfo {
             name: name.into(),
@@ -4001,6 +4154,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         let agents: Vec<tam_proto::AgentInfo> = agents
             .iter()
@@ -4350,6 +4504,7 @@ mod tests {
             run_count: 1,
             title: Some(title.into()),
             last_prompt: None,
+            snooze: None,
         }
     }
 
@@ -4452,6 +4607,15 @@ mod tests {
         back(&mut app);
         a(&mut app);
         assert_eq!(typing(&app).as_deref(), Some("c-1"));
+
+        // Put aside: `a` leaves it there.
+        back(&mut app);
+        app.chats[0].info.snooze = snoozed(None);
+        assert!(app.requests().is_empty());
+        a(&mut app);
+        assert_eq!(typing(&app), None);
+        app.chats[0].info.snooze = None;
+        assert_eq!(app.requests().len(), 1);
 
         agent_mut(&mut app, "c-1").state = Working;
         back(&mut app);
@@ -4840,6 +5004,7 @@ mod tests {
             reply_to: None,
             sent_at: task::now(),
             delivered_at: None,
+            report: None,
         };
         app.note_message(message("msg-1", "c-1"));
         app.note_message(message("msg-2", "c-2"));
@@ -5061,6 +5226,7 @@ mod tests {
             reply_to: None,
             sent_at: 1,
             delivered_at: None,
+            report: None,
         };
         app.note_message(message("msg-1", None, "m-2"));
         app.note_message(message("msg-2", Some("m-3"), "m-3"));
@@ -5073,6 +5239,30 @@ mod tests {
         assert_eq!(ids, ["msg-1", "msg-3"], "only the task's members'");
         assert_eq!(detail.messages[0].delivered_at, Some(2));
 
+        // A report, taken back, then one that gets there.
+        let report = tam_proto::MessageInfo {
+            report: Some(tam_proto::ReportKind::Question),
+            from_label: "feat/app".into(),
+            ..message("msg-4", Some("m-1"), "c-1")
+        };
+        let sent = tam_proto::Event::MessageSent {
+            message: report.clone(),
+        };
+        apply_event(&mut app, sent);
+        assert_eq!(app.detail.as_ref().unwrap().messages.len(), 3);
+        let withdrawn = tam_proto::Event::MessageWithdrawn {
+            id: "msg-4".into(),
+            to: "c-1".into(),
+        };
+        apply_event(&mut app, withdrawn);
+        assert_eq!(app.detail.as_ref().unwrap().messages.len(), 2);
+        apply_event(
+            &mut app,
+            tam_proto::Event::MessageDelivered { message: report },
+        );
+        let told = "Told c-1 how feat/app goes (msg-4)";
+        assert_eq!(app.status_message(), Some(told));
+
         // A run started or ended: fetched again. Another task: too.
         let info = tam_proto::TaskInfo {
             name: "feat".into(),
@@ -5084,6 +5274,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: Some(task::now()),
+            snooze: None,
         };
         app.update_task_info(info);
         assert!(app.detail_stale());
@@ -5274,6 +5465,384 @@ mod tests {
             handle_key_event(press('c'), &mut app, &config),
             Action::CustomCommand { name, .. } if name == "code"
         ));
+    }
+
+    fn snoozed(until: Option<u64>) -> Option<Box<tam_proto::Snooze>> {
+        Some(Box::new(tam_proto::Snooze { at: 0, until }))
+    }
+
+    /// The daemon's view of task `name`, snoozed or awake.
+    fn task_updated(
+        app: &App,
+        name: &str,
+        snooze: Option<Box<tam_proto::Snooze>>,
+    ) -> tam_proto::TaskInfo {
+        let task = app.tasks.iter().find(|t| t.name == name).unwrap();
+        tam_proto::TaskInfo {
+            name: name.into(),
+            members: task.members.iter().map(|m| m.info.clone()).collect(),
+            created_at: 0,
+            run_count: task.run_count,
+            last_activity: task.last_activity,
+            snooze,
+        }
+    }
+
+    #[test]
+    fn z_asks_until_when_then_snoozes() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let config = Config::default();
+        let mut app = shell_app();
+        // A task, by its name.
+        select(&mut app, Pick::Task("feat".into()));
+        handle_key_event(press('z'), &mut app, &config);
+        assert!(matches!(&app.mode, Mode::Snooze(d) if d.target == "feat" && d.label == "feat"));
+        // Typed and pasted into it: never the list's keys.
+        for c in "2d".chars() {
+            handle_key_event(press(c), &mut app, &config);
+        }
+        paste_into_prompt(" 14:00\n", &mut app, &config);
+        assert!(matches!(&app.mode, Mode::Snooze(d) if d.when.value() == "2d 14:00"));
+        let expected = when::parse("2d 14:00", Clock::system()).unwrap();
+        assert!(matches!(
+            handle_key_event(key(KeyCode::Enter), &mut app, &config),
+            Action::Snooze { target, until, .. } if target == "feat" && until == expected
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // A chat, by its id. The leave key cancels, as esc.
+        select(&mut app, Pick::Chat("c-1".into()));
+        handle_key_event(press('z'), &mut app, &config);
+        let leave = KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            handle_key_event(leave, &mut app, &config),
+            Action::None
+        ));
+        assert!(matches!(app.mode, Mode::Normal));
+        handle_key_event(press('z'), &mut app, &config);
+        for c in "no end".chars() {
+            handle_key_event(press(c), &mut app, &config);
+        }
+        assert!(matches!(
+            handle_key_event(key(KeyCode::Enter), &mut app, &config),
+            Action::Snooze { target, label, until: None }
+                if target == "c-1" && label == "Running chat"
+        ));
+
+        // The mouse picks a time.
+        handle_key_event(press('z'), &mut app, &config);
+        draw(&mut app, 100, 30);
+        let (area, _) = app.hits.picker.unwrap();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        handle_mouse(mouse(click, area.x, area.bottom() - 1), &mut app);
+        assert!(matches!(
+            handle_key_event(key(KeyCode::Enter), &mut app, &config),
+            Action::Snooze { until: None, .. }
+        ));
+
+        // Not a shell (its task may be), nor ctrl-z.
+        select(&mut app, shell_pick("sh-a1"));
+        handle_key_event(press('z'), &mut app, &config);
+        assert!(matches!(app.mode, Mode::Normal));
+        select(&mut app, Pick::Task("feat".into()));
+        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        handle_key_event(ctrl_z, &mut app, &config);
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // A custom command on `z` keeps it.
+        app.commands = vec![CustomCommand {
+            name: "zoom".into(),
+            key: "z".into(),
+            command: "true".into(),
+        }];
+        assert!(matches!(
+            handle_key_event(press('z'), &mut app, &config),
+            Action::CustomCommand { name, .. } if name == "zoom"
+        ));
+    }
+
+    /// The pane shows the screen of agent `id`.
+    fn shows(app: &mut App, id: &str) {
+        app.peek.agent = Some(id.into());
+        app.peek.set_screen(&nvim_screen());
+    }
+
+    #[test]
+    fn a_result_is_seen_once_the_pane_showed_it_for_a_while() {
+        use tam_proto::AgentState::{Ready, Working};
+        let config = Config::default();
+        let start = std::time::Instant::now();
+        let mut app = chat_app();
+        let shown = move |app: &mut App, ms| app.result_shown(start + Duration::from_millis(ms));
+        assert_eq!(selected(&app), Some(Pick::Chat("c-1".into())));
+        assert_eq!(app.needs_attention_count(), 1);
+
+        // Nothing counts before its screen is there.
+        assert_eq!(shown(&mut app, 0), None);
+        assert_eq!(shown(&mut app, 4_000), None);
+        shows(&mut app, "c-1");
+        assert_eq!(shown(&mut app, 5_000), None);
+        assert_eq!(shown(&mut app, 7_900), None);
+        // What starts the time again: another window took the focus, a dialog
+        // is open, the filter is typed in, the pane showed something else, the
+        // agent worked meanwhile.
+        app.focus_changed(false);
+        assert_eq!(shown(&mut app, 9_000), None);
+        app.focus_changed(true);
+        assert_eq!(shown(&mut app, 10_000), None);
+        handle_key_event(press('?'), &mut app, &config);
+        assert_eq!(shown(&mut app, 13_000), None);
+        handle_key_event(press('?'), &mut app, &config);
+        assert_eq!(shown(&mut app, 14_000), None);
+        app.filter_active = true;
+        assert_eq!(shown(&mut app, 17_000), None);
+        app.filter_active = false;
+        assert_eq!(shown(&mut app, 18_000), None);
+        shows(&mut app, "m-1");
+        assert_eq!(shown(&mut app, 21_000), None);
+        shows(&mut app, "c-1");
+        assert_eq!(shown(&mut app, 22_000), None);
+        app.update_state("c-1", Working);
+        assert_eq!(shown(&mut app, 25_000), None);
+        app.update_state("c-1", Ready);
+        assert_eq!(shown(&mut app, 26_000), None);
+
+        // Told once.
+        assert_eq!(shown(&mut app, 28_900), None);
+        assert_eq!(shown(&mut app, 29_000).as_deref(), Some("c-1"));
+        assert_eq!(app.needs_attention_count(), 0);
+        assert_eq!(shown(&mut app, 40_000), None);
+        // How its next turn ends is new.
+        app.update_state("c-1", Working);
+        app.update_state("c-1", Ready);
+        assert_eq!(app.needs_attention_count(), 1);
+    }
+
+    #[test]
+    fn a_result_seen_keeps_its_place_until_the_selection_leaves_it() {
+        use tam_proto::AgentState::{Ready, Working};
+        let picks = |app: &App| -> Vec<Pick> {
+            let entries = app.visible_entries();
+            entries.iter().map(|e| e.pick()).collect()
+        };
+        let task = |name: &str| Pick::Task(name.into());
+        let chat = |id: &str| Pick::Chat(id.into());
+        // The daemon says that the user saw the result of `id`.
+        let seen = |app: &mut App, id: &str| {
+            let mut agent = agent_info(id, Ready);
+            agent.detail.seen = true;
+            app.update_agent(agent);
+            app.sync_focus();
+        };
+
+        // Attention first: feat (with its shells) and c-1 are ready.
+        let mut app = shell_app();
+        app.update_state("m-1", Ready);
+        app.update_agent(agent_info("m-3", Working));
+        app.toggle_order();
+        let feat = [
+            task("feat"),
+            shell_pick("sh-a1"),
+            shell_pick("sh-a2"),
+            shell_pick("sh-w1"),
+        ];
+        let rest = [task("other"), chat("c-2"), shell_pick("sh-c1")];
+        let before = [&feat[..], &[chat("c-1")], &rest].concat();
+        assert_eq!(picks(&app), before);
+        select(&mut app, task("feat"));
+        seen(&mut app, "m-1");
+        assert_eq!(picks(&app), before);
+        // Its shells are part of it.
+        for _ in 0..3 {
+            app.select_next();
+            app.sync_focus();
+            assert_eq!(picks(&app), before);
+        }
+        assert_eq!(selected(&app), Some(shell_pick("sh-w1")));
+        // The entry after them is not: feat then goes below what works.
+        app.select_next();
+        app.sync_focus();
+        assert_eq!(selected(&app), Some(chat("c-1")));
+        let after = [&[chat("c-1"), task("other")], &feat[..], &rest[1..]].concat();
+        assert_eq!(picks(&app), after);
+        // Back on it, it does not move.
+        select(&mut app, task("feat"));
+        assert_eq!(picks(&app), after);
+
+        // Grouped, the same within a repository.
+        let member = app.tasks.iter().find(|t| t.name == "other").unwrap();
+        let member = member.members[0].info.clone();
+        let of = |name: &str, id: &str| {
+            let info = tam_proto::TaskInfo {
+                name: name.into(),
+                members: vec![tam_proto::MemberInfo {
+                    id: id.into(),
+                    ..member.clone()
+                }],
+                created_at: 0,
+                run_count: 0,
+                last_activity: Some(crate::task::now()),
+                snooze: None,
+            };
+            Task::from_info(info, &[agent_info(id, Ready)])
+        };
+        let mut app = App::new();
+        app.set_tasks(vec![of("one", "m-1"), of("two", "m-2")]);
+        app.sync_focus();
+        seen(&mut app, "m-1");
+        assert_eq!(picks(&app), [task("one"), task("two")]);
+        app.select_next();
+        app.sync_focus();
+        assert_eq!(picks(&app), [task("two"), task("one")]);
+        assert_eq!(selected(&app), Some(task("two")));
+    }
+
+    #[test]
+    fn a_snoozed_entry_leaves_the_list_and_comes_back() {
+        use tam_proto::AgentState::Ready;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let config = Config::default();
+        let mut app = shell_app();
+        app.update_state("m-1", Ready);
+        // c-1 and feat are ready; feat's three shells follow it.
+        assert_eq!(app.needs_attention_count(), 2);
+        select(&mut app, Pick::Task("feat".into()));
+        let info = task_updated(&app, "feat", snoozed(None));
+        app.take_snoozed(Listed::Task(info));
+        // It leaves with its shells, the selection on what comes next.
+        assert_eq!(selected(&app), Some(Pick::Task("other".into())));
+        assert_eq!(app.needs_attention_count(), 1);
+        let picks = |app: &App| -> Vec<Pick> {
+            let entries = app.visible_entries();
+            entries.iter().map(|e| e.pick()).collect()
+        };
+        let folded = [
+            Pick::Chat("c-1".into()),
+            Pick::Chat("c-2".into()),
+            shell_pick("sh-c1"),
+            Pick::Task("other".into()),
+            Pick::Snoozed,
+        ];
+        assert_eq!(picks(&app), folded);
+
+        // On the head of the snoozed ones, the keys for a task or an agent do
+        // nothing.
+        select(&mut app, Pick::Snoozed);
+        assert!(app.focused().is_none());
+        for c in ['x', 'd', 'v', 'f', 'p', 'N', 'z'] {
+            let action = handle_key_event(press(c), &mut app, &config);
+            assert!(matches!(action, Action::None), "{c}");
+            assert!(matches!(app.mode, Mode::Normal), "{c}");
+        }
+        // Enter, `l` and `h` unfold and fold it, the selection staying.
+        let entries = |app: &App| app.visible_entries().len();
+        for (code, open) in [
+            (KeyCode::Enter, true),
+            (KeyCode::Enter, false),
+            (KeyCode::Char('l'), true),
+            (KeyCode::Right, true),
+            (KeyCode::Char('h'), false),
+        ] {
+            handle_key_event(key(code), &mut app, &config);
+            assert_eq!(app.snoozed_open, open, "{code:?}");
+            assert_eq!(selected(&app), Some(Pick::Snoozed));
+            assert_eq!(entries(&app), if open { 9 } else { 5 });
+        }
+        // A click does too.
+        draw(&mut app, 100, 40);
+        let list = app.hits.list;
+        let row = |app: &App, entry: usize| {
+            let rows = &app.hits.rows;
+            let row = rows
+                .iter()
+                .position(|r| matches!(r, Some((i, _)) if *i == entry));
+            row.unwrap() as u16
+        };
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let head = list.y + row(&app, 4);
+        handle_mouse(mouse(click, list.x + 3, head), &mut app);
+        assert!(app.snoozed_open);
+        // On a row below it, the entry of that row.
+        draw(&mut app, 100, 40);
+        let below = app.hits.list.y + row(&app, 5);
+        handle_mouse(mouse(click, list.x + 3, below), &mut app);
+        assert_eq!(selected(&app), Some(Pick::Task("feat".into())));
+        assert!(app.snoozed_open);
+
+        // Its agent is there to type into; `z` wakes it.
+        handle_key_event(key(KeyCode::Enter), &mut app, &config);
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "m-1"));
+        app.mode = Mode::Normal;
+        assert!(matches!(
+            handle_key_event(press('z'), &mut app, &config),
+            Action::Wake { target, .. } if target == "feat"
+        ));
+        // Awake (a prompt typed, say): still selected and typed into.
+        app.mode = Mode::Terminal {
+            agent: "m-1".into(),
+        };
+        let task = task_updated(&app, "feat", None);
+        apply_event(&mut app, tam_proto::Event::TaskUpdated { task });
+        app.check_typing();
+        assert_eq!(selected(&app), Some(Pick::Task("feat".into())));
+        assert!(matches!(app.mode, Mode::Terminal { .. }));
+        assert!(!picks(&app).contains(&Pick::Snoozed));
+        assert_eq!(app.needs_attention_count(), 2);
+    }
+
+    #[test]
+    fn a_chat_snoozed_elsewhere_or_with_the_section_open() {
+        let mut app = shell_app();
+        app.snoozed_open = true;
+        select(&mut app, Pick::Chat("c-1".into()));
+        let mut chat = app.chats[0].info.clone();
+        chat.snooze = snoozed(Some(task::now() + 86400));
+        // From here: the next one, though it is still in sight.
+        app.take_snoozed(Listed::Chat(Box::new(chat.clone())));
+        assert_eq!(selected(&app), Some(Pick::Chat("c-2".into())));
+        let last = app.visible_entries().last().unwrap().pick();
+        assert_eq!(last, Pick::Chat("c-1".into()));
+        // Woken, back to its place: chats are in creation order.
+        chat.snooze = None;
+        select(&mut app, Pick::Chat("c-1".into()));
+        app.update_listed(Listed::Chat(Box::new(chat.clone())));
+        assert_eq!((app.selected, selected(&app)), (0, Some(last)));
+        // By another client, folded: the entry now in its place.
+        app.snoozed_open = false;
+        chat.snooze = snoozed(None);
+        apply_event(&mut app, tam_proto::Event::ChatUpdated { chat });
+        assert_eq!(selected(&app), Some(Pick::Chat("c-2".into())));
+    }
+
+    #[test]
+    fn a_snoozed_task_folded_away_is_left_alone() {
+        let mut app = shell_app();
+        app.set_chats(vec![]);
+        let feat = task_updated(&app, "feat", snoozed(None));
+        app.update_listed(Listed::Task(feat));
+        // Git is not asked about its worktrees.
+        select(&mut app, Pick::Task("other".into()));
+        let mut asked = Vec::new();
+        while let Some((id, _)) = app.branch_due() {
+            app.set_branch(id.clone(), Err("no".into()));
+            asked.push(id);
+        }
+        assert_eq!(asked, ["m-3"]);
+        app.snoozed_open = true;
+        assert_eq!(app.branch_due().unwrap().0, "m-1");
+        app.snoozed_open = false;
+
+        // A shell opened in one is shown and typed into, its section open.
+        app.filter = TextInput::from("oth");
+        app.take_shell(shell("sh-a3", Some("m-1"), 3));
+        assert!(app.snoozed_open && app.filter.is_empty());
+        assert_eq!(selected(&app), Some(shell_pick("sh-a3")));
+        assert!(matches!(&app.mode, Mode::Terminal { agent } if agent == "sh-a3"));
+        // One no task has: nothing unfolds for it.
+        app.mode = Mode::Normal;
+        app.snoozed_open = false;
+        app.reveal(&shell_pick("sh-none"));
+        assert!(!app.snoozed_open);
     }
 
     // -- Shells -------------------------------------------------------------

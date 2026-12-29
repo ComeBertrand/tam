@@ -55,6 +55,7 @@ async fn hook(stream: &mut UnixStream, id: &str, event: &str, extra: Value) {
             agent_id: id.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         },
     )
     .await;
@@ -574,6 +575,6 @@ async fn chats_from_the_command_line() {
     let broken = made["chat"].as_str().unwrap().to_string();
 
     for id in [again, broken] {
-        let _ = send(&mut stream, &Request::Kill { id }).await;
+        let _ = send(&mut stream, &Request::Kill { id, from: None }).await;
     }
 }

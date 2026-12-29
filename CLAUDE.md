@@ -55,6 +55,46 @@ adopt). `tam-cli` depends on all three.
   stored. See `task.rs` `Task::status()`: each member has its own status, the
   task shows the most urgent. Unknown health (`None`) is not gone. Staleness
   is time-based (30 days without activity), not git-merge-based.
+- **Work in the background (#114)** — `ready`, but not done: a detail of the
+  state, not another one (`AgentDetail::background`: `Background { busy,
+  work }`, only while no turn runs). `tam-daemon/src/background.rs`
+  (`AfterTurn`, kept in `HookData`) reads it from Claude's `Stop`:
+  `background_tasks` and `session_crons`; pi says nothing of it. `busy` is
+  the daemon's to say: each task holds the end of the turn for
+  `background::HOLD` (10 minutes, `Daemon::background_hold` in tests) from
+  the first turn that ended with it running, whatever turns follow (by
+  Claude's id for it: a server left on would else hold every turn), a prompt
+  scheduled once when it comes within `HOLD` of the turn's end, one that
+  repeats never. While busy: no notification (`agent.state` has `busy`),
+  `WaitAgents` goes on (`MemberOutcome::satisfies`), autoclean leaves the
+  chat, and clients show `TaskStatus::Busy` (reads `ready`, mark `◈`, below
+  `run`, not `needs_attention`). Once the time is up without another turn
+  (`Agent::check_hold_over`, asked by the monitor each second:
+  `holds_over`), `AgentUpdated` goes out and the withheld notification
+  fires, as `done`. What a task ended by hand leaves is unknown: it holds to
+  the end of its time. In words: `tam-cli/src/background.rs`; JSON:
+  `background` (`schema::BackgroundView`). `WaitReply` does not wait for it.
+- **Results seen (#114)** — how a turn ended is new to the user until they saw
+  it: `AgentDetail::seen`, a detail of `ready` (false in any other state),
+  kept in the daemon with the agent (`Agent::see`), never in the ledger. A
+  `Stop` and a turn that runs take it back; not the idle notice after an
+  interrupted turn, nor a subagent's request once the turn is over. Set by
+  `DaemonState::seen_by_user` (`daemon/seen.rs`: `AgentUpdated`, `agent.seen`
+  in the log) for a viewer (attached, or `WatchScreen.viewing`): as it comes,
+  at each hook, and every second (`see_viewed`: a turn that ended without
+  one); and for `Request::Seen` from no agent (`handle_seen`): `tam result`,
+  `tam msg --wait` answered by a response, the dashboard's pane. `tam wait
+  --json` sends it for agents only (a script's reader saw nothing). It counts
+  while busy in the background too: then no notification once its time is up.
+  Clients: `TaskStatus::Seen` (reads `ready`, mark `◇`, below `Busy`, not
+  `needs_attention`), `seen` in `ps --json`. The dashboard
+  (`tui/seen.rs`): `App::result_shown`, asked at each turn of the loop, tells
+  once that the pane showed such an agent's screen for `LOOKED_AT` (3 s) in
+  `Mode::Normal`, no filter being typed, with the terminal's focus
+  (`focus_reports`: `?1004`, off while attached; a terminal that reports
+  nothing has it). The selected entry keeps its place when its result is seen,
+  until the selection leaves it and its shells (`App::hold_place`, in
+  `sync_focus`; `Looking::place`): a row never goes from under who reads it.
 - **Daemon owns the ledger** — append-only JSONL at
   `$XDG_DATA_HOME/tam/ledger.jsonl`, else `~/.local/share/tam/ledger.jsonl`, on
   macOS too (`tam-daemon/src/ledger.rs`: `default_path`, from
@@ -251,7 +291,15 @@ adopt). `tam-cli` depends on all three.
   forwards the hook's JSON input to the daemon (`$TAM_SOCKET`, never starting
   one); `ClaudeProvider::handle_hook` maps it to a state and per-agent
   `AgentDetail`. A working Claude agent silent for 10s falls back to ready
-  (interrupted turns fire no hook).
+  (interrupted turns fire no hook). Its subagents run the same hooks, with
+  their id (`agent_id`), beside it (by default Claude starts them in the
+  background): once its turn is over (`HookData::turn_over`: `Stop`,
+  `StopFailure`, the idle notice) their tools start no other
+  (`HookData::at_rest`), and a request (`HookData::asked_by`: who asked) is
+  over when who asked goes on, never with another's tool call. A subagent's
+  outlives the agent's turns: over at its next tool or `SubagentStop` (a no),
+  or, stopped (no hook says so), at the prompt that names it (its
+  `<task-notification>`), else the first `Stop` that no longer lists it.
 - **pi** — the same daemon, one provider down. pi has no hooks: tam writes
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
@@ -388,15 +436,24 @@ adopt). `tam-cli` depends on all three.
   agent's turn, never shown again: two agents waiting on each other each
   get a reply). Loop guard: hop count (at most 6, reset when the user prompts the
   agent) and 20 messages per 10 minutes per agent.
+  Who a prompt comes from is `inbox::prompt_origin`: tam's delivery, the
+  agent's own work coming back (`<task-notification>`, a background
+  subagent's `<agent-message …>`, a wake-up it scheduled), or the user.
+  Claude submits a wake-up's prompt with nothing to tell it from the same
+  text typed: it is matched against the `session_crons` of the last `Stop`
+  (`HookData::scheduled`), so one Claude rewrites as it fires (a `/loop`
+  sentinel) passes for the user's.
 - **Answering requests from a client (#33)** — `tam-daemon/src/answer.rs`.
   Claude's `PermissionRequest` hook is `tam hook-notify` like the others,
   with a 24h timeout (`CLAUDE_PERMISSION_TIMEOUT`): after its `HookEvent` it
   sends `WaitAnswer` on the same connection (handled like `WaitInbox`:
   `handle_wait_answer`) and waits. Claude shows its own dialog meanwhile and
   takes the first answer. Only a request the provider took as pending is
-  held. The daemon keeps it (`answer::Asks`: one per agent, a random
-  `ask-xxxxxxxx` id) and shows it as `AgentDetail::ask`: the tool's whole
-  input as text, the plan, or the questions with their options (16k chars
+  held, and none of a subagent's (`agent_id`): Claude (2.1.358) shows the
+  dialog of a background one only once the hook is done. The daemon keeps it
+  (`answer::Asks`: one per agent, a random `ask-xxxxxxxx` id) and shows it as
+  `AgentDetail::ask`: the tool's whole input as text, the plan, or the
+  questions with their options (16k chars
   at most, `cut`). `Answer { agent, ask, answer }` is taken only for that id
   while its hook is connected; the decision is built from the hook's own
   payload (`answer::decision`), written to that connection only (an answer
@@ -412,23 +469,26 @@ adopt). `tam-cli` depends on all three.
   yes to in the terminal (the hook runs until the tool ends), stopping the
   turn. A late deny without it is ignored. A request `cut` cannot be
   allowed (what was not shown). An answered agent is `working`
-  (`Agent::answered`). A request ends without an answer
+  (`Agent::answered`, `DaemonState::request_answered`), also by a no in the
+  terminal, of which only the hook's end tells (Claude kills it; before its
+  timeout: `answer::timed_out`). A request ends without an answer
   (the hook is told `Ok` and prints nothing: the dialog stays, nothing
-  approved) when its connection closes (no in the terminal: Claude kills the
-  hook; the timeout), its tool runs (`PostToolUse`/`PostToolUseFailure` of
-  the same tool whose input agrees on the fields both have: Claude adds a
-  question's answers and annotations, drops a plan's text; yes in the
-  terminal leaves the hook running), a newer `PermissionRequest` or a turn
+  approved) when its connection closes (that no; the timeout), its tool runs
+  (`PostToolUse`/`PostToolUseFailure` of the same tool whose input agrees on
+  the fields both have: Claude adds a question's answers and annotations,
+  drops a plan's text; yes in the terminal leaves the hook running), a newer
+  `PermissionRequest` or a turn
   ending or starting comes
   (`Asks::ended_by`, `handle_answer_hook`), or the agent exits (its hooks
   outlive it). MCP elicitation has nothing to
-  answer from a client: attach, or `tam msg`. No CLI command answers (an
-  approval path agents could call is #29's). The dashboard's dialog
+  answer from a client: attach, or `tam msg`. The CLI answers questions
+  only (`tam ask`, see Questions from the command line: an approval path
+  agents could call is #29's). The dashboard's dialog
   (`tui/answer.rs`, `Mode::Answer`) has no key since #98: the agent's own
   dialog is answered, in the pane. `a` goes there (#115,
   `App::next_request`): the agent `blocked` or on a `question` for the
-  longest (`App::requests`: every task and chat, the filter emptied if it
-  hides it) is selected, its member focused, and its pane has the keyboard
+  longest (`App::requests`: every task and chat but the snoozed ones, the
+  filter emptied if it hides it) is selected, its member focused, and its pane has the keyboard
   at the live screen. Pressed again on the one it went to last, still
   waiting (`request_shown`), it goes on to the next. Never on by itself once
   answered: keys still coming would answer another agent's. The dialog is
@@ -461,6 +521,110 @@ adopt). `tam-cli` depends on all three.
   so no existing name changes meaning (reply hints use labels). Printed
   addresses are checked: `Ledger::address` (and `tam peers`) give the short
   name only when it resolves to that member from the reader, else the label.
+- **Who started a member (#104)** — `CreateMembers.from` (`Client::from`:
+  `client::caller`, `$TAM_AGENT_ID`; none from the dashboard,
+  `Client::for_the_user`) is resolved as `SendMessage`'s
+  sender and recorded per member (`MemberAdded.by`, `MemberInfo::by`: a
+  member's or chat's id, which stays after it is gone). `Ledger::starter`
+  (while it is there) and `Ledger::started` read it. The start note tells
+  both sides: a member who started it and how to reach them, any agent the
+  members it started that are left; a chat's (`peers::chat_note`) that it
+  is a chat, and that tam tells it how what it starts goes (`REPORTS`, said to
+  a member once it started some; `tam new` says it to the agent that runs it).
+  `tam peers` says who started the caller; `by` in `ps --json` and `peers
+  --json`.
+- **Reports to the starter (#104, #114)** — `tam-daemon/src/daemon/reports.rs`,
+  a child module of `daemon.rs` as `snooze.rs`: what the starter of a member is
+  told of its agent, as a message from the member (`MessageInfo::report`:
+  `ReportKind`, `MessageSent.report`; printed `from tam`, no reply line). A turn
+  that ended (`Stop`: its last message, `MAX_QUOTE` characters at most, else a
+  `tam result` command; one line when it wrote to its starter in that turn) or
+  failed (`StopFailure`); a question (`snooze::Need::Question`, decided in the
+  hook, with its options and the command that answers it:
+  `answer::{questions_text, command}`), once nobody views the agent; the agent
+  gone, exited, stopped or dropped, with its work unfinished (`agent_gone`'s
+  `Gone`; `farewells`, taken before the ledger forgets a dropped member, sent
+  after). Never a guessed `ready`, a permission, pi's trust question, nor a
+  shutdown. State in memory (`DaemonState::reports`, by member): `Due`, one at
+  most, sent by the monitor (`send_reports`, every second) `SETTLE` (2 s,
+  `Daemon::report_after` in tests) after the hook when `Agent::is_done` (its
+  hooks' word, not busy in the background), so of several turns in a row the
+  last; `Asked`. Told: every turn but those whose prompt is the user's
+  (`by_user`, from `handle_inbox_hook`) unless the starter is owed a result
+  (`owed`; after a restart `Ledger::owes_result`: no `finished` report since it
+  last wrote to the member). `Kill`, `DropTask`, `RunAgent`, `WaitAgents` and
+  `Seen` have `from`: the starter is not told what it did itself; a wait of its
+  holds the report of each member that is where it wants it, others or not, for
+  30 × `SETTLE` after its last look (`report_waited`; the wait of a client that
+  hung up is over: `hung_up`), and `Seen` (sent by `tam result`, `tam wait
+  --json`, `tam msg --wait` on a response, once printed) ends it, unless the
+  agent is busy. A prompt an agent starts another on (`RunAgent.from`,
+  `Agent::awaits_given_prompt`) is not the user's: no wake of a snooze, no chat
+  turn, the hop chain goes on. Loop guard: a report has the hop of the turn it
+  tells (`Inbox::report_hop`), so a round trip is one hop; it counts in the rate
+  limit; over either it stays due (`report.held` in the log; past the hops
+  already at its start, `Running.held` has `tam new` tell the starter to wait
+  itself). The user's prompt resets the chains of an agent and of all it started
+  (`reset_chains`). A report nobody got yet is taken back
+  (`Ledger::withdraw_message`: `MessageWithdrawn`, the message leaves the folded
+  state) by a newer one (`replaced_by`), by `Seen`, or once its question is over
+  (`question_over`); not one handed to an inbox hook.
+- **Questions from the command line (#114)** — `tam ask` (`tam-cli/src/ask.rs`:
+  `list`, the default, `read`, `answer`), over the same `Answer`: questions
+  only, whoever runs it, never a permission nor a plan. A name is an open
+  question's id first (`ask-…`: the answer reaches that one or none), else a
+  member or chat (`resolve_target`: what its agent asks now). Listed: every
+  agent in `question`, one with no `ask` (a pi dialog, an MCP elicitation)
+  without an id, to read, not to answer. What is typed (`given`, `one`): an
+  argument per question; an option's text in any case, or its number,
+  several at commas where the question takes several, else one's own words; a
+  number that names no option is refused. `answer::numbered` (no label starts
+  with a digit) says whether options go by number, for that parser and for the
+  text `tam ask read` and the starter's report print. `Answer.from`
+  (`Client::from`) makes the answer an agent's: `daemon/ask.rs` takes it from
+  the asker's starter alone (`Ledger::starter_id`; a `from` that names nobody
+  is refused), for questions alone, not while the asker is viewed, within the
+  loop guard and the rate limit (`agent_sends`, shared with `send_message`; the
+  asker gets the hop). It is not the user's word (`user_answered` is: a snooze
+  ends, a chat has a turn); the starter is owed that turn's result
+  (`agent_wrote`); the asker is told whose answer it got
+  (`peers::answered_by`) at the `PostToolUse` of that `AskUserQuestion`,
+  unless its `tool_input.answers` are not those sent: the user's came first.
+  Until then it is in memory (`DaemonState::answered`), forgotten when a turn
+  starts or ends or the agent exits. The report of a question waits for the
+  hook that takes the answer, which comes just after the one that tells of it
+  (`Asked::since`, `SETTLE` at most). `tam msg` says what its recipient waits
+  on first (`waits_first`).
+- **Turns (#114)** — `tam diff NAME --turn [N]` (`tam-cli/src/diff.rs`): what
+  an agent changed in a turn, as `git diff` from the snapshot of its worktree
+  at the prompt that started it to the next turn's that has one, else to one
+  taken now in a temporary directory. `tam_worktree::snapshot`: `take` runs
+  `git add --all` on a copy of the index (its mtime kept: git's racy check)
+  then `write-tree`, a line standing for a new file over 5 MB, within `Limits`
+  (each git killed once the time is up). Nothing is written in the repository:
+  the objects it lacks go to the snapshot's own directory
+  (`GIT_OBJECT_DIRECTORY`, the repository's as alternates), so there is no ref,
+  nothing for `push --mirror`, drop or gc to see. Known limit: what a snapshot
+  borrows is git's to prune (a file staged, then changed again, after two
+  weeks). The store is `tam-daemon/src/turns.rs` (`Turns`): `turns/<member
+  id>/<number>/` next to the ledger (`turn.json`, `objects/`; 0700), taken in
+  `.taking-*` then renamed under the state lock; `[turns] keep` read at each
+  prompt (10; `0`/`false`, or a config that cannot be read: none;
+  `Daemon::keep_turns` in tests). `daemon/turns.rs`: a turn starts at a
+  `UserPromptSubmit` somebody gave (`by_user` is `Some`: not its own work
+  coming back) a member's agent (a chat shares its checkout) that is at its
+  prompt (`Agent::is_at_prompt`, asked before the hook changes it: what comes
+  as it works is of the turn that runs, as is a prompt typed within 10 s of an
+  Esc, which fires no hook). Numbered under the lock in `handle_inbox_hook`,
+  taken off it, in the agent's environment (`HookEvent.env`, sent with a prompt
+  by `tam hook-notify`: `repos::git_env`, as `CreateMembers`), the hook's reply
+  waiting for it (`turns::HOLD`, 1 s at most) so that the agent changes nothing
+  before; a later one says so in its `note`, one that failed is kept with why
+  (`--turn` never shows an older turn as the last). `ListTurns` lists them. A
+  drop removes its members' (`Turns::forget`), the daemon's start those of
+  members gone (`Turns::sweep`); merge and split change nothing. While git and
+  its pager run, Ctrl-C and SIGHUP are theirs (`activity::leave_interrupts`):
+  `tam diff` then removes its copy.
 - **Testing hooks by hand** — run the dev daemon with temp `XDG_RUNTIME_DIR`
   (short path: Unix socket limit), `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and
   `TAM_AGENT_ID`/`TAM_SOCKET` unset. From inside a Claude session also unset the
@@ -659,8 +823,8 @@ adopt). `tam-cli` depends on all three.
   documents are view structs in `schema.rs`, never wire types: `schema_version` 1,
   every key present (`null`), documented in `docs/scripting.md`; a key removed
   or retyped bumps the version, `ps --json` keeps its pre-version keys. `tam wait`
-  is `WaitAgents` (a `dispatch` arm like `WaitReply`: events plus a 1s recheck,
-  gives up on `exit`/`error` not waited for; `MemberState::satisfies`: `ready`
+  is `WaitAgents` (events plus a 1s recheck, until its client hangs up; gives
+  up on `exit`/`error` not waited for; `MemberState::satisfies`: `ready`
   takes `idle`); `tam result` is `GetOutcomes`. A task name means all its members
   there. `MemberOutcome.response` is the Stop hook's `last_assistant_message` in
   full (`HookData::response`, up to 100k chars, cleared at `UserPromptSubmit`;
@@ -768,8 +932,9 @@ adopt). `tam-cli` depends on all three.
   member (`▸` marks `App::focused_member`); such a task's own row has
   its name only, no status (an agent's, so a member's). Below a member (or
   a task of one), a row per shell in its worktree (see Shells in the
-  dashboard). Task, chat and shell
-  rows are selected: `App::selected` indexes `App::visible_entries` (an
+  dashboard). Last, in either order, the snoozed ones' (`Row::Snoozed`: see
+  Snoozes). Task, chat and shell
+  rows, and that one, are selected: `App::selected` indexes `App::visible_entries` (an
   `app::Entry` each), found again after a change by `app::Pick` (a chat's
   or shell's id, a task's name: never a label); `App::table_offset` keeps the
   scroll between draws so the selected task's member and shell rows (and its group's
@@ -841,7 +1006,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v` and `x` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x` and `z` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it but the agents' hooks and
   inbox, run before it), the key runs the
@@ -1094,12 +1259,12 @@ adopt). `tam-cli` depends on all three.
   unique among chats, trimmed, never id-shaped). Events `ChatCreated`,
   `ChatUpdated`, `ChatClosed`. `ChatInfo::label()`: the name, else the
   title, else the id (only the name and the id resolve). Last turn (#65):
-  `ChatTurn` at a `UserPromptSubmit` the user typed, neither a tam message being delivered
-  nor a `<task-notification>` (`handle_inbox_hook`), `ChatInfo::last_turn_at`.
+  `ChatTurn` at a `UserPromptSubmit` the user typed (`handle_inbox_hook`,
+  `inbox::prompt_origin`), `ChatInfo::last_turn_at`.
   What does not apply: worktree creation, reconciliation and health, repair,
   adopt, drop, brief and task directory, `TaskAccess` (`member_access` is
-  members only), merge and split, the start note (`session_note` is members
-  only). Answers, screen, keys, attach and the inbox go by agent id:
+  members only), merge and split. Its start note is its own
+  (`peers::chat_note`). Answers, screen, keys, attach and the inbox go by agent id:
   unchanged. Messages: `SendMessage.to` takes a chat's id or name after every
   other kind of target (`Ledger::resolve_recipient`: a target naming a task
   never reaches a chat); messages label a chat by its id (`message_label`:
@@ -1208,8 +1373,8 @@ adopt). `tam-cli` depends on all three.
   `true` 3; a config or value that cannot be read: off, warned in the
   daemon's log, so a typo never starts closing chats). Elapsed time from
   the latest of its creation (also for one made from an existing session),
-  its last `ChatTurn` and its last un-keep (`ChatRecord::unkept_at`, from
-  the `ChatKept` compaction keeps). A `ChatTurn` is also recorded when the
+  its last `ChatTurn`, its last un-keep (`ChatRecord::unkept_at`, from
+  the `ChatKept` compaction keeps) and its last wake from a snooze. A `ChatTurn` is also recorded when the
   user answers what a chat's agent waited on (`DaemonState::user_answered`:
   a hook takes it out of `blocked`/`question`, or `Answer`): only the user
   ends that. A kept chat is exempt; starting its agent is no turn.
@@ -1218,14 +1383,63 @@ adopt). `tam-cli` depends on all three.
   (60s; `Daemon::autoclean_every` in tests), reading the config again each
   time (`autoclean::Source`; `Daemon::close_chats_after` gives the limit
   instead, for tests). In one hold of the lock it closes the chats past
-  `closes_at` whose agent is not running, or is `ready`/`idle`/`error` with
-  no viewer (attached, or typing in a pane: `autoclean::may_close`), through
+  `closes_at` whose agent is not running, or is `ready`/`idle`/`error`, not
+  busy in the background, with no viewer (attached, or typing in a pane:
+  `autoclean::may_close`), through
   `DaemonState::close_chat` as `CloseChat` does (`AgentExited`, `ChatClosed`,
   the agent killed outside the lock); only the log says it was autoclean.
   Clients get `ChatInfo::closes_at` (from when it is closed, once at the
   prompt; `None`: kept or off), computed in `State::chat_info` from the
   limit the daemon gives the ledger (`Ledger::set_chat_limit`, in memory; a
   change pushes `ChatUpdated` for every chat): #67's last day and time left.
+- **Snoozes (#114)** — a task or a chat out of the list for a time, a whole
+  one, never one member: `TaskInfo::snooze`/`ChatInfo::snooze` (`Snooze { at,
+  until }`, `None` awake). Ledger events `TaskSnoozed`/`TaskWoken` and
+  `ChatSnoozed`/`ChatWoken`, by `ledger::Entry` (a task's name or a chat's id;
+  `Ledger::{snooze, wake, snoozed, snoozes_over}`), the latest snooze kept, a
+  task's wake keeping nothing, a chat's its time (`woken_at`). Requests
+  `Snooze { target, until }` and `Wake` (`daemon/snooze.rs`, a child module of
+  `daemon.rs`, as what #114 adds): a task's name, a chat's id or name, or the
+  member of a task of one; protocol 7. What ends one is the daemon's
+  (`DaemonState::wake`, which pushes `TaskUpdated`/`ChatUpdated`): its time
+  (`wake_due`, every second, and at start before `clean_chats`), what an
+  agent newly needs the user for (`snooze::newly_needs`, told from the hook in
+  `handle_hook_event`, never from the states the monitor samples: two
+  questions within a second are two, and one Claude reports twice, by
+  `PreToolUse` then `PermissionRequest`, is one), a crash (an exit by itself
+  with a code other than 0: `reap_exited`), a prompt or an answer the user
+  types. Not a turn that ends, a message, someone looking. No notification
+  about a snoozed one's agents (the wake comes before the monitor's look, so
+  what woke it does notify; its time being up notifies of nothing). A member
+  joining wakes the task; a merge keeps the target snoozed only if every
+  task merged was, until the earliest end; a task split off is awake.
+  Autoclean leaves a snoozed chat (`closes_at` `None`), whose time starts
+  again when it wakes. CLI (`tam-cli/src/snooze.rs`): `tam snooze NAME
+  [WHEN...]`, `tam wake NAME`; WHEN is `when.rs`'s, a pure function of the
+  text, the time now and the zone's offset (`when::Clock`: tests give both;
+  `tam_daemon::clock` has the calendar, no date library), days starting at
+  9:00. One that names no time to come is a usage error (`snooze::check`,
+  run on what clap parsed: exit 2). `tam ps` (`ps::text`, all its tables)
+  lists the snoozed ones last, in a table with WAKES for RUNS; `ps --json`
+  leaves them in place, with a `snooze` key.
+  Dashboard: `App::visible_entries` leaves them out of the list (`Entry::
+  snooze`), then adds one entry, the last in either order, for them all
+  (`Entry::Snoozed`, `Pick::Snoozed`, `Row::Snoozed`: how many, when the next
+  wakes), followed by them (`App::snoozed_entries`: the next to wake first,
+  no groups, a task's members and shells below it) when `snoozed_open` or the
+  filter is not empty (`snoozed_shown`). That entry has no `App::focused`: the
+  keys on a task or agent do nothing there, `enter`, `h`/`l` and a click fold
+  and unfold it, the pane lists them (`tui/snooze.rs`, `pane`). Their rows
+  are dim but for the characters the filter matched (`table::dimmed`), with
+  `until …` after the name; neither the header's counts nor "need you" nor
+  the spinner nor `a` takes them, and git is not asked about those folded away
+  (`branch_due`). `z` (`snooze_or_wake`): awake, `Mode::Snooze`
+  (`SnoozeDialog`: `choices` are 3 hours, tomorrow, Monday, no end, as what
+  is typed matches them, before them the time typed when `when::parse` takes
+  it), then `Action::Snooze`; snoozed, `Action::Wake`. Snoozed from here, the
+  selection goes to the entry now in its place (`take_snoozed`), not along
+  with it. `App::reveal` unfolds them for an entry that must show (a shell
+  opened there, the one selected when the filter is emptied).
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
   owns, in a task member's worktree, a repository's main checkout or any
   directory (`tam-daemon/src/shell.rs`, handlers at the end of
@@ -1354,7 +1568,7 @@ adopt). `tam-cli` depends on all three.
   `tracing` warnings and errors go in too (`WarningLayer`, installed by
   `tam daemon`: a started daemon's stderr is null). Daemon kinds:
   `request` (non-quiet, or slow ≥ `SLOW`), `conn.stats`, `attach`,
-  `*.steps` (`Phases`), `agent.spawn`/`state`/`exit` (`Agent::run_summary`:
+  `*.steps` (`Phases`), `agent.spawn`/`state`/`done`/`exit` (`Agent::run_summary`:
   states' times, hook counts), `ask.open`/`end`, `message.*`,
   `member.health`, `reconcile.slow`, `chat.autoclean`, `shell.exit`.
   Clients: `cli`, `cli.usage`, `daemon.autostart`, `tui.*`. The dashboard
@@ -1424,7 +1638,7 @@ cargo test
   it was, messages with a member) and `chat_claude.rs` (one test, a fake
   `claude` on the `PATH` sent with `RunAgent`, `CLAUDE_CONFIG_DIR` set:
   resume from a session of its repository, its title from the transcript
-  its hooks report, no start note or task access,
+  its hooks report, its start note and no task access,
   which prompts are turns, inbox delivery, an answer, a restart, close
   keeping the transcript and making the chat again) and `chat_history.rs`
   (one test, `CLAUDE_CONFIG_DIR` set, session files written by hand: the
@@ -1464,6 +1678,68 @@ cargo test
   (`a_viewer_that_missed_output…`: one that reads nothing while the agent
   draws once, then floods), `terminal.rs` (`redraw`: what the viewer was left
   in undone, its scrollback and the status bar kept).
+- `tests/common/mod.rs` in the daemon: what the tests of #114 share (`World`:
+  a daemon with its own files, tasks and chats on a fake `claude`, the hooks
+  played by `Conn`, the notifications sent). It sets the process environment
+  once per binary, so those files may hold several tests.
+- Who started a member: `ledger.rs` (kept across compaction, a split, its
+  starter gone), `peers.rs` (the notes), the daemon's and the CLI's
+  `starter.rs` (`tam new` from a chat's agent and from a member's).
+- Reports to the starter: `daemon/reports.rs` (what they say), `ledger.rs` (one
+  taken back, what is owed), the daemon's `reports.rs` (`World`, fake
+  `claude`s: a turn told once it is over and its background work too, the
+  user's turns, a failure, an exit, a stop and a drop by whom, questions a
+  second apart, viewed or answered, what the starter read itself, a wait for
+  several, then stopped, the hops and the rate limit, a prompt given by an
+  agent), the CLI's `reports.rs` (the real `tam` as the starter's agent: `new`,
+  also past the hops, `result`, `msg --wait`, `stop`, `drop`).
+- Work in the background: `background.rs` (what a `Stop` says, for how long
+  each thing holds), `provider.rs` (a subagent's tools after the turn, whose
+  request is pending and until when), the daemon's `tests/background.rs` (a
+  wait, the notification and a chat's autoclean held, then the time up; a
+  server left on holding no later turn; a subagent's permission across the
+  turns of its agent); the CLI's `background.rs` (in words) and
+  `tests/background.rs` (`ps`, `wait`, `result`, `peers`), `ui.rs` (its
+  row, its note, the pane's border, the count).
+- Results seen: the daemon's `tests/seen.rs` (shown to the user or to an
+  agent, another response, a viewer before, during and after the turn's end,
+  the idle notice, a failure, the notification of background work read
+  meanwhile), the CLI's `tests/seen.rs` (`result`, `wait`, `msg --wait`, by
+  whom; `ps`), `mod.rs` (`result_shown` and what starts its time again, the
+  place kept in either order), `ui.rs` (its row, the count, two members). That
+  the terminal's focus counts: by hand.
+- Questions from the command line: `answer.rs` (options by number or not, the
+  text, the command, an answer to another question), the CLI's `ask.rs` (what a
+  typed answer means), the daemon's `tests/ask.rs` (the starter answers: its
+  report, the decision, the note once, the hop, the result it is owed; who and
+  what is refused, a permission and a plan always; the user's answer stays
+  theirs; what `tam msg` says), the CLI's `tests/ask.rs` (list, read and answer
+  as text and JSON, by whom, exit statuses). That a real Claude shows the
+  note, and gives `tool_input.answers` as sent: by hand in the sandbox.
+- Turns: `snapshot.rs` (real repositories: what a tree has and has not, an
+  edit within the second of the index, conflicts, links, large files, the
+  limits, the repository's files compared before and after), the daemon's
+  `turns.rs` (the config, the last ones kept, one late or without a snapshot,
+  what a daemon left) and `tests/turns.rs` (which prompts start one, what each
+  compares with, a `drop -b` still refused, a drop, a merge, a restart), the
+  CLI's `tests/diff.rs` (the patch, a filter only on the agent's `PATH`, paths
+  from the current directory, exit statuses, refusals, SIGINT and SIGHUP while
+  git runs). The pager on a
+  terminal: by hand.
+- Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
+  autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
+  `snooze.rs` (what ends one and what does not, no notification meanwhile,
+  its time up, also while the daemon is down, refusals); the CLI's `when.rs`
+  (what a text means at a given time and zone, a clock change), `ps.rs` and
+  `tests/snooze.rs` (the commands, their JSON and exit statuses). The
+  dashboard's: `tui/snooze.rs` (the choices as one types, the keys, what the
+  pane lists), `ui.rs` on `snoozed_dashboard()` (one row in either order, the
+  rows below it and their colour, the counts, the filter, the pane, the
+  footer and help, `z` taken, every mode), `mod.rs` on `shell_app()` (`z` on
+  each kind of row, the dialog typed, pasted and clicked in, folding, the
+  selection as one leaves or comes back, git left alone, `reveal`), `log.rs`
+  (the time typed counted, never named). The CLI's
+  tests of #114 share `tests/common` too: the real `tam`, one test per file.
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

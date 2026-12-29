@@ -41,6 +41,7 @@ async fn drop_it(sock: &Path, name: &str, force: bool) -> Response {
         name: name.into(),
         force,
         delete_branch: false,
+        from: None,
     };
     request(sock, &drop).await
 }
@@ -129,6 +130,7 @@ async fn a_drop_refuses_to_lose_what_git_status_hides() {
             source: None,
             join: false,
             env: Default::default(),
+            from: None,
         };
         let resp = request(&sock, &create).await;
         assert!(matches!(resp, Response::Task { .. }), "{resp:?}");

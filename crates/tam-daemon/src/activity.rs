@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 use tam_proto::{AskAnswer, Request, Response, SessionChoice, ShellPlace};
 
+use crate::clock::{civil, days_from_civil, local_offset};
+
 /// How many days of files are kept by default (`[log] keep_days`).
 pub const KEEP_DAYS: u32 = 30;
 
@@ -273,45 +275,6 @@ impl Stamp {
     }
 }
 
-/// Seconds east of UTC of the local time zone at `secs` (Unix time).
-fn local_offset(secs: i64) -> i64 {
-    let time = secs as libc::time_t;
-    // SAFETY: localtime_r writes the zeroed `tm` it is given, nothing else.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&time, &mut tm).is_null() {
-            0
-        } else {
-            tm.tm_gmtoff as i64
-        }
-    }
-}
-
-/// The date of day `days` since 1970-01-01 (Howard Hinnant's algorithm).
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
-}
-
-/// Days since 1970-01-01 of a date (the inverse of [`civil`]).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(m);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// The day of a file of the log (`2026-11-28.jsonl`), in days since
 /// 1970-01-01; `None` for any other file.
 fn file_day(name: &str) -> Option<i64> {
@@ -477,7 +440,7 @@ pub fn describe(request: &Request) -> Described {
             }),
         ),
         Request::List => ("list", true, json!({})),
-        Request::Kill { id } => ("kill", false, json!({ "id": id })),
+        Request::Kill { id, from } => ("kill", false, json!({ "id": id, "from": from })),
         Request::Attach { id, cols, rows } => (
             "attach",
             false,
@@ -497,6 +460,7 @@ pub fn describe(request: &Request) -> Described {
             agent_id,
             event,
             payload,
+            env: _,
         } => (
             "hook_event",
             true,
@@ -522,10 +486,16 @@ pub fn describe(request: &Request) -> Described {
             name,
             force,
             delete_branch,
+            from,
         } => (
             "drop_task",
             false,
-            json!({ "target": name, "force": force, "delete_branch": delete_branch }),
+            json!({
+                "target": name,
+                "force": force,
+                "delete_branch": delete_branch,
+                "from": from,
+            }),
         ),
         Request::Subscribe => ("subscribe", true, json!({})),
         Request::RunAgent {
@@ -536,6 +506,7 @@ pub fn describe(request: &Request) -> Described {
             prompt,
             env: _,
             wrapper,
+            from,
         } => (
             "run_agent",
             false,
@@ -546,6 +517,7 @@ pub fn describe(request: &Request) -> Described {
                 "args": args.len(),
                 "prompt_len": prompt.as_ref().map(|p| p.chars().count()),
                 "wrapper": !wrapper.is_empty(),
+                "from": from,
             }),
         ),
         Request::Reconcile => ("reconcile", false, json!({})),
@@ -581,17 +553,29 @@ pub fn describe(request: &Request) -> Described {
             members,
             until,
             timeout_secs,
+            from,
         } => (
             "wait_agents",
             false,
-            json!({ "targets": members, "until": until, "timeout_s": timeout_secs, "wait": true }),
+            json!({
+                "targets": members,
+                "until": until,
+                "timeout_s": timeout_secs,
+                "from": from,
+                "wait": true,
+            }),
         ),
+        Request::Seen { responses, from } => {
+            let ids: Vec<&str> = responses.iter().map(|r| r.id.as_str()).collect();
+            ("seen", false, json!({ "ids": ids, "from": from }))
+        }
         Request::CreateMembers {
             task,
             members,
             source,
             join,
             env: _,
+            from,
         } => (
             "create_members",
             false,
@@ -600,8 +584,10 @@ pub fn describe(request: &Request) -> Described {
                 "repos": members.iter().map(|m| &m.repo_root).collect::<Vec<_>>(),
                 "source": source,
                 "join": join,
+                "from": from,
             }),
         ),
+        Request::ListTurns { member } => ("list_turns", true, json!({ "member": member })),
         Request::GetBrief { task } => ("get_brief", true, json!({ "task": task })),
         Request::SetBrief { task, brief } => (
             "set_brief",
@@ -621,10 +607,15 @@ pub fn describe(request: &Request) -> Described {
             false,
             json!({ "agent": agent_id, "tool": tool_name(Some(payload)) }),
         ),
-        Request::Answer { agent, ask, answer } => (
+        Request::Answer {
+            agent,
+            ask,
+            answer,
+            from,
+        } => (
             "answer",
             false,
-            json!({ "agent": agent, "ask": ask, "answer": answer_kind(answer) }),
+            json!({ "agent": agent, "ask": ask, "answer": answer_kind(answer), "from": from }),
         ),
         Request::CreateChat {
             dir,
@@ -675,6 +666,15 @@ pub fn describe(request: &Request) -> Described {
         Request::RenameShell { id, name } => {
             ("rename_shell", false, json!({ "id": id, "name": name }))
         }
+        Request::Snooze { target, until } => (
+            "snooze",
+            false,
+            json!({
+                "target": target,
+                "for_s": until.map(|at| at.saturating_sub(crate::ledger::now())),
+            }),
+        ),
+        Request::Wake { target } => ("wake", false, json!({ "target": target })),
     };
     let fields = match fields {
         Value::Object(map) => map,
@@ -734,6 +734,7 @@ pub fn reply(response: &Response) -> (&'static str, Option<String>) {
         Response::Messages { .. } => "messages",
         Response::HookContext { .. } => "hook_context",
         Response::Outcomes { .. } => "outcomes",
+        Response::Turns { .. } => "turns",
         Response::Brief { .. } => "brief",
         Response::Moved { .. } => "moved",
         Response::HookOutput { .. } => "hook_output",
@@ -869,18 +870,6 @@ mod tests {
     }
 
     #[test]
-    fn dates_round_trip() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(civil(days_from_civil(2026, 11, 28)), (2026, 11, 28));
-        assert_eq!(civil(days_from_civil(2024, 2, 29)), (2024, 2, 29));
-        assert_eq!(
-            days_from_civil(2000, 3, 1) - days_from_civil(2000, 2, 28),
-            2
-        );
-    }
-
-    #[test]
     fn readable_time_has_milliseconds_and_offset() {
         let stamp = Stamp {
             millis: days_from_civil(2026, 11, 28) * 86_400_000 + 3_723_045,
@@ -974,6 +963,7 @@ mod tests {
                 prompt: Some(secret.into()),
                 env: env.clone(),
                 wrapper: vec![secret.into()],
+                from: None,
             },
             Request::OpenShell {
                 on: ShellPlace::Member("t".into()),
@@ -984,6 +974,7 @@ mod tests {
                 agent_id: "m-1".into(),
                 event: "PreToolUse".into(),
                 payload: Some(json!({ "tool_name": "Bash", "tool_input": secret })),
+                env: BTreeMap::from([("SECRET_VAR".into(), secret.into())]),
             },
             Request::Answer {
                 agent: "m-1".into(),
@@ -991,6 +982,7 @@ mod tests {
                 answer: AskAnswer::Deny {
                     reason: Some(secret.into()),
                 },
+                from: None,
             },
             Request::SetBrief {
                 task: "t".into(),
@@ -1002,6 +994,7 @@ mod tests {
                 source: None,
                 join: false,
                 env: BTreeMap::from([("SECRET_VAR".into(), secret.into())]),
+                from: None,
             },
         ] {
             let described = describe(&request);
@@ -1012,6 +1005,7 @@ mod tests {
             agent_id: "m-1".into(),
             event: "PreToolUse".into(),
             payload: Some(json!({ "tool_name": "Bash" })),
+            env: BTreeMap::new(),
         });
         assert_eq!(hook.fields["tool"], "Bash");
         assert!(hook.quiet);

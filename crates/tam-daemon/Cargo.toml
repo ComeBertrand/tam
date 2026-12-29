@@ -16,6 +16,7 @@ tam-proto = { workspace = true }
 tam-worktree = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true }
 nix = { workspace = true }
 libc = { workspace = true }
@@ -24,6 +25,3 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 toml = { workspace = true }
 vt100 = { workspace = true }
-
-[dev-dependencies]
-tempfile = "3"

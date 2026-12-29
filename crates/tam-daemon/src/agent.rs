@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use tam_proto::{AgentInfo, AgentResponse, AgentState, Ask};
+use tam_proto::{AgentDetail, AgentInfo, AgentResponse, AgentState, Ask, Background, Pending};
 
+use crate::background;
 use crate::provider::{HookData, HookResult, Provider};
 pub use crate::pty::Launch;
 use crate::pty::Pty;
@@ -42,11 +43,20 @@ pub struct Agent {
     owner: Option<String>,
     /// What the agent's hooks reported (session, pending action, …).
     hook_data: HookData,
+    /// How long work in the background holds the end of its turn (see
+    /// [`background`]).
+    hold: Duration,
+    /// Whether it did when last looked at (`check_hold_over`).
+    held: bool,
     /// Other members' worktrees the agent was given read access to when
     /// it started (see `provider::TaskAccess`).
     readable: Vec<PathBuf>,
-    /// For the activity log: how long it was in each state, how many hooks
-    /// of each event it ran.
+    /// Another agent gave the prompt it was started with.
+    prompt_given: bool,
+    /// The user saw how its last turn ended (`AgentDetail::seen`).
+    seen: bool,
+    /// How long it was in each state, how many hooks of each event it ran
+    /// (for the activity log too).
     states: BTreeMap<String, Duration>,
     hooks: BTreeMap<String, u64>,
 }
@@ -82,7 +92,11 @@ impl Agent {
                 prompt_pending: prompt.is_some(),
                 ..HookData::default()
             },
+            hold: background::HOLD,
+            held: false,
             readable: Vec::new(),
+            prompt_given: false,
+            seen: false,
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
         })
@@ -115,9 +129,26 @@ impl Agent {
         self.owner = owner;
     }
 
+    /// Have work in the background hold the end of its turn for `hold`
+    /// instead of [`background::HOLD`].
+    pub fn set_hold(&mut self, hold: Duration) {
+        self.hold = hold;
+    }
+
     /// The task member or chat the agent runs for.
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    /// Say whether another agent gave the prompt this one was started with.
+    pub fn set_prompt_given(&mut self, given: bool) {
+        self.prompt_given = given;
+    }
+
+    /// Whether the next prompt its hooks report is the one another agent
+    /// started it with: not its user's.
+    pub fn awaits_given_prompt(&self) -> bool {
+        self.prompt_given && self.hook_data.prompt_pending
     }
 
     /// Record the other members' worktrees the agent can read.
@@ -187,7 +218,34 @@ impl Agent {
             self.context_percent = Some(percent);
         }
         *self.hooks.entry(event.to_string()).or_default() += 1;
+        // A turn just ended, or one goes on: its end is still to be seen.
+        let at_prompt = self.turn_is_over() || self.current_state() == AgentState::Ready;
+        if event == "Stop" || !at_prompt {
+            self.seen = false;
+        }
+        if self.viewers() > 0 {
+            self.see();
+        }
         Some(result)
+    }
+
+    /// How many clients view it: attached, typing into its pane, scrolling
+    /// it.
+    pub fn viewers(&self) -> usize {
+        self.pty.viewers().load(Ordering::Relaxed)
+    }
+
+    /// The user sees how its last turn ended. Returns for how long that had
+    /// waited for them; `None` when it is nothing new (they had seen it) or
+    /// there is nothing to see (it is not at the end of a turn).
+    pub fn see(&mut self) -> Option<Duration> {
+        if self.seen || self.current_state() != AgentState::Ready {
+            return None;
+        }
+        self.seen = true;
+        let ready = self.reported_state == AgentState::Ready;
+        let since = ready.then(|| self.reported_since.elapsed().ok()).flatten();
+        Some(since.unwrap_or_default())
     }
 
     /// The transcript the agent's hooks reported, if they reported one.
@@ -221,10 +279,67 @@ impl Agent {
             *self.states.entry(old.to_string()).or_default() += held;
             self.reported_state = current;
             self.reported_since = SystemTime::now();
+            // Without hooks, output is what starts a turn.
+            if current == AgentState::Working {
+                self.seen = false;
+            }
             Some((old, current, held))
         } else {
             None
         }
+    }
+
+    /// What still goes on now that the agent's turn is over.
+    fn background(&self) -> Option<Background> {
+        if !self.hook_data.turn_over {
+            return None;
+        }
+        self.hook_data
+            .after_turn
+            .shown(crate::ledger::now(), self.hold)
+    }
+
+    /// Whether the agent is ready only until the work it left in the
+    /// background gives it another turn (`AgentInfo::is_busy`).
+    pub fn is_busy(&self) -> bool {
+        self.current_state() == AgentState::Ready && self.background().is_some_and(|b| b.busy)
+    }
+
+    /// Whether the agent's turn is over, as its hooks say, whatever its
+    /// subagents do.
+    pub fn turn_is_over(&self) -> bool {
+        self.hook_data.turn_over
+    }
+
+    /// Whether a prompt that comes now starts a turn, none going on. One
+    /// the user interrupted fires no hook: the agent's silence ends it.
+    pub fn is_at_prompt(&self) -> bool {
+        let state = self.current_state();
+        self.turn_is_over()
+            || !self.hooks.contains_key("UserPromptSubmit")
+            || matches!(
+                state,
+                AgentState::Ready | AgentState::Idle | AgentState::Error
+            )
+    }
+
+    /// Whether the agent came to the end of its turn: it waits on nobody,
+    /// and nothing it left in the background holds that end.
+    pub fn is_done(&self) -> bool {
+        let state = self.current_state();
+        self.turn_is_over()
+            && matches!(state, AgentState::Ready | AgentState::Error)
+            && !self.is_busy()
+    }
+
+    /// Whether the end of the turn, held by work in the background when last
+    /// looked at, counts now: that work had its time and no turn started.
+    /// To be asked every second, after `check_state_change`.
+    pub fn check_hold_over(&mut self) -> bool {
+        let busy = self.is_busy();
+        let over = self.held && !busy && self.current_state() == AgentState::Ready;
+        self.held = busy;
+        over
     }
 
     /// Compute current state: ask the provider first (output heuristic),
@@ -251,6 +366,11 @@ impl Agent {
         } else {
             SystemTime::now()
         };
+        let detail = AgentDetail {
+            background: self.background(),
+            seen: self.seen && state == AgentState::Ready,
+            ..self.hook_data.detail.clone()
+        };
         AgentInfo {
             id: id.to_string(),
             provider: self.provider.name().to_string(),
@@ -258,10 +378,10 @@ impl Agent {
             state,
             pid: Some(self.pty.pid()),
             uptime_secs: self.pty.uptime().as_secs(),
-            viewers: self.pty.viewers().load(Ordering::Relaxed),
+            viewers: self.viewers(),
             context_percent: self.context_percent,
             task: None,
-            detail: Box::new(self.hook_data.detail.clone()),
+            detail: Box::new(detail),
             state_since: Some(
                 since
                     .duration_since(UNIX_EPOCH)
@@ -306,10 +426,26 @@ impl Agent {
         self.hook_data.response.as_ref()
     }
 
+    /// The prompts of the wake-ups the agent had scheduled when its last turn
+    /// ended (see `inbox::prompt_origin`).
+    pub fn scheduled_prompts(&self) -> &[String] {
+        &self.hook_data.scheduled
+    }
+
     /// Whether the agent's hooks report something it waits on (a
     /// permission, a question).
     pub fn is_pending(&self) -> bool {
-        self.hook_data.detail.pending.is_some()
+        self.pending().is_some()
+    }
+
+    /// What the agent waits on, as its hooks report it.
+    pub fn pending(&self) -> Option<&Pending> {
+        self.hook_data.detail.pending.as_ref()
+    }
+
+    /// The request a client can answer.
+    pub fn ask(&self) -> Option<&Ask> {
+        self.hook_data.detail.ask.as_ref()
     }
 
     /// Show `ask` to clients as the request they can answer (`None`: no
@@ -320,13 +456,14 @@ impl Agent {
         changed
     }
 
-    /// A client answered the request the agent waited on: it goes on
-    /// working (its next hook tells how). The answer counts as output, so
-    /// the silence fallback leaves it the usual time to show some.
+    /// The request the agent waited on is answered, by a client or by a no
+    /// in its terminal: it goes on working (its next hook tells how). The
+    /// answer counts as output, so the silence fallback leaves it the usual
+    /// time to show some.
     pub fn answered(&mut self) {
-        self.hook_data.detail.pending = None;
         self.hook_data.detail.ask = None;
-        self.set_state(AgentState::Working);
+        let state = self.hook_data.request_over();
+        self.set_state(state);
         self.pty.mark_output();
     }
 }

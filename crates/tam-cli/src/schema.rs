@@ -1,10 +1,10 @@
 //! The JSON documents tam prints for agents and scripts: `--json` of `ps`,
 //! `new`, `run`, `wait`, `result`, `merge`, `split`, of the chat commands
-//! (`chat`, `close`, `rename`, `keep`) and of `shell`, version
-//! [`SCHEMA_VERSION`]. Built from
-//! the daemon's types but kept apart from them, so that the wire protocol
-//! can change without changing them. Documented in `docs/scripting.md`:
-//! a change here is a change there.
+//! (`chat`, `close`, `rename`, `keep`), of `snooze`, `wake`, `ask` and
+//! `shell`, version [`SCHEMA_VERSION`]. Built from the daemon's types but
+//! kept apart from them, so that the wire protocol can change without
+//! changing them. Documented in `docs/scripting.md`: a change here is a
+//! change there.
 //!
 //! Every key is always present, `null` when it has no value.
 
@@ -12,11 +12,13 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use tam_proto::{
-    AgentError, AgentInfo, ChatInfo, DeniedTool, MemberHealth, MemberInfo, MemberOutcome, Pending,
-    RunInfo, ShellInfo, TaskInfo,
+    AgentError, AgentInfo, AskQuestion, Background, ChatInfo, DeniedTool, MemberHealth, MemberInfo,
+    MemberOutcome, Pending, RunInfo, ShellInfo, Snooze, TaskInfo,
 };
 
+use crate::ask::Asking;
 use crate::chat::Chat;
+use crate::client::{Listed, Target};
 use crate::task::{Member, Task};
 
 /// Version of the documents. Raised when one changes incompatibly (a key
@@ -60,6 +62,138 @@ pub enum Subject {
     Chat(String),
 }
 
+impl Subject {
+    pub fn of(target: &Target) -> Self {
+        match target {
+            Target::Member(task, _) => Self::Task(task.name.clone()),
+            Target::Chat(chat, _) => Self::Chat(chat.id.clone()),
+            Target::Shell(shell) => unreachable!("{} is a shell", shell.id),
+        }
+    }
+}
+
+/// How `tam` shows a member (`fix/api`) or a chat. A chat's is not always a
+/// name tam takes back.
+pub fn label(target: &Target) -> String {
+    match target {
+        Target::Member(task, member) => task.member_label(member),
+        Target::Chat(chat, _) => chat.label(),
+        Target::Shell(shell) => shell.label(),
+    }
+}
+
+/// `tam ask list --json`: the questions agents wait on, the oldest first.
+#[derive(Serialize)]
+pub struct Asks {
+    pub schema_version: u32,
+    pub asks: Vec<AskView>,
+}
+
+/// `tam ask read --json`: one of them.
+#[derive(Serialize)]
+pub struct AskDoc {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub ask: AskView,
+}
+
+/// The questions an agent asks its user together.
+#[derive(Serialize)]
+pub struct AskView {
+    /// Names it to `tam ask answer`; `null` when only the agent's terminal
+    /// takes the answer.
+    pub ask: Option<String>,
+    /// `task`, or `chat` for a chat's agent.
+    #[serde(flatten)]
+    pub of: Subject,
+    /// The member's id, or the chat's.
+    pub id: String,
+    pub label: String,
+    /// The member (or chat) whose agent started it, which may answer; `null`
+    /// when the user did.
+    pub by: Option<String>,
+    /// Unix timestamp (seconds) of when it asked.
+    pub since: Option<u64>,
+    pub questions: Vec<QuestionView>,
+}
+
+#[derive(Serialize)]
+pub struct QuestionView {
+    pub question: String,
+    /// A label of a word or two.
+    pub header: Option<String>,
+    pub multi_select: bool,
+    /// Empty when it takes an answer in one's own words only; also when `ask`
+    /// is `null`, whatever the agent's terminal offers.
+    pub options: Vec<OptionView>,
+}
+
+#[derive(Serialize)]
+pub struct OptionView {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+impl AskView {
+    pub fn new(asking: &Asking) -> Self {
+        let questions = match asking.questions() {
+            Some((_, questions)) => questions.iter().map(QuestionView::new).collect(),
+            None => vec![QuestionView {
+                question: asking.summary().to_string(),
+                header: None,
+                multi_select: false,
+                options: Vec::new(),
+            }],
+        };
+        Self {
+            ask: asking.questions().map(|(id, _)| id.to_string()),
+            of: Subject::of(&asking.of),
+            id: asking.agent.id.clone(),
+            label: label(&asking.of),
+            by: match &asking.of {
+                Target::Member(_, member) => member.by.clone(),
+                _ => None,
+            },
+            since: asking.agent.state_since,
+            questions,
+        }
+    }
+}
+
+impl QuestionView {
+    fn new(question: &AskQuestion) -> Self {
+        let options = question.options.iter().map(|o| OptionView {
+            label: o.label.clone(),
+            description: o.description.clone(),
+        });
+        Self {
+            question: question.question.clone(),
+            header: question.header.clone(),
+            multi_select: question.multi_select,
+            options: options.collect(),
+        }
+    }
+}
+
+/// `tam ask answer --json`: the answers, as the agent gets them.
+#[derive(Serialize)]
+pub struct AnswerDoc {
+    pub schema_version: u32,
+    pub ask: String,
+    /// `task`, or `chat` for a chat's agent.
+    #[serde(flatten)]
+    pub of: Subject,
+    pub id: String,
+    pub label: String,
+    pub answers: Vec<Answered>,
+}
+
+#[derive(Serialize)]
+pub struct Answered {
+    pub question: String,
+    pub answer: String,
+}
+
 /// A task in `tam ps --json`. The keys before `created_at` are those of
 /// `tam ps --json` before versions (a bare array of these).
 #[derive(Serialize)]
@@ -77,7 +211,52 @@ pub struct PsTask {
     /// Unix timestamp (seconds) of the latest task or run event.
     pub last_activity: Option<u64>,
     pub created_at: u64,
+    /// Out of the list for a time (`tam snooze`); `null` when awake.
+    pub snooze: Option<SnoozeView>,
     pub members: Vec<PsMember>,
+}
+
+#[derive(Serialize)]
+pub struct SnoozeView {
+    /// Unix timestamp (seconds) of when it was snoozed.
+    pub at: u64,
+    /// Unix timestamp (seconds) of its end; `null`: none, it lasts until
+    /// something new happens.
+    pub until: Option<u64>,
+}
+
+impl From<&Snooze> for SnoozeView {
+    fn from(snooze: &Snooze) -> Self {
+        Self {
+            at: snooze.at,
+            until: snooze.until,
+        }
+    }
+}
+
+/// `tam snooze --json` and `tam wake --json`: the task or chat, and its
+/// snooze now.
+#[derive(Serialize)]
+pub struct SnoozeDoc {
+    pub schema_version: u32,
+    /// `task`, or `chat` for a chat.
+    #[serde(flatten)]
+    pub of: Subject,
+    /// `null` when awake.
+    pub snooze: Option<SnoozeView>,
+}
+
+impl SnoozeDoc {
+    pub fn new(entry: &Listed) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            of: match entry {
+                Listed::Task(task) => Subject::Task(task.name.clone()),
+                Listed::Chat(chat) => Subject::Chat(chat.id.clone()),
+            },
+            snooze: entry.snooze().as_ref().map(SnoozeView::from),
+        }
+    }
 }
 
 /// A task member in `tam ps --json`. The keys before `label` are those of
@@ -118,7 +297,50 @@ pub struct PsMember {
     pub denied: Option<Denied>,
     /// The start of the agent's last response (`tam result` has all of it).
     pub last_message: Option<String>,
+    /// What still goes on after the agent's turn; `null` when nothing does, or
+    /// while a turn runs.
+    pub background: Option<BackgroundView>,
+    /// Whether the user saw how the agent's last turn ended, while `ready`;
+    /// `null` without an agent.
+    pub seen: Option<bool>,
+    /// The id of the member or chat whose agent started it (it may be gone
+    /// since); `null` when the user did.
+    pub by: Option<String>,
     pub last_run: Option<Run>,
+}
+
+/// What an agent left in the background when its turn ended (#114).
+#[derive(Serialize)]
+pub struct BackgroundView {
+    /// Whether it holds the end of the turn: the agent is `ready`, but not
+    /// done. For a time only, the daemon's to say (`tam_daemon::background`).
+    pub busy: bool,
+    pub work: Vec<WorkView>,
+}
+
+#[derive(Serialize)]
+pub struct WorkView {
+    /// As the agent names it (`shell`, `subagent`, `monitor`, …); `wakeup`
+    /// or `schedule` for a prompt it scheduled, once or again and again.
+    pub kind: String,
+    /// One line: what it is, else its command; the prompt scheduled.
+    pub summary: String,
+    /// Unix timestamp (seconds) at which a prompt comes next, if known.
+    pub at: Option<u64>,
+}
+
+impl From<&Background> for BackgroundView {
+    fn from(background: &Background) -> Self {
+        let work = background.work.iter().map(|w| WorkView {
+            kind: w.kind.clone(),
+            summary: w.summary.clone(),
+            at: w.at,
+        });
+        Self {
+            busy: background.busy,
+            work: work.collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -221,6 +443,9 @@ pub struct Outcome {
     pub response: Option<String>,
     /// Unix timestamp (seconds) of the end of that turn.
     pub response_at: Option<u64>,
+    /// What still goes on after that turn; `null` when nothing does, or while
+    /// a turn runs.
+    pub background: Option<BackgroundView>,
 }
 
 impl Ps {
@@ -256,6 +481,7 @@ impl Ps {
                     run_count: task.run_count,
                     last_activity: task.last_activity,
                     created_at,
+                    snooze: task.snooze.as_ref().map(SnoozeView::from),
                     members: task
                         .members
                         .iter()
@@ -314,6 +540,11 @@ impl PsMember {
             turn_error: detail.and_then(|d| d.error.as_ref()).map(TurnError::from),
             denied: detail.and_then(|d| d.denied.as_ref()).map(Denied::from),
             last_message: detail.and_then(|d| d.last_message.clone()),
+            background: detail
+                .and_then(|d| d.background.as_ref())
+                .map(BackgroundView::from),
+            seen: detail.map(|d| d.seen),
+            by: info.by.clone(),
             last_run: last_run.map(Run::from),
         }
     }
@@ -435,6 +666,7 @@ impl Outcome {
             turn_error: o.error.as_ref().map(TurnError::from),
             response: o.response.as_ref().map(|r| r.text.clone()),
             response_at: o.response.as_ref().map(|r| r.at),
+            background: o.background.as_ref().map(BackgroundView::from),
         }
     }
 }
@@ -505,9 +737,11 @@ pub struct PsChat {
     /// Kept: never closed for want of turns.
     pub keep: bool,
     /// Unix timestamp (seconds) from which autoclean closes it (once its
-    /// agent is not running, or at the prompt with nobody attached);
-    /// `null` when kept, or autoclean is off.
+    /// agent is not running, or done and at the prompt with nobody attached);
+    /// `null` when kept or snoozed, or autoclean is off.
     pub closes_at: Option<u64>,
+    /// Out of the list for a time (`tam snooze`); `null` when awake.
+    pub snooze: Option<SnoozeView>,
     pub created_at: u64,
     /// Unix timestamp (seconds) of the latest prompt the user gave its
     /// agent.
@@ -525,6 +759,8 @@ pub struct PsChat {
     pub turn_error: Option<TurnError>,
     pub denied: Option<Denied>,
     pub last_message: Option<String>,
+    pub background: Option<BackgroundView>,
+    pub seen: Option<bool>,
     pub last_run: Option<Run>,
 }
 
@@ -545,6 +781,7 @@ impl PsChat {
             status: chat.status().to_string(),
             keep: info.keep,
             closes_at: info.closes_at,
+            snooze: info.snooze.as_deref().map(SnoozeView::from),
             created_at: info.created_at,
             last_turn_at: info.last_turn_at,
             run_count: info.run_count,
@@ -562,6 +799,10 @@ impl PsChat {
             turn_error: detail.and_then(|d| d.error.as_ref()).map(TurnError::from),
             denied: detail.and_then(|d| d.denied.as_ref()).map(Denied::from),
             last_message: detail.and_then(|d| d.last_message.clone()),
+            background: detail
+                .and_then(|d| d.background.as_ref())
+                .map(BackgroundView::from),
+            seen: detail.map(|d| d.seen),
             last_run: runs.last().map(Run::from),
         }
     }

@@ -44,14 +44,16 @@ const KEPT_REPLIES: usize = 64;
 pub const REWAKE_SUMMARY: &str = "tam message";
 pub const REWAKE_PREFIX: &str = "[tam]";
 
-/// One message as the recipient sees it.
+/// One message as the recipient sees it. A report is tam's: its text says
+/// whom it is about, and what can be done.
 pub fn format_message(m: &MessageInfo) -> String {
-    let sender = match m.from {
-        Some(_) => m.from_label.as_str(),
-        None => "the user",
+    let sender = match (&m.from, m.report) {
+        (_, Some(_)) => "tam",
+        (Some(_), None) => m.from_label.as_str(),
+        (None, None) => "the user",
     };
     let mut out = format!("Message {} from {}:\n{}", m.id, sender, m.text.trim_end());
-    if m.from.is_some() {
+    if m.from.is_some() && m.report.is_none() {
         out.push_str(&format!(
             "\nTo reply, run: tam msg {} \"<reply>\"",
             m.from_label
@@ -107,10 +109,37 @@ pub fn is_delivery(text: &str) -> bool {
     })
 }
 
-/// Whether a prompt the agent got was typed by its user, as opposed to a
-/// background notification (a tam delivery, a finished background task…).
-pub fn is_user_prompt(prompt: &str) -> bool {
-    !prompt.trim_start().starts_with("<task-notification>")
+/// Where a prompt an agent's hooks report comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOrigin {
+    /// Messages tam handed the agent (see [`is_delivery`]).
+    Delivery,
+    /// The agent's own work coming back to it: a background command that
+    /// ended, a subagent's report, a wake-up it scheduled.
+    Agent,
+    /// Any other: one its user typed, or the one it was started with.
+    User,
+}
+
+/// How Claude's own prompts start: a background task that ended, and what a
+/// background subagent reports.
+const AGENT_PROMPTS: [&str; 2] = ["<task-notification>", "<agent-message "];
+
+/// Where `prompt` comes from. `scheduled` are the prompts of the wake-ups
+/// the agent had scheduled when its last turn ended: Claude submits one as
+/// it is, and nothing else tells it from the same text typed. (One Claude
+/// rewrites as it fires passes for typed.)
+pub fn prompt_origin(prompt: &str, scheduled: &[String]) -> PromptOrigin {
+    let text = prompt.trim();
+    if AGENT_PROMPTS.iter().any(|start| text.starts_with(start)) {
+        PromptOrigin::Agent
+    } else if is_delivery(text) {
+        PromptOrigin::Delivery
+    } else if scheduled.iter().any(|s| s.trim() == text) {
+        PromptOrigin::Agent
+    } else {
+        PromptOrigin::User
+    }
 }
 
 /// What an inbox hook waiter gets.
@@ -150,7 +179,8 @@ pub struct Inbox {
     /// Message ids delivered to each member's agent in its current turn:
     /// their reply is the turn's last response.
     this_turn: HashMap<String, Vec<String>>,
-    /// Highest hop delivered to each member since its user last prompted it.
+    /// Highest hop that reached each member since the user last prompted it,
+    /// the agent that started it, or one further up.
     chains: HashMap<String, (u32, Instant)>,
     /// When each member sent its recent messages.
     sent: HashMap<String, VecDeque<Instant>>,
@@ -249,6 +279,12 @@ impl Inbox {
         }
     }
 
+    /// Hop of a report about `member`: that of the turn it tells, no more, so
+    /// that an agent and what it started go through one hop a round trip.
+    pub fn report_hop(&self, member: &str) -> u32 {
+        (self.next_hop(member) - 1).max(1)
+    }
+
     /// A message with `hop` reached `member` (hop 0, from the user, resets
     /// its chain like a prompt the user types).
     pub fn record_hop(&mut self, member: &str, hop: u32) {
@@ -264,7 +300,8 @@ impl Inbox {
             .insert(member.to_string(), (current.max(hop), Instant::now()));
     }
 
-    /// The member's user prompted it: its exchanges start over.
+    /// The user prompted the member, the agent that started it, or one
+    /// further up: its exchanges start over.
     pub fn reset_chain(&mut self, member: &str) {
         self.chains.remove(member);
     }
@@ -349,6 +386,7 @@ mod tests {
             reply_to: None,
             sent_at: 0,
             delivered_at: None,
+            report: None,
         }
     }
 
@@ -363,6 +401,16 @@ mod tests {
             format_message(&msg("msg-2", None, "stop")),
             "Message msg-2 from the user:\nstop"
         );
+        let report = MessageInfo {
+            report: Some(tam_proto::ReportKind::Finished),
+            ..msg("msg-3", Some("m-1"), "'feat/api' finished its turn.")
+        };
+        let text = format_message(&report);
+        assert_eq!(
+            text,
+            "Message msg-3 from tam:\n'feat/api' finished its turn."
+        );
+        assert!(is_delivery(&text));
     }
 
     #[test]
@@ -411,8 +459,33 @@ mod tests {
         let ids = vec!["msg-0000000a".to_string(), "msg-0000000b".to_string()];
         let prompt = "<task-notification>…</task-notification>\n<system-reminder>\n[tam] Message msg-0000000b from the user:\nhi\n</system-reminder>";
         assert_eq!(ids_in(prompt, &ids), ["msg-0000000b"]);
-        assert!(!is_user_prompt(prompt));
-        assert!(is_user_prompt("fix the build"));
+        assert_eq!(prompt_origin(prompt, &[]), PromptOrigin::Agent);
+    }
+
+    #[test]
+    fn prompts_the_user_typed_are_told_from_the_agents_own() {
+        let scheduled = ["check the deploy".to_string()];
+        let origin = |prompt: &str| prompt_origin(prompt, &scheduled);
+        for own in [
+            "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+            "<agent-message from=\"a1b2\">\ndone\n</agent-message>",
+            "check the deploy",
+            " check the deploy\n",
+        ] {
+            assert_eq!(origin(own), PromptOrigin::Agent, "{own}");
+        }
+        for typed in [
+            "fix the build",
+            "check the deploy again",
+            "what does <task-notification> mean?",
+            "<agent-messages> is a tag of ours",
+            "",
+        ] {
+            assert_eq!(origin(typed), PromptOrigin::User, "{typed}");
+        }
+        assert_eq!(prompt_origin("check the deploy", &[]), PromptOrigin::User);
+        let delivered = format_message(&msg("msg-1a2b3c4d", Some("m-1"), "check the deploy"));
+        assert_eq!(origin(&delivered), PromptOrigin::Delivery);
     }
 
     #[test]
@@ -470,8 +543,11 @@ mod tests {
         inbox.record_hop("a", 3);
         inbox.record_hop("a", 2);
         assert_eq!(inbox.next_hop("a"), 4);
+        // A report adds no hop; without a chain it has 1, not the user's 0.
+        assert_eq!(inbox.report_hop("a"), 3);
         inbox.reset_chain("a");
         assert_eq!(inbox.next_hop("a"), 1);
+        assert_eq!(inbox.report_hop("a"), 1);
         inbox.record_hop("a", 5);
         // A message from the user starts over.
         inbox.record_hop("a", 0);

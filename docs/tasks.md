@@ -12,12 +12,34 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 |---|---|
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for user prompt |
-| `▲ block` | Agent waiting for permission (or plan approval) |
-| `? question` | Agent asked the user a question |
+| `◈ ready` | Its turn is over, but something it started goes on and will give it another (see [Work in the background](#work-in-the-background)) |
+| `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen) |
+| `▲ block` | Agent, or a subagent of it, waiting for permission (or plan approval) |
+| `? question` | Agent asked the user a question ([`tam ask`](collaboration.md#questions) lists them) |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
 | `○ idle` | No agent running, task exists |
 | `◌ stale` | No activity for 30 days |
 | `∅ gone` | Worktree deleted outside tam, or no longer a worktree |
+
+### Work in the background
+
+An agent can end its turn and leave something going: a test run, a subagent, a monitor, a wake-up it scheduled for itself. When that ends, or comes, the agent starts another turn without you. Until then it is not done, and its `ready` is `◈`: dimmed in the dashboard, which says what goes on and does not count it among those that need you. You are not notified, `tam wait` goes on waiting, and a [chat](chats.md#autoclean) is not closed.
+
+This lasts ten minutes at most, since a development server never ends: a command or subagent holds the agent back for ten minutes from the end of the first turn that left it running, a wake-up only if it comes within ten minutes of the turn's end, a schedule that repeats never. After that the agent is `◆ ready` like any other, and you are notified; the pane's bottom border goes on saying what still runs.
+
+Claude Code tells tam what it leaves behind; pi does not, so a pi agent is `◆ ready` as soon as its turn ends. Claude Code says nothing when you stop such a command by hand: the agent stays `◈` until its ten minutes are up, or you prompt it.
+
+### Results you have seen
+
+An agent whose turn is over needs you until you have seen how it ended. After that its `ready` is `◇`: dimmed in the dashboard, below the agents at work, and no longer counted among those that need you. The end of its next turn makes it `◆` again.
+
+You have seen it when:
+
+- you attached to the agent, typed into its pane or scrolled it, then or while its turn ended;
+- the dashboard's pane showed it for three seconds, with the focus on the dashboard's window and no dialog open;
+- you ran `tam result`, or `tam msg --wait` gave you its answer.
+
+An agent that reads another's result changes nothing, nor does `tam wait`, whose output is for a script. A question, a permission and a failed turn need you until you deal with them, seen or not.
 
 ## Commands
 
@@ -57,6 +79,13 @@ tam approve [REPO]             Approve the commands REPO's .tam.toml runs in new
 tam merge INTO FROM...         Move the members of tasks FROM into task INTO (FROM tasks go)
 tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (default: its branch)
 
+tam snooze NAME [WHEN]         Put the task (or a chat) out of the list for a time
+tam wake NAME                  Bring it back
+
+tam diff NAME --turn           Show what the task's agent changed in its last turn
+tam diff NAME --turn N         ... in turn N
+tam diff NAME --turn -- ARGS   ... with these options and paths for git diff (--stat)
+
 NAME is a task name, or TASK/MEMBER for one member of the task.
 ```
 
@@ -84,12 +113,40 @@ The daemon checks every task's worktree against git (`git worktree list`) when i
 
 `tam merge` and `tam split` change which task a member belongs to, and nothing else: worktrees, branches, sessions, run history, messages and running agents stay as they are. Started as two tasks, a backend and a frontend become one with `tam merge backend frontend`: the members of `frontend` join `backend` after its own, and `frontend` is gone. A member keeps its short name (its repository) unless the task has one by that name already; it is then `<repo>-<branch>`. Names through a task merged away (`frontend`, `frontend/web`) no longer resolve; member ids still do. `tam split backend/web` is the inverse: the member goes to a new task named after its branch, or NAME when a task has that name already. The only member of a task cannot be split out of it. Neither runs while one of the tasks is being dropped. Running agents of the members involved learn of it at their next prompt or tool call: what changed, then their task and peers as they are now (an idle agent is not woken for it). Other agents are not told; `tam peers` shows their peers. The merged task keeps its [brief](collaboration.md#brief), and a task split off starts with the local `brief.md`; the directories of the tasks merged away stay in `~/.local/share/tam/tasks/`.
 
+## Snoozing
+
+`tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task or a [chat](chats.md) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
+
+- `30m`, `3h`: from now;
+- `tomorrow`, `monday` (the next one), `3d`, `2w`, `2027-01-04`: that day at 9:00, or at a time that follows (`tam snooze fix monday 14:00`);
+- `14:00`: today, or tomorrow when it is past;
+- nothing: no end.
+
+It comes back before that when something new needs you: one of its agents asks a question or a permission, fails its turn, or crashes. What an agent waited on already when you snoozed it does not bring it back, nor does a turn that ends: the result is there when you come back to it. It also comes back when you type a prompt or an answer to one of its agents, when you add a repository to the task, and with `tam wake NAME`. Looking at it, or `tam msg`, does not.
+
+A snooze is for a whole task, never for one of its members. A task merged into another stays snoozed only if both were, until the earlier of the two; a member split off is awake.
+
+## What a turn changed
+
+`tam diff NAME --turn` shows what the task's agent changed in its last turn, as a patch in your git pager: edits, committed or not, and new files that git does not ignore, but not what was there before its prompt. `--turn 3` is for the third one. Without NAME, it is for the worktree you are in. What follows `--` goes to `git diff`: `tam diff fix --turn -- --stat`, `tam diff fix --turn -- src/`. A chat has no turns to show, since it shares its checkout with whoever else works there.
+
+tam takes a snapshot of the worktree at each prompt, yours or another agent's, that finds the agent waiting for one. A turn's changes are what differs between its snapshot and the next turn's, or for the last turn, the worktree now. So:
+
+- what you tell an agent while it works, or within seconds of interrupting it, belongs to the turn that runs, and so does what its [background work](#work-in-the-background) gives it to do afterwards;
+- what you change in the worktree yourself after the prompt is shown with the rest, and so is what a pull, a rebase or a switch to another branch brings in;
+- of a submodule, only a change of commit is shown; edits to files marked `assume-unchanged` or `skip-worktree` are not.
+
+The snapshots are in `~/.local/share/tam/turns` (or `$XDG_DATA_HOME/tam/turns`), readable by you alone. Nothing of them is in the repository: no branch, no ref, nothing a push could send. Each holds only what the repository does not have, so a snapshot older than two weeks may lack a file you staged then changed again before you committed it (git forgets those): `tam diff` then fails. tam keeps the last 10 turns of a member ([`[turns] keep`](configuration.md#configtoml)), until it is dropped.
+
+An agent starts on its prompt once its snapshot is taken: a few hundredths of a second in most repositories, a quarter of a second with a hundred thousand files. It never waits for more than a second: a snapshot that takes longer goes on while the agent works, and `tam diff` says that it may lack its first changes. Git takes it in the agent's environment, so filters such as git-lfs are found as they are for the agent; a file of git-lfs shows as its pointer, the hash and size of its content. tam gives up when more than 20,000 files or 50 MB are changed or new, or after 30 seconds, and `tam diff` says that too. A new file over 5 MB does not count: tam only notes its size and when it changed.
+
 ## Seeing what runs
 
 ```
 tam ps                         Chats, shells on main checkouts, then the task table
                                with computed status, a row per member of a task
-                               with several, and its shells below it
+                               with several, and its shells below it; last, what is
+                               snoozed, and when it comes back (WAKES)
 tam ps --json                  Machine-readable output
 
 tam ls                         Discover projects and worktrees

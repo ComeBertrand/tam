@@ -131,6 +131,7 @@ async fn state_since_is_when_the_hook_changed_the_state() {
                 "tool_name": "Bash",
                 "tool_input": {"command": "cargo test"},
             })),
+            env: Default::default(),
         },
     )
     .await;

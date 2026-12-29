@@ -144,6 +144,7 @@ async fn hook(sock: &Path, agent: &str, event: &str, payload: Value) {
         agent_id: agent.into(),
         event: event.into(),
         payload: Some(payload),
+        env: Default::default(),
     };
     assert!(matches!(send(sock, &request).await, Response::Ok));
 }
@@ -293,6 +294,7 @@ async fn a_task_driven_without_a_terminal() {
             "last_activity",
             "created_at",
             "members",
+            "snooze",
         ])
     );
     assert_eq!(
@@ -322,6 +324,9 @@ async fn a_task_driven_without_a_terminal() {
             "turn_error",
             "denied",
             "last_message",
+            "background",
+            "seen",
+            "by",
             "last_run",
         ])
     );

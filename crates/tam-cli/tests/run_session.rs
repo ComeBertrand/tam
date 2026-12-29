@@ -93,9 +93,10 @@ impl Harness {
             prompt: None,
             env: Default::default(),
             wrapper: vec![],
+            from: None,
         };
         let resumed = match send(&mut self.stream, &request).await {
-            Response::Running { id, resumed } => {
+            Response::Running { id, resumed, .. } => {
                 assert_eq!(id, self.member);
                 resumed
             }
@@ -114,6 +115,7 @@ impl Harness {
     async fn stop(&mut self) {
         let request = Request::Kill {
             id: self.member.clone(),
+            from: None,
         };
         assert!(matches!(
             send(&mut self.stream, &request).await,

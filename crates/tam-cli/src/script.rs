@@ -10,9 +10,11 @@ use anyhow::Result;
 use serde::Serialize;
 use tam_proto::{AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, ShellInfo, TaskInfo};
 
-use crate::cli::{Commands, Until};
+use crate::background;
+use crate::cli::{AskCommand, Commands, Until};
 use crate::client::{Client, Target};
 use crate::schema::{self, ErrorInfo, SCHEMA_VERSION};
+use crate::when::Clock;
 
 /// Why a command failed, as scripts tell it: its exit status and, with
 /// `--json`, the `error.kind` of its document. Errors of no kind failed.
@@ -122,7 +124,22 @@ pub fn json_output(command: &Commands) -> bool {
         | Commands::Close { json, .. }
         | Commands::Rename { json, .. }
         | Commands::Keep { json, .. }
-        | Commands::Shell { json, .. } => *json,
+        | Commands::Snooze { json, .. }
+        | Commands::Wake { json, .. }
+        | Commands::Shell { json, .. }
+        | Commands::Ask {
+            json,
+            command: None,
+        }
+        | Commands::Ask {
+            command:
+                Some(
+                    AskCommand::List { json }
+                    | AskCommand::Read { json, .. }
+                    | AskCommand::Answer { json, .. },
+                ),
+            ..
+        } => *json,
         _ => false,
     }
 }
@@ -190,6 +207,8 @@ pub async fn start_detached(
         .map(|m| schema::Started::new(task, m))
         .collect();
     let mut failure = None;
+    let mut held = false;
+    let prompted = start.as_ref().is_some_and(|s| s.prompt.is_some());
     if let Some(start) = start {
         for (member, entry) in members.iter().zip(started.iter_mut()) {
             let run = client
@@ -201,12 +220,13 @@ pub async fn start_detached(
                 )
                 .await;
             match run {
-                Ok((_, resumed)) => {
+                Ok(running) => {
                     // The agent the daemon picked is that of the run it
                     // just recorded.
                     let (_, _, runs) = client.resolve_member(Some(&member.id), None).await?;
                     entry.agent = runs.last().map(|r| r.provider.clone());
-                    entry.resumed_session = resumed;
+                    entry.resumed_session = running.resumed;
+                    held |= running.held;
                 }
                 Err(e) => {
                     failure = Some(e);
@@ -236,6 +256,26 @@ pub async fn start_detached(
                 "Started {agent} in '{}' ({session}). Attach with: tam attach {}",
                 entry.label, entry.label
             );
+        }
+        // To the agent that runs this, when it started them: tam tells it how
+        // they go, so it need not wait, unless the loop guard holds that back.
+        let ours = |m: &MemberInfo| m.by.is_some() && m.by == crate::client::caller();
+        let running = started.iter().filter(|entry| entry.agent.is_some());
+        let waits: Vec<String> = running.map(|e| format!("tam wait {}", e.label)).collect();
+        if prompted && !waits.is_empty() && members.iter().any(ours) {
+            if held {
+                println!(
+                    "tam tells you how this goes only once your user prompts you: agents have \
+                     started and answered one another too many times in a row. Until then: {}",
+                    waits.join(", ")
+                );
+            } else {
+                println!(
+                    "tam tells you when a turn there ends or fails, or its user is asked \
+                     something, in a message that wakes you: end your turn rather than wait for \
+                     it."
+                );
+            }
         }
     }
     finish(failure, json)
@@ -349,8 +389,11 @@ pub async fn wait(
     let error = if timed_out {
         let waiting: Vec<String> = outcomes
             .iter()
-            .filter(|o| !o.state.satisfies(&until))
-            .map(|o| format!("'{}' is {}", o.label, o.state))
+            .filter(|o| !o.satisfies(&until))
+            .map(|o| match state_detail(o).filter(|_| o.is_busy()) {
+                Some(detail) => format!("'{}' is {} ({detail})", o.label, o.state),
+                None => format!("'{}' is {}", o.label, o.state),
+            })
             .collect();
         Some(error(
             ErrorKind::Timeout,
@@ -364,12 +407,12 @@ pub async fn wait(
         // Given up: on the agent that exited or failed, not on one still
         // going (another member's).
         let stuck = |o: &&MemberOutcome| {
-            matches!(o.state, MemberState::Exit | MemberState::Error) && !o.state.satisfies(&until)
+            matches!(o.state, MemberState::Exit | MemberState::Error) && !o.satisfies(&until)
         };
         outcomes
             .iter()
             .find(stuck)
-            .or_else(|| outcomes.iter().find(|o| !o.state.satisfies(&until)))
+            .or_else(|| outcomes.iter().find(|o| !o.satisfies(&until)))
             .map(|o| error(ErrorKind::Unreachable, gave_up(o, &until)))
     };
     if json {
@@ -379,6 +422,11 @@ pub async fn wait(
         for o in &outcomes {
             println!("{}", state_line(o));
         }
+    }
+    // The responses are only in the document. An agent reads it itself; the
+    // user gives it to a program, and has seen nothing yet.
+    if json && client.is_an_agent_s() {
+        client.outcomes_seen(&outcomes).await;
     }
     finish(error, json)
 }
@@ -415,13 +463,23 @@ pub async fn result(name: Option<String>, json: bool) -> Result<()> {
             first = false;
             println!("{}", response.text.trim_end());
         }
+        // What was printed is not its last word: its work in the background
+        // may give it another turn.
+        for o in outcomes.iter().filter(|o| o.is_busy()) {
+            if let Some(detail) = state_detail(o) {
+                eprintln!("'{}' is not done ({detail}): tam wait first", o.label);
+            }
+        }
     }
+    client.outcomes_seen(&outcomes).await;
     finish(error, json)
 }
 
-/// What the agent waits on, or why its turn failed.
+/// What the agent waits on, why its turn failed, or what still goes on after
+/// it.
 fn state_detail(o: &MemberOutcome) -> Option<String> {
     match o.state {
+        MemberState::Ready => background::line(o.background.as_ref(), Clock::system()),
         MemberState::Blocked | MemberState::Question => o.pending.as_ref().map(|p| match &p.tool {
             Some(tool) => format!("{tool}: {}", p.summary),
             None => p.summary.clone(),
@@ -508,6 +566,7 @@ mod tests {
             pending: None,
             error: None,
             response: None,
+            background: None,
         }
     }
 
@@ -581,7 +640,20 @@ mod tests {
         );
         o.provider = None;
         assert_eq!(state_line(&o), "feat: exit (no agent ran)");
-        assert_eq!(state_line(&outcome(MemberState::Ready)), "feat: ready");
+        let mut o_ready = outcome(MemberState::Ready);
+        assert_eq!(state_line(&o_ready), "feat: ready");
+        o_ready.background = Some(tam_proto::Background {
+            busy: true,
+            work: vec![tam_proto::BackgroundWork {
+                kind: "shell".into(),
+                summary: "Run the tests".into(),
+                at: None,
+            }],
+        });
+        assert_eq!(
+            state_line(&o_ready),
+            "feat: ready (in the background: Run the tests)"
+        );
         assert_eq!(
             gave_up(&o, &[MemberState::Ready]),
             "'feat' will not get to ready without someone acting: no agent ran in it"
@@ -611,6 +683,7 @@ mod tests {
             created_at: 0,
             run_count: 0,
             last_activity: None,
+            snooze: None,
         };
         let doc = serde_json::to_value(schema::Outcomes::new(&task, &[o], None)).unwrap();
         assert_eq!(doc["members"][0]["response"], "done");

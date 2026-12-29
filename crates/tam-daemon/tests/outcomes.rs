@@ -111,6 +111,7 @@ async fn wait(
         members: members.iter().map(|m| m.to_string()).collect(),
         until: until.to_vec(),
         timeout_secs: Some(timeout_secs),
+        from: None,
     };
     let resp = tokio::time::timeout(Duration::from_secs(timeout_secs + 5), request(sock, &wait))
         .await
@@ -146,7 +147,10 @@ async fn outcomes_of_members_with_and_without_agents() {
     let got = outcomes(&sock, &[&ids[0]]).await;
     assert_eq!(got[0].state, MemberState::Working);
     assert_eq!(got[0].provider.as_deref(), Some("sh"));
-    let kill = Request::Kill { id: ids[0].clone() };
+    let kill = Request::Kill {
+        id: ids[0].clone(),
+        from: None,
+    };
     assert!(matches!(request(&sock, &kill).await, Response::Ok));
     let got = outcomes(&sock, &["feat"]).await;
     assert_eq!(got[0].state, MemberState::Exit);
@@ -222,7 +226,10 @@ async fn wait_gives_up_when_an_agent_exits_short_of_the_state() {
         tokio::spawn(async move { wait(&sock, &[&api], &[MemberState::Exit], 30).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let kill = Request::Kill { id: ids[0].clone() };
+    let kill = Request::Kill {
+        id: ids[0].clone(),
+        from: None,
+    };
     assert!(matches!(request(&sock, &kill).await, Response::Ok));
     let (got, timed_out, _) = waiting.await.unwrap();
     assert!(!timed_out);

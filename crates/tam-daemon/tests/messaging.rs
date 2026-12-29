@@ -167,6 +167,7 @@ impl Conn {
             agent_id: agent.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         })
         .await;
     }
@@ -360,7 +361,11 @@ async fn messages_in_flight_go_back_to_the_queue_when_the_agent_exits() {
 
     // The agent dies before showing it: its next agent gets it again.
     assert!(matches!(
-        conn.request(&Request::Kill { id: member.clone() }).await,
+        conn.request(&Request::Kill {
+            id: member.clone(),
+            from: None
+        })
+        .await,
         Response::Ok
     ));
     let (_, pending) = conn.sent("feat", "and this", None).await;
@@ -595,6 +600,17 @@ async fn the_loop_guard_stops_endless_exchanges_until_the_user_prompts() {
     let (from, _, to_name) = pair.next().unwrap();
     let refused = conn.refused(to_name, "ping", Some(from)).await;
     assert!(refused.contains("loop guard"), "{refused}");
+
+    // Its own background work coming back does not start them over.
+    for own in [
+        "<task-notification>\nbuild done\n</task-notification>",
+        "<agent-message from=\"a1b2c3\">\ndone\n</agent-message>",
+    ] {
+        conn.hook(from, "UserPromptSubmit", serde_json::json!({"prompt": own}))
+            .await;
+        let refused = conn.refused(to_name, "ping", Some(from)).await;
+        assert!(refused.contains("loop guard"), "{own}: {refused}");
+    }
 
     // The user prompts the agent: its exchanges start over.
     conn.hook(

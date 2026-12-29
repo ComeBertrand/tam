@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tam_proto::{AgentInfo, AgentState, MemberHealth, MemberInfo, TaskInfo};
+use tam_proto::{AgentInfo, AgentState, MemberHealth, MemberInfo, Snooze, TaskInfo};
 
 /// How long (in seconds) without activity before a task is considered stale.
 const STALE_THRESHOLD_SECS: u64 = 30 * 24 * 3600; // 30 days
@@ -13,6 +13,12 @@ pub enum TaskStatus {
     Run,
     /// Agent alive, waiting for user prompt
     Ready,
+    /// Ready, but not done: work it left in the background gives it another
+    /// turn (`AgentInfo::is_busy`)
+    Busy,
+    /// Ready, and the user saw how its last turn ended
+    /// (`AgentDetail::seen`)
+    Seen,
     /// Agent alive, waiting for permission
     Block,
     /// Agent alive, asked the user a question
@@ -31,7 +37,7 @@ impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Run => write!(f, "run"),
-            Self::Ready => write!(f, "ready"),
+            Self::Ready | Self::Busy | Self::Seen => write!(f, "ready"),
             Self::Block => write!(f, "block"),
             Self::Question => write!(f, "question"),
             Self::Error => write!(f, "error"),
@@ -50,9 +56,11 @@ impl TaskStatus {
             Self::Error => 1,
             Self::Ready => 2,
             Self::Run => 3,
-            Self::Idle => 4,
-            Self::Stale => 5,
-            Self::Gone => 6,
+            Self::Busy => 4,
+            Self::Seen => 5,
+            Self::Idle => 6,
+            Self::Stale => 7,
+            Self::Gone => 8,
         }
     }
 
@@ -69,6 +77,8 @@ impl TaskStatus {
         match self {
             Self::Run => "● run",
             Self::Ready => "◆ ready",
+            Self::Busy => "◈ ready",
+            Self::Seen => "◇ ready",
             Self::Block => "▲ block",
             Self::Question => "? question",
             Self::Error => "✗ error",
@@ -79,10 +89,11 @@ impl TaskStatus {
     }
 }
 
-/// The status of a running agent in this state.
-pub fn agent_status(state: AgentState) -> TaskStatus {
-    match state {
+pub fn agent_status(agent: &AgentInfo) -> TaskStatus {
+    match agent.state {
         AgentState::Working => TaskStatus::Run,
+        AgentState::Ready if agent.is_busy() => TaskStatus::Busy,
+        AgentState::Ready if agent.detail.seen => TaskStatus::Seen,
         AgentState::Ready => TaskStatus::Ready,
         AgentState::Blocked => TaskStatus::Block,
         AgentState::Idle => TaskStatus::Idle,
@@ -120,7 +131,7 @@ impl Member {
     /// its worktree in place (unknown health counts as in place).
     fn status(&self, stale: bool) -> TaskStatus {
         if let Some(ref info) = self.agent_info {
-            return agent_status(info.state);
+            return agent_status(info);
         }
         if self.is_unhealthy() {
             return TaskStatus::Gone;
@@ -140,6 +151,8 @@ pub struct Task {
     pub members: Vec<Member>,
     pub run_count: usize,
     pub last_activity: Option<u64>,
+    /// Out of the list for a time; `None`: awake.
+    pub snooze: Option<Snooze>,
 }
 
 impl Task {
@@ -155,6 +168,7 @@ impl Task {
                 .collect(),
             run_count: info.run_count,
             last_activity: info.last_activity,
+            snooze: info.snooze.map(|s| *s),
         }
     }
 
@@ -176,6 +190,7 @@ impl Task {
             .collect();
         self.run_count = info.run_count;
         self.last_activity = info.last_activity;
+        self.snooze = info.snooze.map(|s| *s);
     }
 
     /// The member actions apply to while a task has a single member.
@@ -269,6 +284,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from(dir),
             health: None,
+            by: None,
         }
     }
 
@@ -280,6 +296,7 @@ mod tests {
             created_at: now_secs(),
             run_count: 3,
             last_activity: Some(now_secs()),
+            snooze: None,
         }
     }
 
@@ -426,7 +443,9 @@ mod tests {
     fn sort_priority_ordering() {
         assert!(TaskStatus::Block.sort_priority() < TaskStatus::Ready.sort_priority());
         assert!(TaskStatus::Ready.sort_priority() < TaskStatus::Run.sort_priority());
-        assert!(TaskStatus::Run.sort_priority() < TaskStatus::Idle.sort_priority());
+        assert!(TaskStatus::Run.sort_priority() < TaskStatus::Busy.sort_priority());
+        assert!(TaskStatus::Busy.sort_priority() < TaskStatus::Seen.sort_priority());
+        assert!(TaskStatus::Seen.sort_priority() < TaskStatus::Idle.sort_priority());
         assert!(TaskStatus::Idle.sort_priority() < TaskStatus::Stale.sort_priority());
     }
 
@@ -434,6 +453,7 @@ mod tests {
     fn indicator_strings() {
         assert_eq!(TaskStatus::Run.indicator(), "● run");
         assert_eq!(TaskStatus::Ready.indicator(), "◆ ready");
+        assert_eq!(TaskStatus::Seen.indicator(), "◇ ready");
         assert_eq!(TaskStatus::Stale.indicator(), "◌ stale");
     }
 

@@ -102,6 +102,7 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | `s` | Open a shell: in the selected worktree (`s` `enter`), at home, anywhere |
 | `x` | Stop the agent |
 | `d` | Drop the task |
+| `z` | Snooze: out of the list for a time, unless something new happens |
 | `v` | Scroll back through the agent's screen (`ctrl-b`/`ctrl-f` by page), or [read it in nvim](docs/configuration.md#scroll-mode) |
 | `/` | Filter |
 | `tab` | Group by repository, or most urgent first |
@@ -128,6 +129,7 @@ tam never stores a status. It derives it every time from the agent, git and rece
 |---|---|
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for your prompt |
+| `◇ ready` | The same, once you have seen its result |
 | `▲ block` | Agent waiting for a permission (or a plan approval) |
 | `? question` | Agent asked you a question |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
@@ -222,12 +224,15 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam drop NAME [-b]` | Stop the agents, remove the worktrees (`-b`: and the branches), forget the task |
 | `tam ps` | List chats, shells and tasks with their status |
 | `tam msg NAME TEXT [--wait]` | Send a message to an agent |
+| `tam ask` | List the questions agents wait on (`tam ask read`, `tam ask answer`) |
 | `tam chat [REPO]` | Start a chat on a repository's main checkout |
 | `tam shell [NAME]` | Open a shell in a task's worktree |
 | `tam wait NAME` / `tam result NAME` | Wait until agents stop working / print their last response |
+| `tam diff NAME --turn` | Show what an agent changed in its last turn |
 | `tam adopt`, `tam repair` | Make a worktree created by hand a task / recreate a deleted one |
 | `tam approve` | Approve the commands a repository's `.tam.toml` runs in new worktrees |
 | `tam merge`, `tam split` | Move members between tasks |
+| `tam snooze NAME [WHEN]` | Put a task or a chat out of the list for a time (`tam wake` brings it back) |
 
 NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `run`, `stop` and `attach` act on the task whose worktree you are in. `tam help COMMAND` gives the details.
 
@@ -235,11 +240,11 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 
 | Guide | |
 |---|---|
-| [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging and splitting tasks |
+| [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging, splitting and snoozing tasks, what an agent changed in a turn |
 | [Dashboard](docs/dashboard.md) | Every key, the pane, scrolling or reading in nvim, the mouse |
 | [Chats](docs/chats.md) | Agent sessions on a repository's main checkout |
 | [Shells](docs/shells.md) | Shells the daemon keeps running |
-| [Agents working together](docs/collaboration.md) | Messages, peers, and the task's brief |
+| [Agents working together](docs/collaboration.md) | Messages, peers, questions, and the task's brief |
 | [Scripting](docs/scripting.md) | Running without a terminal, exit statuses, JSON output |
 | [Configuration](docs/configuration.md) | Every option, notifications, per-repository setup |
 | [How tam runs Claude Code](docs/claude-code.md) | Hooks, environment, dev-environment wrapper, sessions |

@@ -6,6 +6,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tam_proto::{AgentDetail, AgentError, AgentResponse, AgentState, DeniedTool, Pending};
 
+use crate::background::AfterTurn;
+
 /// Context window usage for an agent.
 pub struct ContextUsage {
     pub used_tokens: u64,
@@ -39,6 +41,17 @@ pub struct HookData {
     /// The agent was started with a prompt that has not started its turn
     /// yet: a session that starts meanwhile is not at its prompt.
     pub prompt_pending: bool,
+    /// The prompts of the wake-ups scheduled in the agent's session when its
+    /// last turn ended (see `inbox::prompt_origin`).
+    pub scheduled: Vec<String>,
+    /// The agent's last turn is over and it started no other: the tools that
+    /// still run are its subagents', which it left in the background.
+    pub turn_over: bool,
+    /// What went on when the last turn ended, to show while none runs.
+    pub after_turn: AfterTurn,
+    /// The subagent whose request `detail.pending` is, by its id; `None`:
+    /// the agent's own.
+    pub asked_by: Option<String>,
     /// How full the context is, as the last hook that said reported it,
     /// for the agent to keep (pi's extension; Claude's is read from its
     /// transcript).
@@ -46,6 +59,40 @@ pub struct HookData {
     /// The size of the context window, in tokens, as the last hook that said
     /// reported it (Claude's).
     pub context_window: Option<u64>,
+}
+
+impl HookData {
+    /// The state of the agent now that its turn is over, whatever its
+    /// subagents do; `None` while a turn runs.
+    pub fn at_rest(&self) -> Option<AgentState> {
+        self.turn_over.then_some(match self.detail.error {
+            Some(_) => AgentState::Error,
+            None => AgentState::Ready,
+        })
+    }
+
+    /// What the agent or its subagent waited on is over. Returns the state
+    /// that leaves it in.
+    pub fn request_over(&mut self) -> AgentState {
+        self.detail.pending = None;
+        self.at_rest().unwrap_or(AgentState::Working)
+    }
+
+    /// `subagent` (`None`: the agent itself) waits on the user.
+    fn waits_on(&mut self, pending: Pending, subagent: Option<&str>) {
+        self.detail.pending = Some(pending);
+        self.asked_by = subagent.map(str::to_string);
+    }
+
+    fn waiting_subagent(&self) -> Option<&str> {
+        self.detail.pending.as_ref().and(self.asked_by.as_deref())
+    }
+
+    /// Whether someone else than `subagent` (`None`: the agent itself) waits
+    /// on the user: its request stays, whatever `subagent` does.
+    fn another_waits(&self, subagent: Option<&str>) -> bool {
+        self.detail.pending.is_some() && self.asked_by.as_deref() != subagent
+    }
 }
 
 /// Outcome of a hook event for a provider.
@@ -213,6 +260,7 @@ const CLAUDE_HOOKS: &[(&str, Option<&str>)] = &[
     ("Notification", Some("idle_prompt|elicitation_dialog")),
     ("Stop", None),
     ("StopFailure", None),
+    ("SubagentStop", None),
 ];
 
 /// The `--settings` JSON that registers tam's hooks, all running `command`.
@@ -239,7 +287,7 @@ pub fn claude_hook_settings(command: &str) -> String {
 /// How long the `PermissionRequest` hook waits for an answer from a client
 /// (seconds; see `crate::answer`). Claude's own dialog shows meanwhile and
 /// stays when the hook is killed then, nothing approved.
-const CLAUDE_PERMISSION_TIMEOUT: u64 = 24 * 3600;
+pub(crate) const CLAUDE_PERMISSION_TIMEOUT: u64 = 24 * 3600;
 
 /// Events whose firing arms an inbox hook: one waits for messages after the
 /// session starts (or is resumed, cleared, compacted) and after each turn,
@@ -390,7 +438,8 @@ fn claude_handle_hook(
         // or when it was resumed. Not a new one (startup, /clear) yet.
         let resumable = match event {
             "SessionStart" => str_field(p, "source") == Some("resume"),
-            "SessionEnd" | "Notification" => false,
+            // Claude runs subagents of its own, before any turn too.
+            "SessionEnd" | "Notification" | "SubagentStop" => false,
             _ => true,
         };
         note_session(p, data, resumable);
@@ -423,27 +472,50 @@ fn turn_started(data: &mut HookData) {
     detail.last_message = None;
     data.response = None;
     data.prompt_pending = false;
+    data.turn_over = false;
+    data.after_turn.untold();
 }
 
 /// The state a Claude hook event leads to (see `claude_handle_hook`).
+///
+/// Subagents run the same hooks as the agent, with their id (`agent_id`).
+/// They work beside it, by default in the background: one may still run
+/// tools, or ask for a permission, once the agent's turn is over, or while
+/// another waits on the user.
 fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData) -> HookResult {
     let tool = str_field(p, "tool_name");
+    let subagent = str_field(p, "agent_id");
     let state = match event {
-        "SessionStart" | "SessionEnd" => None,
+        "SessionStart" => {
+            // Another session has none of this one's wake-ups.
+            if str_field(p, "source") != Some("compact") {
+                data.scheduled.clear();
+                data.after_turn.untold();
+            }
+            None
+        }
+        "SessionEnd" => None,
         "UserPromptSubmit" => {
+            // The end of a subagent starts a turn too, with a prompt that
+            // names it: what another one asks is still on the screen.
+            let prompt = str_field(p, "prompt").unwrap_or_default();
+            let waiting = data.waiting_subagent();
+            let waits = waiting.is_some_and(|id| !prompt.contains(id));
+            let request = data.detail.pending.take().filter(|_| waits);
             turn_started(data);
-            Some(AgentState::Working)
+            data.detail.pending = request;
+            (!waits).then_some(AgentState::Working)
         }
         // Registered for AskUserQuestion only: the question shows before
         // its PermissionRequest.
         "PreToolUse" if tool == Some(ASK_USER_QUESTION) => {
-            data.detail.pending = Some(tool_pending(p));
+            data.waits_on(tool_pending(p), subagent);
             Some(AgentState::Question)
         }
         "PreToolUse" => None,
         // Also the way AskUserQuestion and plan approval (ExitPlanMode) wait.
         "PermissionRequest" => {
-            data.detail.pending = Some(tool_pending(p));
+            data.waits_on(tool_pending(p), subagent);
             if tool == Some(ASK_USER_QUESTION) {
                 Some(AgentState::Question)
             } else {
@@ -451,9 +523,21 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
             }
         }
         "PostToolUse" | "PostToolUseFailure" => {
-            data.detail.pending = None;
-            Some(AgentState::Working)
+            if subagent.is_none() {
+                // After a `Stop`, a `Stop` hook of the user's made it go on.
+                data.turn_over = false;
+            }
+            if data.another_waits(subagent) {
+                None
+            } else {
+                Some(data.request_over())
+            }
         }
+        // Refused what it asked for, it ran no other tool.
+        "SubagentStop" if subagent.is_some() && data.waiting_subagent() == subagent => {
+            Some(data.request_over())
+        }
+        "SubagentStop" => None,
         "PermissionDenied" => {
             data.detail.denied = Some(DeniedTool {
                 tool: tool.unwrap_or("?").to_string(),
@@ -463,33 +547,48 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
             None
         }
         "Notification" => match str_field(p, "notification_type") {
-            // Backstop for a turn that ended without Stop; leaves question,
-            // blocked and error alone.
-            Some("idle_prompt") if current == AgentState::Working => {
+            // Backstop for a turn that ended without Stop (its silence most
+            // often made it ready before); leaves question, blocked and error
+            // alone.
+            Some("idle_prompt") if matches!(current, AgentState::Working | AgentState::Ready) => {
+                data.turn_over = true;
                 data.detail.pending = None;
                 Some(AgentState::Ready)
             }
             Some("elicitation_dialog") => {
-                data.detail.pending = Some(Pending {
+                let pending = Pending {
                     tool: None,
                     summary: one_line(str_field(p, "message").unwrap_or("input requested")),
-                });
+                };
+                data.waits_on(pending, subagent);
                 Some(AgentState::Question)
             }
             _ => None,
         },
         "Stop" => {
-            data.detail.pending = None;
+            let now = crate::ledger::now();
+            data.turn_over = true;
+            data.after_turn = AfterTurn::new(p, &data.after_turn, now);
             data.detail.error = None;
             data.detail.last_message =
                 str_field(p, "last_assistant_message").map(|m| truncate(m, MAX_MESSAGE_LEN));
             data.response = str_field(p, "last_assistant_message").map(|m| AgentResponse {
                 text: truncate(m, MAX_RESPONSE_LEN),
-                at: crate::ledger::now(),
+                at: now,
             });
-            Some(AgentState::Ready)
+            data.scheduled = scheduled_prompts(p);
+            // What a subagent asks stays while it runs: no hook tells of one
+            // that was stopped.
+            let waiting = data.waiting_subagent();
+            if waiting.is_some_and(|id| data.after_turn.runs(id)) {
+                None
+            } else {
+                Some(data.request_over())
+            }
         }
         "StopFailure" => {
+            data.turn_over = true;
+            data.after_turn.untold();
             data.detail.pending = None;
             data.detail.error = Some(AgentError {
                 kind: str_field(p, "error").unwrap_or("unknown").to_string(),
@@ -504,7 +603,18 @@ fn claude_event(event: &str, p: &Value, current: AgentState, data: &mut HookData
     HookResult::Handled { state }
 }
 
-fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+/// The prompts of the wake-ups a `Stop` says are scheduled in the session
+/// (`session_crons`: `ScheduleWakeup`, `CronCreate`, `/loop`).
+fn scheduled_prompts(p: &Value) -> Vec<String> {
+    p.get("session_crons")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|cron| str_field(cron, "prompt").map(str::to_string))
+        .collect()
+}
+
+pub(crate) fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
@@ -564,7 +674,7 @@ fn tool_summary(tool: Option<&str>, input: &Value) -> String {
 }
 
 /// First line of `s`, trimmed and capped to a summary length.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let line = s
         .lines()
         .map(str::trim)
@@ -950,6 +1060,7 @@ impl Provider for PiProvider {
             }
             // An interrupted run: back at the prompt, without a response.
             "PiAborted" => {
+                data.turn_over = true;
                 data.detail.pending = None;
                 data.detail.last_message = None;
                 data.response = None;
@@ -1701,6 +1812,157 @@ mod tests {
     }
 
     #[test]
+    fn a_subagents_tools_do_not_start_a_turn_that_is_over() {
+        let mut d = HookData::default();
+        let by = |agent: Option<&str>| {
+            let mut tool =
+                serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "make"}});
+            if let Some(agent) = agent {
+                tool["agent_id"] = agent.into();
+                tool["agent_type"] = "general-purpose".into();
+            }
+            tool
+        };
+        let sub = || by(Some("af7dbc6b9d05749ba"));
+
+        // During the turn, they are its work.
+        hook("UserPromptSubmit", Value::Null, AgentState::Ready, &mut d);
+        for event in ["PostToolUse", "PostToolUseFailure"] {
+            let r = hook(event, sub(), AgentState::Working, &mut d);
+            assert_eq!(r, handled(AgentState::Working), "{event}");
+        }
+        // Over: one still at it changes nothing.
+        hook("Stop", Value::Null, AgentState::Working, &mut d);
+        let r = hook("PostToolUse", sub(), AgentState::Ready, &mut d);
+        assert_eq!(r, handled(AgentState::Ready));
+        // The agent's own tool: a `Stop` hook of the user's made it go on.
+        let r = hook("PostToolUse", by(None), AgentState::Ready, &mut d);
+        assert_eq!(r, handled(AgentState::Working));
+        let r = hook("PostToolUse", sub(), AgentState::Working, &mut d);
+        assert_eq!(r, handled(AgentState::Working));
+        // A turn that failed stays failed.
+        let failure = serde_json::json!({"error": "server_error"});
+        hook("StopFailure", failure, AgentState::Working, &mut d);
+        let r = hook("PostToolUse", sub(), AgentState::Error, &mut d);
+        assert_eq!(r, handled(AgentState::Error));
+        // One the user interrupted has no `Stop`: Claude says it idles, most
+        // often once its silence made it ready.
+        for current in [AgentState::Working, AgentState::Ready] {
+            hook("UserPromptSubmit", Value::Null, AgentState::Error, &mut d);
+            let idle = serde_json::json!({"notification_type": "idle_prompt"});
+            hook("Notification", idle, current, &mut d);
+            let r = hook("PostToolUse", sub(), AgentState::Ready, &mut d);
+            assert_eq!(r, handled(AgentState::Ready), "{current:?}");
+        }
+    }
+
+    /// The input of a tool call's hooks: of subagent `agent`, else the agent.
+    fn bash(agent: Option<&str>, command: &str) -> Value {
+        let mut tool = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}});
+        if let Some(agent) = agent {
+            tool["agent_id"] = agent.into();
+        }
+        tool
+    }
+
+    fn waits_for(d: &HookData) -> Option<&str> {
+        d.detail.pending.as_ref().map(|p| p.summary.as_str())
+    }
+
+    #[test]
+    fn a_request_is_over_when_who_asked_goes_on() {
+        use AgentState::*;
+        let mut d = HookData::default();
+
+        // A subagent's, while the agent and another subagent go on.
+        hook("UserPromptSubmit", Value::Null, Ready, &mut d);
+        let asked = bash(Some("a1"), "make");
+        let r = hook("PermissionRequest", asked.clone(), Working, &mut d);
+        assert_eq!(r, handled(Blocked));
+        for other in [None, Some("a2")] {
+            let r = hook("PostToolUse", bash(other, "ls"), Blocked, &mut d);
+            assert_eq!(r, NO_CHANGE, "{other:?}");
+        }
+        // Not when another one ends: Claude runs some of its own.
+        for other in [serde_json::json!({}), serde_json::json!({"agent_id": "a2"})] {
+            let r = hook("SubagentStop", other.clone(), Blocked, &mut d);
+            assert_eq!(r, NO_CHANGE, "{other}");
+        }
+        assert_eq!(waits_for(&d), Some("make"));
+        // Allowed.
+        let r = hook("PostToolUse", asked.clone(), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Working), None));
+        // Refused: it ends without another tool call.
+        hook("PermissionRequest", asked, Working, &mut d);
+        let ends = serde_json::json!({"agent_id": "a1"});
+        let r = hook("SubagentStop", ends.clone(), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Working), None));
+
+        // The agent's own, while its subagent goes on, and ends.
+        hook("PermissionRequest", bash(None, "rm x"), Working, &mut d);
+        let r = hook("PostToolUse", bash(Some("a1"), "ls"), Blocked, &mut d);
+        assert_eq!(r, NO_CHANGE);
+        assert_eq!(hook("SubagentStop", ends, Blocked, &mut d), NO_CHANGE);
+        assert_eq!(waits_for(&d), Some("rm x"));
+        let r = hook("PostToolUse", bash(None, "rm x"), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Working), None));
+        // A new turn, or one that ends, ends it too.
+        for (event, state) in [("UserPromptSubmit", Working), ("Stop", Ready)] {
+            hook("PermissionRequest", bash(None, "rm x"), Working, &mut d);
+            let r = hook(event, Value::Null, Blocked, &mut d);
+            assert_eq!((r, waits_for(&d)), (handled(state), None), "{event}");
+        }
+    }
+
+    #[test]
+    fn what_a_subagent_asks_outlives_the_turns_of_its_agent() {
+        use AgentState::*;
+        let mut d = HookData::default();
+        let stop = |running: &[&str]| {
+            let tasks: Vec<Value> = running
+                .iter()
+                .map(|id| serde_json::json!({"id": id, "type": "subagent"}))
+                .collect();
+            serde_json::json!({"background_tasks": tasks, "last_assistant_message": "They run."})
+        };
+        let ended = |id: &str| {
+            let told = format!("<task-notification>\n<task-id>{id}</task-id>\n…");
+            serde_json::json!({ "prompt": told })
+        };
+
+        hook("UserPromptSubmit", Value::Null, Ready, &mut d);
+        let asked = bash(Some("a1"), "make");
+        hook("PermissionRequest", asked.clone(), Working, &mut d);
+        let r = hook("Stop", stop(&["a1", "a2"]), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (NO_CHANGE, Some("make")));
+        assert_eq!(d.detail.last_message.as_deref(), Some("They run."));
+        assert_eq!(d.response.as_ref().unwrap().text, "They run.");
+        // Another one ends: a turn of the agent's, with the dialog still there.
+        let r = hook("UserPromptSubmit", ended("a2"), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (NO_CHANGE, Some("make")));
+        assert_eq!(d.response, None);
+        let r = hook("PostToolUse", bash(None, "ls"), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (NO_CHANGE, Some("make")));
+        hook("Stop", stop(&["a1"]), Blocked, &mut d);
+        // Allowed: the agent is at its prompt.
+        let r = hook("PostToolUse", asked.clone(), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Ready), None));
+
+        // One that was stopped has no hook: the agent's next prompt tells,
+        // else the end of a turn it no longer runs after.
+        hook("PermissionRequest", asked.clone(), Ready, &mut d);
+        let r = hook("UserPromptSubmit", ended("a1"), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Working), None));
+        hook("PermissionRequest", asked.clone(), Working, &mut d);
+        let r = hook("Stop", stop(&["a2"]), Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Ready), None));
+        // A turn that failed says so first.
+        hook("PermissionRequest", asked, Working, &mut d);
+        let r = hook("StopFailure", Value::Null, Blocked, &mut d);
+        assert_eq!((r, waits_for(&d)), (handled(Error), None));
+    }
+
+    #[test]
     fn claude_stop_failure_is_an_error_with_cause() {
         let mut d = HookData::default();
         let r = hook(
@@ -1840,8 +2102,8 @@ mod tests {
         }
         assert_eq!(hooks["PreToolUse"][0]["matcher"], "AskUserQuestion");
         assert!(hooks["Stop"][0].get("matcher").is_none());
-        // The permission hook waits for an answer from the dashboard; the
-        // others report and are done.
+        // The permission hook waits for a client's answer; the others report
+        // and are done.
         assert_eq!(hooks["PermissionRequest"][0]["hooks"][0]["timeout"], 86400);
         assert_eq!(hooks["Stop"][0]["hooks"][0]["timeout"], 5);
     }
@@ -2008,6 +2270,9 @@ mod tests {
             AgentState::Ready,
             &mut d,
         );
+        assert_eq!(d.resumable_session, None);
+        let own = serde_json::json!({"session_id": "s1", "agent_id": "a1"});
+        hook("SubagentStop", own, AgentState::Ready, &mut d);
         assert_eq!(d.resumable_session, None);
         hook(
             "UserPromptSubmit",

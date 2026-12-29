@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tam_proto::{
-    ChatInfo, Event, MessageInfo, Request, Response, RunInfo, ServerMessage, TaskInfo,
+    ChatInfo, Event, MessageInfo, Request, Response, RunInfo, SeenResponse, ServerMessage, TaskInfo,
 };
 
 use crate::client::{Client, Target};
@@ -94,6 +94,15 @@ pub async fn send(
         } => {
             eprintln!("{}", reply_header(&message, reply.as_deref()));
             println!("{}", text.trim_end());
+            if reply.is_none() {
+                // No message: what was printed is the response that ended the
+                // recipient's turn.
+                let last = SeenResponse {
+                    id: message.to,
+                    at: None,
+                };
+                client.seen(vec![last]).await;
+            }
             Ok(())
         }
         other => Err(unexpected("WaitReply", other)),
@@ -254,10 +263,12 @@ fn history_lines(
         }
     }
     for m in messages {
-        let state = if m.delivered_at.is_some() {
-            "delivered"
-        } else {
-            "queued"
+        let state = match (m.delivered_at, m.report) {
+            (Some(_), None) => "delivered",
+            (None, None) => "queued",
+            // Not the sender's words: tam's, about it.
+            (Some(_), Some(_)) => "report delivered",
+            (None, Some(_)) => "report queued",
         };
         lines.push((
             m.sent_at,
@@ -332,6 +343,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/w").join(name),
             health: None,
+            by: None,
         };
         TaskInfo {
             name: "feat".into(),
@@ -339,6 +351,7 @@ mod tests {
             created_at: 0,
             run_count: 1,
             last_activity: None,
+            snooze: None,
         }
     }
 
@@ -352,7 +365,7 @@ mod tests {
             ended_at: Some(40),
             exit_code: Some(0),
         }];
-        let messages = vec![MessageInfo {
+        let sent = MessageInfo {
             id: "msg-1".into(),
             from: None,
             from_label: "user".into(),
@@ -363,7 +376,21 @@ mod tests {
             reply_to: None,
             sent_at: 20,
             delivered_at: Some(21),
-        }];
+            report: None,
+        };
+        let report = MessageInfo {
+            id: "msg-2".into(),
+            from: Some("m-1".into()),
+            from_label: "feat/api".into(),
+            to: "c-1".into(),
+            to_label: "c-1".into(),
+            text: "'feat/api' finished its turn.".into(),
+            sent_at: 30,
+            delivered_at: None,
+            report: Some(tam_proto::ReportKind::Finished),
+            ..sent.clone()
+        };
+        let messages = vec![sent, report];
         let task = task();
         let label = |id: &str| {
             task.member(id)
@@ -376,6 +403,7 @@ mod tests {
             [
                 "feat/api  claude started, session s1",
                 "user → feat/api  msg-1  delivered  please run the tests",
+                "feat/api → c-1  msg-2  report queued  'feat/api' finished its turn.",
                 "feat/api  claude ended (exit 0)",
             ]
         );
@@ -394,6 +422,7 @@ mod tests {
             reply_to: None,
             sent_at: 0,
             delivered_at: None,
+            report: None,
         };
         assert_eq!(
             reply_header(&sent, None),

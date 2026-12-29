@@ -72,6 +72,7 @@ impl Conn {
             agent_id: id.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         })
         .await
     }
@@ -188,10 +189,11 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
             prompt: Some("-fix the thing".into()),
             env: env.clone(),
             wrapper: vec![],
+            from: None,
         })
         .await
     {
-        Response::Running { id, resumed } => {
+        Response::Running { id, resumed, .. } => {
             assert_eq!(id, member);
             assert_eq!(resumed, None);
         }
@@ -236,6 +238,7 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
                 "source": "startup",
                 "idle": true,
             })),
+            env: Default::default(),
         })
         .await
     {
@@ -263,6 +266,7 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
                 "session_id": "0f9c1b7e-3a2d-4c5e-8b6a-1d2e3f4a5b6c",
                 "prompt": "fix the thing",
             })),
+            env: Default::default(),
         })
         .await
     {
@@ -408,6 +412,10 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
         other => panic!("expected Messages, got {other:?}"),
     }
 
-    cmd.request(&Request::Kill { id: member }).await;
+    cmd.request(&Request::Kill {
+        id: member,
+        from: None,
+    })
+    .await;
     cmd.request(&Request::Shutdown).await;
 }

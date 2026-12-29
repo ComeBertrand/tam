@@ -249,7 +249,9 @@ impl Theme {
             TaskStatus::Block => self.block,
             TaskStatus::Question => self.question,
             TaskStatus::Error | TaskStatus::Gone => self.bad,
-            TaskStatus::Idle | TaskStatus::Stale => self.muted,
+            TaskStatus::Busy | TaskStatus::Seen | TaskStatus::Idle | TaskStatus::Stale => {
+                self.muted
+            }
         }
     }
 

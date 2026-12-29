@@ -41,8 +41,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tam_proto::{
-    AgentResponse, ChatInfo, Event, MemberHealth, MemberInfo, MessageInfo, NewMember, RunInfo,
-    TaskInfo,
+    AgentResponse, ChatInfo, Event, MemberHealth, MemberInfo, MessageInfo, NewMember, ReportKind,
+    RunInfo, Snooze, TaskInfo,
 };
 
 /// A single event recorded in the ledger.
@@ -69,6 +69,10 @@ pub enum LedgerEvent {
         repo_root: Option<PathBuf>,
         branch: String,
         dir: PathBuf,
+        /// The member or chat whose agent started it (`tam new`); absent
+        /// when the user did, and in ledgers from before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
         timestamp: u64,
     },
     AgentRunStarted {
@@ -113,7 +117,8 @@ pub enum LedgerEvent {
     /// A message to a member's agent. Kept with the recipient member.
     MessageSent {
         id: String,
-        /// Sending member; absent when the user sent it.
+        /// Sending member, or the one a report is about; absent when the user
+        /// sent it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         /// Recipient member.
@@ -124,12 +129,23 @@ pub enum LedgerEvent {
         /// The message this one answers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
+        /// Set on a report: tam wrote it, not the agent of `from`, to tell the
+        /// agent that started that member how it goes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<ReportKind>,
         timestamp: u64,
     },
     /// The recipient's agent got the message.
     MessageDelivered {
         id: String,
         /// Recipient member.
+        to: String,
+        timestamp: u64,
+    },
+    /// A report its recipient's agent did not get was taken back. The
+    /// message is forgotten.
+    MessageWithdrawn {
+        id: String,
         to: String,
         timestamp: u64,
     },
@@ -193,6 +209,30 @@ pub enum LedgerEvent {
     },
     /// The chat was closed: forgotten, with its history.
     ChatClosed {
+        chat: String,
+        timestamp: u64,
+    },
+    /// The task left the list until `until` (`None`: until something wakes
+    /// it). Only the latest is kept, and none once it woke.
+    TaskSnoozed {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        timestamp: u64,
+    },
+    TaskWoken {
+        task: String,
+        timestamp: u64,
+    },
+    /// As `TaskSnoozed`, for a chat.
+    ChatSnoozed {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        timestamp: u64,
+    },
+    /// Only the latest is kept: the chat's autoclean clock starts again then.
+    ChatWoken {
         chat: String,
         timestamp: u64,
     },
@@ -267,6 +307,7 @@ struct TaskRecord {
     members: Vec<String>,
     /// Task-level events, kept for compaction, tagged with their order.
     events: Vec<(usize, LedgerEvent)>,
+    snooze: Option<Snooze>,
 }
 
 /// An active member folded from its events.
@@ -278,6 +319,8 @@ struct MemberRecord {
     repo_root: Option<PathBuf>,
     branch: String,
     dir: PathBuf,
+    /// Who started it (a member's or chat's id, which may be gone).
+    by: Option<String>,
     history: History,
 }
 
@@ -319,6 +362,10 @@ struct ChatRecord {
     last_turn_at: Option<u64>,
     /// When it was last un-kept: its autoclean clock starts again then.
     unkept_at: Option<u64>,
+    snooze: Option<Snooze>,
+    /// When it last woke from a snooze: its autoclean clock starts again
+    /// then too.
+    woken_at: Option<u64>,
     /// Order of its `ChatCreated`: chats are listed in creation order.
     order: usize,
     history: History,
@@ -334,6 +381,7 @@ struct MessageRecord {
     reply_to: Option<String>,
     sent_at: u64,
     delivered_at: Option<u64>,
+    report: Option<ReportKind>,
     /// Order of its `MessageSent` event.
     seq: usize,
 }
@@ -647,8 +695,19 @@ impl Ledger {
         self.member(&id)
     }
 
-    /// Record a new task with its members.
+    /// Record a new task with its members, which the user started.
     pub fn create_task(&mut self, name: &str, members: &[NewMember]) -> Result<TaskInfo> {
+        self.create_task_by(name, members, None)
+    }
+
+    /// Record a new task with its members, started by the agent of member
+    /// (or chat) `by`.
+    pub fn create_task_by(
+        &mut self,
+        name: &str,
+        members: &[NewMember],
+        by: Option<&str>,
+    ) -> Result<TaskInfo> {
         if name.trim().is_empty() {
             bail!("task name cannot be empty");
         }
@@ -663,17 +722,19 @@ impl Ledger {
             name: name.into(),
             timestamp,
         }];
-        events.extend(self.member_events(name, members, timestamp)?);
+        events.extend(self.member_events(name, members, by, timestamp)?);
         self.append_all(events)?;
         Ok(self.task(name).expect("task just created"))
     }
 
-    /// `MemberAdded` events for new members of `task`, in order. Refused for
-    /// a directory that is already a member's, or given twice.
+    /// `MemberAdded` events for new members of `task`, in order, started by
+    /// `by`. Refused for a directory that is already a member's, or given
+    /// twice.
     fn member_events(
         &self,
         task: &str,
         members: &[NewMember],
+        by: Option<&str>,
         timestamp: u64,
     ) -> Result<Vec<LedgerEvent>> {
         let mut events = Vec::with_capacity(members.len());
@@ -703,6 +764,7 @@ impl Ledger {
                 repo_root: Some(m.repo_root.clone()),
                 branch: m.branch.clone(),
                 dir: m.dir.clone(),
+                by: by.map(str::to_string),
                 timestamp,
             });
         }
@@ -895,6 +957,31 @@ impl Ledger {
         hop: u32,
         reply_to: Option<&str>,
     ) -> Result<MessageInfo> {
+        self.record_message(from, to, text, hop, reply_to, None)
+    }
+
+    /// Record a report about member `from`, which may be gone, to the member
+    /// (or chat) `to` that started it.
+    pub fn send_report(
+        &mut self,
+        from: &str,
+        to: &str,
+        text: &str,
+        hop: u32,
+        report: ReportKind,
+    ) -> Result<MessageInfo> {
+        self.record_message(Some(from), to, text, hop, None, Some(report))
+    }
+
+    fn record_message(
+        &mut self,
+        from: Option<&str>,
+        to: &str,
+        text: &str,
+        hop: u32,
+        reply_to: Option<&str>,
+        report: Option<ReportKind>,
+    ) -> Result<MessageInfo> {
         self.require_owner(to)?;
         let id = new_message_id(|id| self.message_record(id).is_some());
         self.append(LedgerEvent::MessageSent {
@@ -904,9 +991,39 @@ impl Ledger {
             text: text.into(),
             hop,
             reply_to: reply_to.map(str::to_string),
+            report,
             timestamp: now(),
         })?;
         Ok(self.message(&id).expect("message just recorded"))
+    }
+
+    /// Take back a message its recipient's agent did not get. Returns
+    /// whether there was one.
+    pub fn withdraw_message(&mut self, id: &str) -> Result<bool> {
+        let to = match self.message_record(id) {
+            Some((to, record)) if record.delivered_at.is_none() => to.to_string(),
+            _ => return Ok(false),
+        };
+        self.append(LedgerEvent::MessageWithdrawn {
+            id: id.into(),
+            to,
+            timestamp: now(),
+        })?;
+        Ok(true)
+    }
+
+    /// Whether member `member` still owes a result to the member (or chat)
+    /// `starter` that started it: no report of a turn it finished went out
+    /// since `starter` last wrote to it, or at all.
+    pub fn owes_result(&self, member: &str, starter: &str) -> bool {
+        let last = |to: &str, from: &str, report: Option<ReportKind>| {
+            let mut messages = self.state.history(to)?.messages.iter().rev();
+            messages
+                .find(|m| m.from.as_deref() == Some(from) && m.report == report)
+                .map(|m| m.seq)
+        };
+        let result = last(starter, member, Some(ReportKind::Finished));
+        result.is_none() || result < last(member, starter, None)
     }
 
     /// Record that a message reached its recipient's agent. Returns the
@@ -980,6 +1097,8 @@ impl Ledger {
             .unwrap_or_default();
         sent.iter()
             .rev()
+            // What tam reports of an agent is no message of that agent's.
+            .filter(|m| m.report.is_none())
             .filter(|m| m.from.as_deref() == Some(from) && m.sent_at >= since)
             .find(|m| {
                 !answers
@@ -1013,6 +1132,7 @@ impl Ledger {
             reply_to: m.reply_to.clone(),
             sent_at: m.sent_at,
             delivered_at: m.delivered_at,
+            report: m.report,
         }
     }
 }
@@ -1033,6 +1153,7 @@ impl State {
                         created_at,
                         members: Vec::new(),
                         events: vec![(seq, event)],
+                        snooze: None,
                     },
                 );
             }
@@ -1043,6 +1164,7 @@ impl State {
                 repo_root,
                 branch,
                 dir,
+                by,
                 ..
             } => {
                 if self.members.contains_key(member) {
@@ -1059,6 +1181,7 @@ impl State {
                     repo_root: repo_root.clone(),
                     branch: branch.clone(),
                     dir: dir.clone(),
+                    by: by.clone(),
                     history: History::default(),
                 };
                 let id = member.id.clone();
@@ -1142,6 +1265,7 @@ impl State {
                 text,
                 hop,
                 reply_to,
+                report,
                 timestamp,
             } => {
                 let Some(record) = self.history_mut(to) else {
@@ -1158,6 +1282,7 @@ impl State {
                     reply_to: reply_to.clone(),
                     sent_at: *timestamp,
                     delivered_at: None,
+                    report: *report,
                     seq,
                 });
                 record.events.push((seq, event));
@@ -1174,6 +1299,16 @@ impl State {
                 }
                 message.delivered_at = Some(*timestamp);
                 record.events.push((seq, event));
+            }
+            LedgerEvent::MessageWithdrawn { id, to, .. } => {
+                // Kept nowhere: compaction drops it with the message.
+                let Some(record) = self.history_mut(to) else {
+                    return;
+                };
+                record.messages.retain(|m| m.id != *id);
+                record.events.retain(
+                    |(_, e)| !matches!(e, LedgerEvent::MessageSent { id: sent, .. } if sent == id),
+                );
             }
             LedgerEvent::MemberDropped { member, .. } => {
                 // Kept nowhere: compaction drops the member's events with it.
@@ -1219,6 +1354,8 @@ impl State {
                     keep: false,
                     last_turn_at: None,
                     unkept_at: None,
+                    snooze: None,
+                    woken_at: None,
                     order: seq,
                     history: History::default(),
                 };
@@ -1261,6 +1398,58 @@ impl State {
                 // Kept nowhere: compaction drops the chat's events with it.
                 self.chats.remove(chat);
                 self.chat_sessions.remove(chat);
+            }
+            LedgerEvent::TaskSnoozed {
+                task,
+                until,
+                timestamp,
+            } => {
+                let Some(record) = self.tasks.get_mut(task) else {
+                    return;
+                };
+                record.snooze = Some(Snooze {
+                    at: *timestamp,
+                    until: *until,
+                });
+                record
+                    .events
+                    .retain(|(_, e)| !matches!(e, LedgerEvent::TaskSnoozed { .. }));
+                record.events.push((seq, event));
+            }
+            LedgerEvent::TaskWoken { task, .. } => {
+                // Nothing to keep: a task is awake by default.
+                if let Some(record) = self.tasks.get_mut(task) {
+                    record.snooze = None;
+                    record
+                        .events
+                        .retain(|(_, e)| !matches!(e, LedgerEvent::TaskSnoozed { .. }));
+                }
+            }
+            LedgerEvent::ChatSnoozed {
+                chat,
+                until,
+                timestamp,
+            } => {
+                let Some(record) = self.chats.get_mut(chat) else {
+                    return;
+                };
+                record.snooze = Some(Snooze {
+                    at: *timestamp,
+                    until: *until,
+                });
+                record.history.replace(seq, event);
+            }
+            LedgerEvent::ChatWoken { chat, timestamp } => {
+                let Some(record) = self.chats.get_mut(chat) else {
+                    return;
+                };
+                record.snooze = None;
+                record.woken_at = Some(*timestamp);
+                record
+                    .history
+                    .events
+                    .retain(|(_, e)| !matches!(e, LedgerEvent::ChatSnoozed { .. }));
+                record.history.replace(seq, event);
             }
         }
     }
@@ -1326,15 +1515,19 @@ impl State {
             run_count: chat.history.runs.len(),
             title: claude.title,
             last_prompt: claude.last_prompt,
+            snooze: chat.snooze.map(Box::new),
         }
     }
 
     /// When autoclean closes the chat: `chat_limit` after its latest turn,
-    /// un-keep or creation (also for one made from an existing session:
-    /// its clock starts in tam). `None` when it is kept or autoclean off.
+    /// un-keep, wake-up or creation (also for one made from an existing
+    /// session: its clock starts in tam). `None` when it is kept or snoozed,
+    /// or autoclean off.
     fn closes_at(&self, chat: &ChatRecord) -> Option<u64> {
-        let limit = self.chat_limit.filter(|_| !chat.keep)?;
-        let since = [chat.last_turn_at, chat.unkept_at]
+        let limit = self
+            .chat_limit
+            .filter(|_| !chat.keep && chat.snooze.is_none())?;
+        let since = [chat.last_turn_at, chat.unkept_at, chat.woken_at]
             .into_iter()
             .flatten()
             .fold(chat.created_at, u64::max);
@@ -1378,11 +1571,13 @@ impl State {
                     branch: m.branch.clone(),
                     dir: m.dir.clone(),
                     health: self.observed.get(&m.id).and_then(|o| o.health.clone()),
+                    by: m.by.clone(),
                 })
                 .collect(),
             created_at: task.created_at,
             run_count,
             last_activity: Some(last_activity),
+            snooze: task.snooze.map(Box::new),
         }
     }
 
@@ -1467,11 +1662,29 @@ impl Ledger {
     /// Add worktrees to an existing task as new members (they join last, in
     /// order), all or none. Returns the updated task.
     pub fn add_members(&mut self, task: &str, members: &[NewMember]) -> Result<TaskInfo> {
+        self.add_members_by(task, members, None)
+    }
+
+    /// [`Ledger::add_members`], started by the agent of member (or chat)
+    /// `by`.
+    pub fn add_members_by(
+        &mut self,
+        task: &str,
+        members: &[NewMember],
+        by: Option<&str>,
+    ) -> Result<TaskInfo> {
         self.require(task)?;
         if members.is_empty() {
             bail!("no member to add to task '{}'", task);
         }
-        let events = self.member_events(task, members, now())?;
+        let mut events = self.member_events(task, members, by, now())?;
+        // There is something to do in it now.
+        if self.snoozed(&Entry::Task(task.into())).is_some() {
+            events.push(LedgerEvent::TaskWoken {
+                task: task.into(),
+                timestamp: now(),
+            });
+        }
         self.append_all(events)?;
         Ok(self.task(task).expect("task exists"))
     }
@@ -1522,6 +1735,47 @@ impl Ledger {
             Ok((_, found)) if found.id == member.id => member.name.clone(),
             _ => task.member_label(member),
         }
+    }
+
+    /// How member (or chat) `caller`'s agent can name `owner`: a member as
+    /// [`Ledger::address`] says, a chat by its id.
+    pub fn address_of(&self, caller: &str, owner: &Owner) -> String {
+        match owner {
+            Owner::Member(task, member) => self.address(caller, task, member),
+            Owner::Chat(chat) => chat.id.clone(),
+        }
+    }
+}
+
+/// Who started whom: a member has a starter when an agent ran `tam new`.
+impl Ledger {
+    /// The member or chat whose agent started member `id`, while it is
+    /// still there.
+    pub fn starter(&self, id: &str) -> Option<Owner> {
+        self.owner(self.starter_id(id)?)
+    }
+
+    pub fn starter_id(&self, id: &str) -> Option<&str> {
+        let by = self.state.members.get(id)?.by.as_deref()?;
+        self.knows(by).then_some(by)
+    }
+
+    /// Whether `id` is a member's or a chat's.
+    pub fn knows(&self, id: &str) -> bool {
+        self.state.history(id).is_some()
+    }
+
+    /// The members that the agent of member (or chat) `id` started and that
+    /// are still there, with their tasks: by task, in join order.
+    pub fn started(&self, id: &str) -> Vec<(TaskInfo, MemberInfo)> {
+        let mine = |m: &&MemberInfo| m.by.as_deref() == Some(id);
+        let tasks = self.tasks().into_iter();
+        tasks
+            .flat_map(|task| {
+                let members: Vec<MemberInfo> = task.members.iter().filter(mine).cloned().collect();
+                members.into_iter().map(move |m| (task.clone(), m))
+            })
+            .collect()
     }
 }
 
@@ -1794,6 +2048,102 @@ impl Ledger {
     }
 }
 
+/// What the list shows, and a snooze covers: a task (its name), or a chat
+/// (its id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Task(String),
+    Chat(String),
+}
+
+/// Snoozes: tasks and chats out of the list for a time (`tam snooze`).
+impl Ledger {
+    /// The task of a member, or the chat, with this id.
+    pub fn entry_of(&self, id: &str) -> Option<Entry> {
+        match self.member_task(id) {
+            Some(task) => Some(Entry::Task(task.to_string())),
+            None => self.is_chat(id).then(|| Entry::Chat(id.to_string())),
+        }
+    }
+
+    /// The entry's snooze; `None` when it is awake (or gone).
+    pub fn snoozed(&self, entry: &Entry) -> Option<Snooze> {
+        match entry {
+            Entry::Task(name) => self.state.tasks.get(name)?.snooze,
+            Entry::Chat(id) => self.state.chats.get(id)?.snooze,
+        }
+    }
+
+    /// Put an entry out of the list until `until` (`None`: until something
+    /// wakes it), or change when it wakes.
+    pub fn snooze(&mut self, entry: &Entry, until: Option<u64>) -> Result<()> {
+        let timestamp = now();
+        let event = match entry {
+            Entry::Task(name) => {
+                self.require(name)?;
+                LedgerEvent::TaskSnoozed {
+                    task: name.clone(),
+                    until,
+                    timestamp,
+                }
+            }
+            Entry::Chat(id) => {
+                self.require_chat(id)?;
+                LedgerEvent::ChatSnoozed {
+                    chat: id.clone(),
+                    until,
+                    timestamp,
+                }
+            }
+        };
+        self.append(event)
+    }
+
+    /// Bring an entry back to the list. Returns the snooze that ends;
+    /// `None` when it was awake.
+    pub fn wake(&mut self, entry: &Entry) -> Result<Option<Snooze>> {
+        let Some(snooze) = self.snoozed(entry) else {
+            return Ok(None);
+        };
+        let timestamp = now();
+        self.append(match entry {
+            Entry::Task(name) => LedgerEvent::TaskWoken {
+                task: name.clone(),
+                timestamp,
+            },
+            Entry::Chat(id) => LedgerEvent::ChatWoken {
+                chat: id.clone(),
+                timestamp,
+            },
+        })?;
+        Ok(Some(snooze))
+    }
+
+    /// The entries whose snooze ends by `now`.
+    pub fn snoozes_over(&self, now: u64) -> Vec<Entry> {
+        let over = |snooze: Option<Snooze>| snooze?.until.filter(|at| *at <= now);
+        let tasks = self.state.tasks.values();
+        let chats = self.state.chats.values();
+        tasks
+            .filter(|t| over(t.snooze).is_some())
+            .map(|t| Entry::Task(t.name.clone()))
+            .chain(
+                chats
+                    .filter(|c| over(c.snooze).is_some())
+                    .map(|c| Entry::Chat(c.id.clone())),
+            )
+            .collect()
+    }
+
+    /// The event telling clients an entry changed (`None`: it is gone).
+    pub fn entry_updated(&self, entry: &Entry) -> Option<Event> {
+        match entry {
+            Entry::Task(name) => self.task(name).map(|task| Event::TaskUpdated { task }),
+            Entry::Chat(id) => self.chat(id).map(|chat| Event::ChatUpdated { chat }),
+        }
+    }
+}
+
 /// Tasks' briefs: what their members work from.
 impl Ledger {
     /// The task's brief: the reference the user gave, `None` for the local
@@ -1865,8 +2215,33 @@ impl Ledger {
                 timestamp,
             });
         }
+        events.extend(self.merged_snooze(into, from, timestamp));
         self.append_all(events)?;
         Ok(self.task(into).expect("task exists"))
+    }
+
+    /// What merging tasks `from` into `into` does to its snooze: it stays
+    /// out of the list only when all of them were, until the first of them
+    /// would have woken.
+    fn merged_snooze(&self, into: &str, from: &[String], timestamp: u64) -> Option<LedgerEvent> {
+        let snooze = |task: &str| self.snoozed(&Entry::Task(task.into()));
+        let current = snooze(into)?;
+        let Some(others) = from.iter().map(|t| snooze(t)).collect::<Option<Vec<_>>>() else {
+            return Some(LedgerEvent::TaskWoken {
+                task: into.into(),
+                timestamp,
+            });
+        };
+        let until = others
+            .iter()
+            .chain([&current])
+            .filter_map(|snooze| snooze.until)
+            .min();
+        (until != current.until).then(|| LedgerEvent::TaskSnoozed {
+            task: into.into(),
+            until,
+            timestamp,
+        })
     }
 
     /// Move a member out of its task into a new task `name`. Refused for a
@@ -2073,6 +2448,7 @@ impl Migration {
                         repo_root: None,
                         branch: name,
                         dir,
+                        by: None,
                         timestamp,
                     },
                 ];
@@ -2298,6 +2674,7 @@ mod tests {
             repo_root: None,
             branch: task.into(),
             dir: dir.into(),
+            by: None,
             timestamp: ts,
         }
     }
@@ -2407,6 +2784,7 @@ mod tests {
             repo_root: None,
             branch: "main".into(),
             dir: "/1".into(),
+            by: None,
             history: History::default(),
         };
         let two = MemberRecord {
@@ -3409,6 +3787,51 @@ mod tests {
     }
 
     #[test]
+    fn a_report_can_be_taken_back_until_delivered() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let mut ledger = open(&tmp);
+        let a = create(&mut ledger, "a", "/w/a");
+        let b = create(&mut ledger, "b", "/w/b");
+        let finished = ReportKind::Finished;
+        assert!(ledger.owes_result(&b, &a), "it never gave one");
+        let first = ledger.send_report(&b, &a, "one", 1, finished).unwrap();
+        assert_eq!((first.report, first.reply_to), (Some(finished), None));
+        assert!(!ledger.owes_result(&b, &a));
+        // tam wrote it: nothing the other one could answer.
+        assert_eq!(ledger.unanswered_message(&b, &a, 0), None);
+
+        assert!(ledger.withdraw_message(&first.id).unwrap());
+        assert!(!ledger.withdraw_message(&first.id).unwrap(), "once");
+        assert!(ledger.message(&first.id).is_none());
+        assert!(ledger.owes_result(&b, &a), "it did not get there");
+        let second = ledger.send_report(&b, &a, "two", 1, finished).unwrap();
+        ledger.message_delivered(&second.id).unwrap();
+        assert!(!ledger.withdraw_message(&second.id).unwrap(), "it was read");
+
+        // Other reports are no result; what it is asked next wants another.
+        for kind in [ReportKind::Failed, ReportKind::Question] {
+            ledger.send_report(&b, &a, "x", 1, kind).unwrap();
+        }
+        assert!(!ledger.owes_result(&b, &a));
+        ledger
+            .send_message(None, &b, "the user's", 0, None)
+            .unwrap();
+        assert!(!ledger.owes_result(&b, &a));
+        ledger.send_message(Some(&a), &b, "more", 1, None).unwrap();
+        assert!(ledger.owes_result(&b, &a));
+        drop(ledger);
+
+        // The one taken back leaves the file at the next start.
+        let (ledger, report) = Ledger::open(&path).unwrap();
+        assert_eq!(report.compacted, 2);
+        assert!(ledger.owes_result(&b, &a));
+        assert_eq!(ledger.message(&second.id).unwrap().report, Some(finished));
+        assert_eq!(ledger.pending_messages(&a).len(), 2);
+        assert!(!event_types(&path).iter().any(|t| t == "message_withdrawn"));
+    }
+
+    #[test]
     fn last_response_outlives_the_run_and_a_reopen() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("ledger.jsonl");
@@ -3535,6 +3958,59 @@ mod tests {
 
     fn names(task: &TaskInfo) -> Vec<&str> {
         task.members.iter().map(|m| m.name.as_str()).collect()
+    }
+
+    #[test]
+    fn who_started_a_member_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let mut ledger = open(&tmp);
+        let chat = ledger
+            .create_chat(Path::new("/src/app"), "claude", Some("plan"), None)
+            .unwrap();
+        let own = create(&mut ledger, "own", "/w/app--own");
+        assert_eq!((ledger.starter(&own), ledger.started(&own)), (None, vec![]));
+
+        let feat = [new_member("app", "feat", "/w/app--feat")];
+        let feat = ledger.create_task_by("feat", &feat, Some(&chat.id));
+        let app = feat.unwrap().members[0].id.clone();
+        let web = [new_member("web", "feat", "/w/web--feat")];
+        let web = ledger.add_members_by("feat", &web, Some(&app)).unwrap();
+        let web = web.members[1].id.clone();
+        let starter = |ledger: &Ledger, id: &str| ledger.starter(id).map(|o| o.id().to_string());
+        let started = |ledger: &Ledger, id: &str| -> Vec<String> {
+            let started = ledger.started(id).into_iter();
+            started.map(|(t, m)| t.member_label(&m)).collect()
+        };
+        let check = |ledger: &Ledger, web_label: &str, app_label: &str| {
+            assert_eq!(starter(ledger, &app).as_deref(), Some(chat.id.as_str()));
+            assert_eq!(starter(ledger, &web).as_deref(), Some(app.as_str()));
+            assert_eq!(started(ledger, &chat.id), [app_label]);
+            assert_eq!(started(ledger, &app), [web_label]);
+            assert!(started(ledger, &own).is_empty());
+        };
+        check(&ledger, "feat/web", "feat/app");
+        let owner = |id: &str| ledger.owner(id).unwrap();
+        assert_eq!(ledger.address_of(&web, &owner(&app)), "app");
+        assert_eq!(ledger.address_of(&app, &owner(&chat.id)), chat.id);
+        assert_eq!(ledger.address_of(&chat.id, &owner(&app)), "feat/app");
+
+        // Moved to a task of its own, and over a restart (which compacts).
+        ledger.split_member(&web, "ui").unwrap();
+        drop(ledger);
+        let mut ledger = open(&tmp);
+        check(&ledger, "ui", "feat");
+        assert_eq!(ledger.member(&web).unwrap().1.by, Some(app.clone()));
+
+        // One closed since is nobody's starter: its id stays recorded.
+        ledger.close_chat(&chat.id).unwrap();
+        assert_eq!(ledger.starter(&app), None);
+        assert_eq!(ledger.member(&app).unwrap().1.by, Some(chat.id.clone()));
+        drop(ledger);
+
+        let lines = fs::read_to_string(&path).unwrap();
+        let line = lines.lines().find(|l| l.contains(&own)).unwrap();
+        assert!(!line.contains("\"by\""), "{line}");
     }
 
     #[test]
@@ -4258,5 +4734,110 @@ mod tests {
         );
         assert_eq!(ledger.pending_messages("m-00000001").len(), 1);
         assert!(ledger.chats().is_empty());
+    }
+
+    #[test]
+    fn snoozes_are_folded_and_only_the_current_ones_kept() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let (task, chat);
+        {
+            let mut ledger = open(&tmp);
+            create(&mut ledger, "fix", "/w/app--fix");
+            create(&mut ledger, "other", "/w/app--other");
+            task = Entry::Task("fix".into());
+            let id = ledger
+                .create_chat(Path::new("/src/app"), "claude", None, None)
+                .unwrap()
+                .id;
+            chat = Entry::Chat(id);
+            for entry in [&task, &chat] {
+                assert_eq!(ledger.snoozed(entry), None);
+                assert_eq!(ledger.wake(entry).unwrap(), None, "awake already");
+                ledger.snooze(entry, Some(50)).unwrap();
+                ledger.snooze(entry, None).unwrap();
+                assert_eq!(ledger.snoozed(entry).unwrap().until, None);
+                ledger.snooze(entry, Some(90)).unwrap();
+            }
+            let other = Entry::Task("other".into());
+            ledger.snooze(&other, None).unwrap();
+            assert!(ledger.wake(&other).unwrap().is_some());
+            assert!(ledger.snooze(&Entry::Task("nope".into()), None).is_err());
+            assert!(ledger.snooze(&Entry::Chat("c-0".into()), None).is_err());
+            assert_eq!(ledger.snoozes_over(89), []);
+            assert_eq!(ledger.snoozes_over(90), [task.clone(), chat.clone()]);
+        }
+        // Compacted at the first open, the same after the next.
+        for _ in 0..2 {
+            let ledger = open(&tmp);
+            assert_eq!(ledger.snoozed(&task).unwrap().until, Some(90));
+            assert_eq!(ledger.task("fix").unwrap().snooze.unwrap().until, Some(90));
+            assert_eq!(ledger.snoozed(&chat).unwrap().until, Some(90));
+            assert_eq!(ledger.task("other").unwrap().snooze, None);
+        }
+        let count = |kind: &str| event_types(&path).iter().filter(|t| *t == kind).count();
+        assert_eq!(count("task_snoozed"), 1);
+        assert_eq!(count("task_woken"), 0);
+        assert_eq!(count("chat_snoozed"), 1);
+
+        // Woken, a chat keeps when: its autoclean clock started again.
+        let mut ledger = open(&tmp);
+        ledger.set_chat_limit(Some(Duration::from_secs(1000)));
+        let Entry::Chat(id) = &chat else { panic!() };
+        assert_eq!(ledger.chat(id).unwrap().closes_at, None);
+        ledger.wake(&chat).unwrap();
+        drop(ledger);
+        assert_eq!(count("chat_snoozed"), 3 - 2, "until it is compacted");
+        let mut ledger = open(&tmp);
+        ledger.set_chat_limit(Some(Duration::from_secs(1000)));
+        assert!(ledger.chat(id).unwrap().closes_at.unwrap() + 5 >= now() + 1000);
+        assert_eq!((count("chat_snoozed"), count("chat_woken")), (0, 1));
+    }
+
+    #[test]
+    fn a_merged_task_stays_snoozed_only_if_all_its_parts_were() {
+        // (into, from): the snoozes before; the one after.
+        let until = |at: u64| Some(Some(at));
+        for (into, from, after) in [
+            (until(50), [until(40), until(60)], until(40)),
+            (until(50), [until(60), Some(None)], until(50)),
+            (Some(None), [Some(None), until(60)], until(60)),
+            (Some(None), [Some(None), Some(None)], Some(None)),
+            (until(50), [None, until(60)], None),
+            (None, [until(50), until(60)], None),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut ledger = open(&tmp);
+            for (name, snooze) in [("into", into), ("a", from[0]), ("b", from[1])] {
+                create(&mut ledger, name, &format!("/w/{name}"));
+                if let Some(until) = snooze {
+                    ledger.snooze(&Entry::Task(name.into()), until).unwrap();
+                }
+            }
+            ledger
+                .merge_tasks("into", &["a".to_string(), "b".to_string()])
+                .unwrap();
+            let snooze = |ledger: &Ledger| ledger.task("into").unwrap().snooze.map(|s| s.until);
+            assert_eq!(snooze(&ledger), after, "{into:?} {from:?}");
+            drop(ledger);
+            assert_eq!(snooze(&open(&tmp)), after, "{into:?} {from:?}, reloaded");
+        }
+    }
+
+    #[test]
+    fn a_member_joining_or_split_off_is_awake() {
+        let tmp = TempDir::new().unwrap();
+        let mut ledger = open(&tmp);
+        create(&mut ledger, "fix", "/w/app--fix");
+        let fix = Entry::Task("fix".into());
+        ledger.snooze(&fix, None).unwrap();
+        let task = ledger
+            .add_member("fix", &new_member("web", "fix", "/w/web--fix"))
+            .unwrap();
+        assert_eq!(task.snooze, None, "something to do in it");
+        ledger.snooze(&fix, None).unwrap();
+        let split = ledger.split_member(&task.members[1].id, "web").unwrap();
+        assert_eq!(split.snooze, None);
+        assert!(ledger.snoozed(&fix).is_some());
     }
 }

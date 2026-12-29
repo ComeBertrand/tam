@@ -21,7 +21,8 @@ use crate::activity::{self, Activity, ConnStats};
 use crate::agent::Agent;
 use crate::answer::{self, Delivery};
 use crate::autoclean;
-use crate::inbox::{self, Handover, Inbox, ReplyOutcome};
+use crate::background;
+use crate::inbox::{self, Handover, Inbox, PromptOrigin, ReplyOutcome};
 use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
 use crate::provider;
@@ -29,7 +30,16 @@ use crate::pty::{write_pty, CatchUp, Pty};
 use crate::scope;
 use crate::sessions;
 use crate::shell::{self, Place, Shell};
+use crate::turns::{Started, Turns, HOLD};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
+
+mod ask;
+mod reports;
+mod seen;
+mod snooze;
+mod turns;
+
+use reports::{Gone, Reports};
 
 pub struct Daemon {
     socket_path: PathBuf,
@@ -38,6 +48,10 @@ pub struct Daemon {
     chat_sessions_every: Duration,
     autoclean: autoclean::Source,
     autoclean_every: Duration,
+    background_hold: Duration,
+    report_after: Duration,
+    keep_turns: Option<u32>,
+    hold_turns: Duration,
     idle_timeout: Duration,
     /// Where the activity log goes; `None`: next to the ledger, as the
     /// config says (see [`activity`]).
@@ -72,11 +86,20 @@ struct DaemonState {
     idle_deadline: Option<Instant>,
     /// How long the daemon stays up with no agent, no shell and no client.
     idle_timeout: Duration,
+    /// How long work in the background holds the end of a turn.
+    background_hold: Duration,
     /// Message delivery state (the messages are in the ledger).
     inbox: Inbox,
+    /// What the agents that started members are to be told of them.
+    reports: Reports,
+    /// The members' turns kept for `tam diff --turn`.
+    turns: Turns,
     /// What changed in a member's task since its agent last heard (merge,
     /// split), by member id: told at its next prompt or tool call.
     peer_changes: HashMap<String, Vec<String>>,
+    /// The answers other agents gave, by the agent that asked, until it is
+    /// told whose they are.
+    answered: HashMap<String, ask::Answered>,
     /// Permission requests agents' hooks wait on, for clients to answer.
     asks: answer::Asks,
     /// The activity log (see [`activity`]).
@@ -119,6 +142,10 @@ impl Daemon {
             chat_sessions_every: CHAT_SESSION_INTERVAL,
             autoclean: autoclean::Source::default(),
             autoclean_every: autoclean::INTERVAL,
+            background_hold: background::HOLD,
+            report_after: reports::SETTLE,
+            keep_turns: None,
+            hold_turns: HOLD,
             idle_timeout: IDLE_TIMEOUT,
             activity: None,
             conn_stats_after: CONN_STATS_AFTER,
@@ -143,6 +170,34 @@ impl Daemon {
     /// instead of [`IDLE_TIMEOUT`].
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    /// Have work in the background hold the end of a turn for `hold` instead
+    /// of [`background::HOLD`].
+    pub fn background_hold(mut self, hold: Duration) -> Self {
+        self.background_hold = hold;
+        self
+    }
+
+    /// Tell the agent that started another how its turn ended `after` that
+    /// instead of [`reports::SETTLE`].
+    pub fn report_after(mut self, after: Duration) -> Self {
+        self.report_after = after;
+        self
+    }
+
+    /// Keep the last `keep` turns of each member, whatever `[turns] keep`
+    /// says.
+    pub fn keep_turns(mut self, keep: u32) -> Self {
+        self.keep_turns = Some(keep);
+        self
+    }
+
+    /// Have an agent wait `hold` for the snapshot of its worktree at the
+    /// start of a turn, instead of [`crate::turns::HOLD`].
+    pub fn hold_turns(mut self, hold: Duration) -> Self {
+        self.hold_turns = hold;
         self
     }
 
@@ -227,6 +282,9 @@ impl Daemon {
             "malformed": report.malformed.len(),
         });
 
+        let turns = Turns::new(&self.ledger_path, self.keep_turns, self.hold_turns);
+        turns.sweep(|id| ledger.member(id).is_some());
+
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let state = Arc::new(Mutex::new(DaemonState {
             agents: HashMap::new(),
@@ -243,12 +301,18 @@ impl Daemon {
             connected_clients: Arc::new(AtomicUsize::new(0)),
             idle_deadline: None,
             idle_timeout: self.idle_timeout,
+            background_hold: self.background_hold,
             inbox: Inbox::default(),
+            reports: Reports::new(self.report_after),
+            turns,
             peer_changes: HashMap::new(),
+            answered: HashMap::new(),
             asks: answer::Asks::default(),
             activity: activity.clone(),
         }));
 
+        // Snoozes that ended while no daemon ran, before a client sees them.
+        state.lock().await.wake_due();
         // Chats past their time are closed before any client sees them.
         let mut autoclean = self.autoclean.clone();
         clean_chats(&state, &mut autoclean).await;
@@ -410,6 +474,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
         state.reap_exited();
         // What runs in the shells, and where they are.
         state.watch_shells();
+        state.wake_due();
 
         // Check for state changes
         let changes: Vec<(String, AgentState, AgentState, Duration)> = state
@@ -426,24 +491,10 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
             let Some(info) = state.agent_info(&id) else {
                 continue;
             };
-            let notified = notify_config.as_ref().is_some_and(|cfg| {
-                // A member's task, a chat's label.
-                let name = match state.ledger.chat(&id) {
-                    Some(chat) => chat.label(),
-                    None => info.task.clone().unwrap_or_else(|| id.clone()),
-                };
-                notify::fire_if_matching(
-                    cfg,
-                    &Notification {
-                        id: &id,
-                        task: &name,
-                        old,
-                        new,
-                        detail: &info.detail,
-                        viewers: info.viewers,
-                    },
-                )
-            });
+            // Ready, but not done: told when its background work had its
+            // time (below), if no other turn starts.
+            let busy = info.is_busy();
+            let notified = !busy && state.notify(notify_config.as_ref(), old, new, &info);
             let detail = &info.detail;
             state.activity.record(
                 "agent.state",
@@ -456,12 +507,16 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
                     "prev_ms": activity::ms(held),
                     "viewers": info.viewers,
                     "notified": notified,
+                    "busy": busy.then_some(true),
                     "tool": detail.pending.as_ref().and_then(|p| p.tool.clone()),
                     "error": detail.error.as_ref().map(|e| activity::cut(&e.kind, 100)),
                 }),
             );
             let _ = state.event_tx.send(Event::StateChange { id, old, new });
         }
+        state.see_viewed();
+        state.holds_over(notify_config.as_ref());
+        state.send_reports();
 
         // Auto-shutdown: if no agents, shells and clients, start countdown
         let has_agents = !state.agents.is_empty() || !state.shells.is_empty();
@@ -547,6 +602,64 @@ impl DaemonState {
         let _ = self.event_tx.send(event);
     }
 
+    /// Notify the user of an agent's change of state, if the config says to
+    /// and its task or chat is not snoozed. Returns whether it did.
+    fn notify(
+        &self,
+        config: Option<&NotifyConfig>,
+        old: AgentState,
+        new: AgentState,
+        info: &AgentInfo,
+    ) -> bool {
+        let heard = config.filter(|_| !self.is_snoozed(&info.id));
+        heard.is_some_and(|config| {
+            let name = match self.ledger.chat(&info.id) {
+                Some(chat) => chat.label(),
+                None => info.task.clone().unwrap_or_else(|| info.id.clone()),
+            };
+            notify::fire_if_matching(
+                config,
+                &Notification {
+                    id: &info.id,
+                    task: &name,
+                    old,
+                    new,
+                    detail: &info.detail,
+                    viewers: info.viewers,
+                },
+            )
+        })
+    }
+
+    /// The turns whose end work in the background held until now (see
+    /// [`background`]): the agents are done, clients and the user are told.
+    fn holds_over(&mut self, config: Option<&NotifyConfig>) {
+        let over: Vec<String> = self
+            .agents
+            .iter_mut()
+            .filter_map(|(id, agent)| agent.check_hold_over().then(|| id.clone()))
+            .collect();
+        for id in over {
+            let Some(info) = self.agent_info(&id) else {
+                continue;
+            };
+            info!(id = %id, "background work had its time: done");
+            let notified =
+                !info.detail.seen && self.notify(config, AgentState::Working, info.state, &info);
+            let left = info.detail.background.as_ref().map(|b| b.work.len());
+            self.activity.record(
+                "agent.done",
+                json!({
+                    "id": id,
+                    "task": info.task,
+                    "left": left.unwrap_or_default(),
+                    "notified": notified,
+                }),
+            );
+            self.broadcast(Event::AgentUpdated { id, info });
+        }
+    }
+
     /// An agent's info, with the task of its member (none for a chat's).
     fn agent_info(&self, id: &str) -> Option<AgentInfo> {
         let agent = self.agents.get(id)?;
@@ -568,8 +681,12 @@ impl DaemonState {
             .collect();
         for (id, exit_code) in exited {
             info!(id = %id, exit_code = %exit_code, "agent exited");
+            // By itself: nobody stopped it.
+            if exit_code != 0 {
+                self.wake_agent(&id, "crash");
+            }
             if let Some(agent) = self.agents.remove(&id) {
-                self.agent_gone(&id, &agent, exit_code);
+                self.agent_gone(&id, &agent, Gone::Exited(exit_code));
             }
         }
         self.reap_shells();
@@ -638,9 +755,11 @@ impl DaemonState {
             .collect()
     }
 
-    /// An agent was removed from the table: emit `AgentExited` and record the
-    /// end of its member's (or chat's) run.
-    fn agent_gone(&mut self, id: &str, agent: &Agent, exit_code: i32) {
+    /// An agent was removed from the table: emit `AgentExited`, record the
+    /// end of its member's (or chat's) run, and see whether the agent that
+    /// started the member is to be told.
+    fn agent_gone(&mut self, id: &str, agent: &Agent, gone: Gone) {
+        let exit_code = gone.code();
         let mut fields = agent.run_summary();
         fields["id"] = id.into();
         fields["task"] = agent
@@ -657,12 +776,12 @@ impl DaemonState {
         self.inbox.agent_gone(id, agent.owner());
         self.ask_ended(id, "agent_exit", None);
         self.asks.release(id);
-        if let Some(member) = agent.owner() {
-            self.peer_changes.remove(member);
-        }
         let Some(member) = agent.owner() else {
             return;
         };
+        self.peer_changes.remove(member);
+        self.answered.remove(member);
+        self.report_gone(member, agent, gone);
         match self
             .ledger
             .run_ended_with(member, exit_code, agent.response().cloned())
@@ -673,9 +792,10 @@ impl DaemonState {
         }
     }
 
-    /// Take the agents of the task's members out of the table, telling
-    /// clients and recording the end of their runs. The caller kills them.
-    fn take_task_agents(&mut self, task: &str) -> Vec<Agent> {
+    /// Take the agents of the task's members out of the table, for a drop by
+    /// `by`, telling clients and recording the end of their runs. The caller
+    /// kills them.
+    fn take_task_agents(&mut self, task: &str, by: Option<&str>) -> Vec<Agent> {
         let members = self.ledger.member_ids(task);
         let ids: Vec<String> = self
             .agents
@@ -686,7 +806,7 @@ impl DaemonState {
         ids.into_iter()
             .filter_map(|id| {
                 let agent = self.agents.remove(&id)?;
-                self.agent_gone(&id, &agent, -1);
+                self.agent_gone(&id, &agent, Gone::Stopped(by));
                 Some(agent)
             })
             .collect()
@@ -898,7 +1018,8 @@ async fn handle_connection(
                 // Attach takes over the connection — handle it specially
                 let response = if let Request::Attach { id, cols, rows } = request {
                     let attach_resources = {
-                        let state_guard = state.lock().await;
+                        let mut state_guard = state.lock().await;
+                        state_guard.seen_by_user(&id, "viewer");
                         match state_guard.pty(&id) {
                             Some(pty) => {
                                 // Before the replay: it is drawn at this size.
@@ -939,21 +1060,27 @@ async fn handle_connection(
                             screen_watch = None;
                             Response::Ok
                         }
-                        Some(id) => match state.lock().await.pty(&id) {
-                            Some(pty) => {
-                                screen_watch = Some(ScreenWatch {
-                                    changes: pty.screen_changes(),
-                                    id,
-                                    quiet_until: None,
-                                    typing_until: None,
-                                    _viewer: viewing.then(|| Viewer::of(pty.viewers())),
-                                });
-                                Response::Ok
+                        Some(id) => {
+                            let mut state = state.lock().await;
+                            if viewing {
+                                state.seen_by_user(&id, "viewer");
                             }
-                            None => Response::Error {
-                                message: not_found(&id),
-                            },
-                        },
+                            match state.pty(&id) {
+                                Some(pty) => {
+                                    screen_watch = Some(ScreenWatch {
+                                        changes: pty.screen_changes(),
+                                        id,
+                                        quiet_until: None,
+                                        typing_until: None,
+                                        _viewer: viewing.then(|| Viewer::of(pty.viewers())),
+                                    });
+                                    Response::Ok
+                                }
+                                None => Response::Error {
+                                    message: not_found(&id),
+                                },
+                            }
+                        }
                     }
                 } else if let Request::Keys { id, data } = request {
                     let master = state.lock().await.pty(&id).map(Pty::master);
@@ -992,11 +1119,32 @@ async fn handle_connection(
                     // Takes over the connection until the request is over
                     // (the log has the request: `ask.open`, `ask.end`).
                     return handle_wait_answer(buf_reader, writer, &state, &agent_id, &payload).await;
+                } else if let Request::WaitAgents {
+                    members,
+                    until,
+                    timeout_secs,
+                    from,
+                } = request
+                {
+                    let from = from.as_deref();
+                    let wait = handle_wait_agents(&state, &members, until, timeout_secs, from);
+                    tokio::select! {
+                        response = wait => response,
+                        // Else a `tam wait` that was stopped would go on
+                        // holding back its caller's reports.
+                        () = hung_up(&mut buf_reader) => {
+                            let gone = Response::Error {
+                                message: "the client hung up".into(),
+                            };
+                            conn.answered(described, started.elapsed(), &gone);
+                            return Ok(());
+                        }
+                    }
                 } else {
                     dispatch(request, &state).await
                 };
-                // Before the reply: a client gone meanwhile (a `tam wait`
-                // interrupted) fails the write.
+                // Before the reply: a client gone meanwhile (a `tam msg
+                // --wait` interrupted) fails the write.
                 conn.answered(described, started.elapsed(), &response);
                 write_response(&mut writer, &response).await?;
 
@@ -1029,6 +1177,13 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+/// Until the client hangs up; never, once it sent its next request.
+async fn hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
+    if matches!(reader.fill_buf().await, Ok(sent) if !sent.is_empty()) {
+        std::future::pending().await
+    }
 }
 
 /// Bidirectional raw byte relay between a client and an agent's PTY. How
@@ -1133,6 +1288,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     resume_session,
                     prompt,
                     member,
+                    from: None,
                     launch: crate::agent::Launch::default(),
                     prepared: None,
                 },
@@ -1140,7 +1296,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             .await
         }
         Request::List => handle_list(state).await,
-        Request::Kill { id } => handle_kill(state, &id).await,
+        Request::Kill { id, from } => handle_kill(state, &id, from.as_deref()).await,
         Request::Attach { id, .. } => Response::Error {
             message: format!(
                 "attach for '{}' should be handled by connection handler",
@@ -1153,10 +1309,17 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             agent_id,
             event,
             payload,
+            env,
         } => {
-            handle_inbox_hook(state, &agent_id, &event, payload.as_ref()).await;
+            let turn = handle_inbox_hook(state, &agent_id, &event, payload.as_ref()).await;
+            let snapshot = turn.map(|turn| (turn.hold, turns::take(state, turn, env)));
             handle_answer_hook(state, &agent_id, &event, payload.as_ref()).await;
-            handle_hook_event(state, &agent_id, &event, payload.as_ref()).await
+            let response = handle_hook_event(state, &agent_id, &event, payload.as_ref()).await;
+            if let Some((hold, snapshot)) = snapshot {
+                // Past `hold`, the snapshot goes on beside the agent.
+                let _ = tokio::time::timeout(hold, snapshot).await;
+            }
+            response
         }
         Request::Shutdown => handle_shutdown(state).await,
         Request::CreateTask { name, members } => handle_create_task(state, &name, &members).await,
@@ -1204,7 +1367,15 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             name,
             force,
             delete_branch,
-        } => handle_drop(state, &name, force, delete_branch).await,
+            from,
+        } => {
+            let how = DropHow {
+                force,
+                delete_branch,
+                by: state.lock().await.sender_member(from.as_deref()),
+            };
+            handle_drop(state, &name, &how).await
+        }
         Request::Subscribe => Response::Error {
             message: "subscribe should be handled by connection handler".into(),
         },
@@ -1231,6 +1402,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             prompt,
             env,
             wrapper,
+            from,
         } => {
             handle_run_agent(
                 state,
@@ -1240,6 +1412,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     session,
                     args,
                     prompt,
+                    from,
                     launch: crate::agent::Launch {
                         env,
                         wrapper,
@@ -1302,18 +1475,30 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             }
         }
         Request::GetOutcomes { members } => handle_get_outcomes(state, &members).await,
-        Request::WaitAgents {
-            members,
-            until,
-            timeout_secs,
-        } => handle_wait_agents(state, &members, until, timeout_secs).await,
+        Request::Seen { responses, from } => {
+            seen::handle_seen(state, &responses, from.as_deref()).await
+        }
+        Request::WaitAgents { .. } => Response::Error {
+            message: "wait_agents should be handled by connection handler".into(),
+        },
         Request::CreateMembers {
             task,
             members,
             source,
             join,
             env,
-        } => handle_create_members(state, &task, members, source, join, env).await,
+            from,
+        } => {
+            let new = NewMembers {
+                task,
+                members,
+                source,
+                join,
+                from,
+            };
+            handle_create_members(state, new, env).await
+        }
+        Request::ListTurns { member } => turns::handle_list(state, &member).await,
         Request::GetBrief { task } => handle_get_brief(state, &task).await,
         Request::SetBrief { task, brief } => handle_set_brief(state, &task, brief).await,
         Request::MergeTasks { into, from } => handle_merge_tasks(state, &into, &from).await,
@@ -1323,7 +1508,12 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::WaitAnswer { .. } => Response::Error {
             message: "wait_answer should be handled by connection handler".into(),
         },
-        Request::Answer { agent, ask, answer } => handle_answer(state, &agent, &ask, answer).await,
+        Request::Answer {
+            agent,
+            ask,
+            answer,
+            from,
+        } => handle_answer(state, &agent, &ask, answer, from.as_deref()).await,
         Request::CreateChat {
             dir,
             name,
@@ -1376,6 +1566,8 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         }
         Request::CloseShell { id } => handle_close_shell(state, &id).await,
         Request::RenameShell { id, name } => handle_rename_shell(state, &id, name.as_deref()).await,
+        Request::Snooze { target, until } => snooze::handle_snooze(state, &target, until).await,
+        Request::Wake { target } => snooze::handle_wake(state, &target).await,
     }
 }
 
@@ -1395,6 +1587,8 @@ struct SpawnSpec {
     resume_session: Option<String>,
     prompt: Option<String>,
     member: Option<String>,
+    /// The caller's agent id (`RunAgent`).
+    from: Option<String>,
     /// The client's environment (`RunAgent`); never kept.
     launch: crate::agent::Launch,
     /// The start prepared in `dir` (`RunAgent`), else prepared here.
@@ -1410,6 +1604,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         resume_session,
         prompt,
         member,
+        from,
         mut launch,
         prepared,
     } = spec;
@@ -1531,9 +1726,15 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
     match spawned {
         Ok(mut agent) => {
             info!(id = %id, provider = %provider, dir = %dir.display(), "spawned agent");
+            let by = state.sender_member(from.as_deref());
             agent.set_owner(member.clone());
             agent.set_readable(readable);
+            agent.set_hold(state.background_hold);
+            agent.set_prompt_given(prompt.is_some() && by.is_some());
             state.agents.insert(id.clone(), agent);
+            if let Some(member) = &member {
+                state.agent_started(member, prompt.is_some(), by.as_deref());
+            }
             let info = state.agent_info(&id).expect("agent just inserted");
             state.broadcast(Event::AgentSpawned {
                 id: id.clone(),
@@ -1559,6 +1760,8 @@ struct RunSpec {
     session: SessionChoice,
     args: Vec<String>,
     prompt: Option<String>,
+    /// The caller's agent id.
+    from: Option<String>,
     /// The client's environment; never kept.
     launch: crate::agent::Launch,
 }
@@ -1572,6 +1775,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
         session,
         args,
         prompt,
+        from,
         launch,
     } = spec;
 
@@ -1649,6 +1853,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
             resume_session: resume_session.clone(),
             prompt,
             member: Some(member),
+            from,
             launch,
             prepared: Some(prepared),
         },
@@ -1656,6 +1861,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
     .await;
     match response {
         Response::Spawned { id } => Response::Running {
+            held: state.lock().await.holds_reports(&id),
             id,
             resumed: resume_session,
         },
@@ -1679,7 +1885,7 @@ async fn handle_list(state: &Arc<Mutex<DaemonState>>) -> Response {
     Response::Agents { agents }
 }
 
-async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str) -> Response {
+async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str, from: Option<&str>) -> Response {
     let mut state = state.lock().await;
     if state.shells.contains_key(id) {
         return Response::Error {
@@ -1690,7 +1896,8 @@ async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str) -> Response {
     match state.agents.remove(id) {
         Some(agent) => {
             info!(id = %id, "killing agent");
-            state.agent_gone(id, &agent, -1);
+            let by = state.sender_member(from);
+            state.agent_gone(id, &agent, Gone::Stopped(by.as_deref()));
             // Kill process in background — don't block the lock
             tokio::task::spawn_blocking(move || {
                 agent.kill_and_drop();
@@ -1762,8 +1969,15 @@ async fn handle_hook_event(
     info!(id = %agent_id, event = %event, result = ?result, "hook event");
     // Out of a wait on the user (a permission, a question): answered.
     let answered = autoclean::waits_on_user(was) && agent.current_state() != was;
+    let detail = agent.info(agent_id).detail;
+    let need = snooze::newly_needs(
+        result,
+        was,
+        before.pending.as_ref(),
+        detail.pending.as_ref(),
+    );
 
-    let changed = agent.info(agent_id).detail != before;
+    let changed = detail != before;
     // Reported with the hook (pi's), not read by the context monitor.
     let context = agent
         .context_percent()
@@ -1792,9 +2006,19 @@ async fn handle_hook_event(
     if answered {
         state.user_answered(agent_id);
     }
-    // After a merge or split: what changed, and its task now.
-    if let Some(context) = state.take_peer_note(agent_id, event, payload) {
-        return Response::HookContext { context };
+    if let Some(need) = need {
+        state.wake_for(agent_id, need);
+    }
+    state.report_hook(agent_id, event, payload, need);
+    let notes = [
+        state.take_answer_note(agent_id, event, payload),
+        state.take_peer_note(agent_id, event, payload),
+    ];
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    if !notes.is_empty() {
+        return Response::HookContext {
+            context: notes.join("\n\n"),
+        };
     }
     // Whenever a session starts (resumed, cleared, compacted too): what its
     // task is now, and its peers.
@@ -1815,7 +2039,7 @@ async fn handle_shutdown(state: &Arc<Mutex<DaemonState>>) -> Response {
     // Remove all agents and shells, and stop them in background
     let agents: Vec<_> = state.agents.drain().collect();
     for (id, agent) in &agents {
-        state.agent_gone(id, agent, -1);
+        state.agent_gone(id, agent, Gone::Shutdown);
     }
     let agents: Vec<_> = agents.into_iter().map(|(_, agent)| agent).collect();
     let shells: Vec<_> = state.shells.drain().collect();
@@ -1864,6 +2088,14 @@ async fn handle_create_task(
     }
 }
 
+/// How a drop is to go (`Request::DropTask`).
+struct DropHow {
+    force: bool,
+    delete_branch: bool,
+    /// The member or chat whose agent asks for it (`None`: the user).
+    by: Option<String>,
+}
+
 /// Drop a task: check its members' worktrees, stop their agents, remove the
 /// worktrees (and branches), then forget the task. Git runs and the agents
 /// are waited for without holding the state lock; the task is claimed
@@ -1872,12 +2104,7 @@ async fn handle_create_task(
 /// Refuses (changing nothing) when the drop would lose work and `force` is
 /// unset. The task leaves the ledger only once its worktrees are gone: if git
 /// cannot remove one, the agents are stopped but the task kept.
-async fn handle_drop_task(
-    state: &Arc<Mutex<DaemonState>>,
-    name: &str,
-    force: bool,
-    delete_branch: bool,
-) -> Response {
+async fn handle_drop_task(state: &Arc<Mutex<DaemonState>>, name: &str, how: &DropHow) -> Response {
     let dirs = {
         let mut state = state.lock().await;
         let Some(task) = state.ledger.task(name) else {
@@ -1901,7 +2128,7 @@ async fn handle_drop_task(
     let mut phases = activity::Phases::start();
     let held = worktrees.lock().await;
     phases.mark("lock_wait");
-    let removal = stop_and_remove(state, name, dirs, force, delete_branch, &mut phases).await;
+    let removal = stop_and_remove(state, name, dirs, how, &mut phases).await;
     drop(held);
     activity.record(
         "drop.steps",
@@ -1914,17 +2141,23 @@ async fn handle_drop_task(
         Ok(removal) => removal,
         Err(response) => return response,
     };
+    let members = state.ledger.member_ids(name);
+    let farewells = state.farewells(&members, how.by.as_deref());
     if let Err(e) = state.ledger.drop_task(name, removal.deleted) {
         return Response::Error {
             message: format!("cannot record the drop of '{name}': {e:#}; drop it again to finish"),
         };
     }
+    state.report_dropped(&members, farewells);
     removal.warnings.extend(state.retire_task_dir(name));
     for warning in &removal.warnings {
         warn!(task = %name, "{warning}");
     }
     info!(task = %name, "task dropped");
     state.broadcast(Event::TaskDropped { name: name.into() });
+    let turns = state.turns.forget(&members);
+    drop(state);
+    turns::remove(turns).await;
     Response::Dropped {
         warnings: removal.warnings,
     }
@@ -1938,10 +2171,10 @@ async fn stop_and_remove(
     state: &Arc<Mutex<DaemonState>>,
     name: &str,
     dirs: Vec<PathBuf>,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
     phases: &mut activity::Phases,
 ) -> Result<Removal, Response> {
+    let (force, delete_branch) = (how.force, how.delete_branch);
     let check = |dirs: Vec<PathBuf>| {
         blocking(move || dirs.into_iter().map(worktrees::check).collect::<Vec<_>>())
     };
@@ -1954,7 +2187,7 @@ async fn stop_and_remove(
     let (members, agents, shells) = {
         let mut state = state.lock().await;
         let members = state.ledger.member_ids(name);
-        let agents = state.take_task_agents(name);
+        let agents = state.take_task_agents(name, how.by.as_deref());
         let shells = state.take_shells_of(&members);
         (members, agents, shells)
     };
@@ -1985,12 +2218,7 @@ async fn stop_and_remove(
 
 /// `DropTask`: a task, or one member of a task (`<task>/<member>`, a member
 /// id). A task's last member takes the task with it.
-async fn handle_drop(
-    state: &Arc<Mutex<DaemonState>>,
-    name: &str,
-    force: bool,
-    delete_branch: bool,
-) -> Response {
+async fn handle_drop(state: &Arc<Mutex<DaemonState>>, name: &str, how: &DropHow) -> Response {
     let target = {
         let state = state.lock().await;
         if state.ledger.task(name).is_some() {
@@ -2008,13 +2236,11 @@ async fn handle_drop(
         }
     };
     match target {
-        None => handle_drop_task(state, name, force, delete_branch).await,
+        None => handle_drop_task(state, name, how).await,
         Some((task, member)) if task.members.len() > 1 => {
-            handle_drop_member(state, &task, member, force, delete_branch).await
+            handle_drop_member(state, &task, member, how).await
         }
-        Some((task, _)) => {
-            drop_with_last_member(state, name, &task.name, force, delete_branch).await
-        }
+        Some((task, _)) => drop_with_last_member(state, name, &task.name, how).await,
     }
 }
 
@@ -2023,10 +2249,9 @@ async fn drop_with_last_member(
     state: &Arc<Mutex<DaemonState>>,
     member: &str,
     task: &str,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
 ) -> Response {
-    match handle_drop_task(state, task, force, delete_branch).await {
+    match handle_drop_task(state, task, how).await {
         Response::Dropped { mut warnings } => {
             warnings.push(format!(
                 "'{member}' was the last member of task '{task}': the task is dropped"
@@ -2045,8 +2270,7 @@ async fn handle_drop_member(
     state: &Arc<Mutex<DaemonState>>,
     task: &TaskInfo,
     member: tam_proto::MemberInfo,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
 ) -> Response {
     let label = task.member_label(&member);
     let is_last = {
@@ -2074,7 +2298,7 @@ async fn handle_drop_member(
         is_last
     };
     if is_last {
-        return drop_with_last_member(state, &label, &task.name, force, delete_branch).await;
+        return drop_with_last_member(state, &label, &task.name, how).await;
     }
     let (worktrees, activity) = {
         let state = state.lock().await;
@@ -2083,8 +2307,7 @@ async fn handle_drop_member(
     let mut phases = activity::Phases::start();
     let held = worktrees.lock().await;
     phases.mark("lock_wait");
-    let removal =
-        stop_and_remove_member(state, &label, &member, force, delete_branch, &mut phases).await;
+    let removal = stop_and_remove_member(state, &label, &member, how, &mut phases).await;
     drop(held);
     activity.record(
         "drop.steps",
@@ -2102,6 +2325,8 @@ async fn handle_drop_member(
         Ok(removal) => removal,
         Err(response) => return response,
     };
+    let dropped = std::slice::from_ref(&member.id);
+    let farewells = state.farewells(dropped, how.by.as_deref());
     let info = match state.ledger.drop_member(&member.id) {
         Ok(info) => info,
         Err(e) => {
@@ -2112,11 +2337,15 @@ async fn handle_drop_member(
             }
         }
     };
+    state.report_dropped(dropped, farewells);
     for warning in &removal.warnings {
         warn!(member = %member.id, "{warning}");
     }
     info!(task = %task.name, member = %member.id, "member dropped");
     state.broadcast(Event::TaskUpdated { task: info });
+    let turns = state.turns.forget(dropped);
+    drop(state);
+    turns::remove(turns).await;
     Response::Dropped {
         warnings: removal.warnings,
     }
@@ -2129,10 +2358,10 @@ async fn stop_and_remove_member(
     state: &Arc<Mutex<DaemonState>>,
     label: &str,
     member: &tam_proto::MemberInfo,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
     phases: &mut activity::Phases,
 ) -> Result<Removal, Response> {
+    let (force, delete_branch) = (how.force, how.delete_branch);
     let check = |dir: PathBuf| blocking(move || vec![worktrees::check(dir)]);
     let mut checked = check(member.dir.clone()).await?;
     phases.mark("check");
@@ -2141,7 +2370,7 @@ async fn stop_and_remove_member(
     }
     let (agents, shells) = {
         let mut state = state.lock().await;
-        let agent = state.take_member_agent(&member.id);
+        let agent = state.take_member_agent(&member.id, how.by.as_deref());
         let shells = state.take_shells_of(std::slice::from_ref(&member.id));
         (Vec::from_iter(agent), shells)
     };
@@ -2223,12 +2452,13 @@ fn stop_all(agents: Vec<Agent>, shells: Vec<Shell>) {
 }
 
 impl DaemonState {
-    /// Take a member's (or chat's) agent out of the table, telling clients
-    /// and recording the end of its run. The caller kills it.
-    fn take_member_agent(&mut self, member: &str) -> Option<Agent> {
+    /// Take a member's (or chat's) agent out of the table, for a drop by
+    /// `by` or to close the chat, telling clients and recording the end of
+    /// its run. The caller kills it.
+    fn take_member_agent(&mut self, member: &str, by: Option<&str>) -> Option<Agent> {
         // A member's agent runs under the member id, a chat's under its id.
         let agent = self.agents.remove(member)?;
-        self.agent_gone(member, &agent, -1);
+        self.agent_gone(member, &agent, Gone::Stopped(by));
         Some(agent)
     }
 }
@@ -2559,16 +2789,13 @@ async fn handle_adopt_worktree(
 /// it would have run in the client.
 async fn handle_create_members(
     state: &Arc<Mutex<DaemonState>>,
-    task: &str,
-    members: Vec<NewMember>,
-    source: Option<String>,
-    join: bool,
+    new: NewMembers,
     env: std::collections::BTreeMap<String, String>,
 ) -> Response {
     let activity = state.lock().await.activity.clone();
     let mut phases = activity::Phases::start();
-    let count = members.len();
-    let response = create_members(state, task, members, source, join, env, &mut phases).await;
+    let (task, join, count) = (new.task.clone(), new.join, new.members.len());
+    let response = create_members(state, new, env, &mut phases).await;
     activity.record(
         "create.steps",
         json!({
@@ -2582,16 +2809,31 @@ async fn handle_create_members(
     response
 }
 
-/// [`handle_create_members`], its steps timed.
-async fn create_members(
-    state: &Arc<Mutex<DaemonState>>,
-    task: &str,
+/// What `CreateMembers` asks for, but the environment git runs in.
+struct NewMembers {
+    task: String,
     members: Vec<NewMember>,
     source: Option<String>,
     join: bool,
+    /// The caller's agent id.
+    from: Option<String>,
+}
+
+/// [`handle_create_members`], its steps timed.
+async fn create_members(
+    state: &Arc<Mutex<DaemonState>>,
+    new: NewMembers,
     env: std::collections::BTreeMap<String, String>,
     phases: &mut activity::Phases,
 ) -> Response {
+    let NewMembers {
+        task,
+        members,
+        source,
+        join,
+        from: caller,
+    } = new;
+    let task = task.as_str();
     let error = |why: String| Response::Error {
         message: match join {
             true => format!("cannot add to task '{task}': {why}"),
@@ -2635,10 +2877,12 @@ async fn create_members(
     phases.mark("observe");
 
     let mut state = state.lock().await;
+    let by = state.sender_member(caller.as_deref());
+    let by = by.as_deref();
     let recorded = match state.can_create_members(task, join) {
         Err(why) => Err(anyhow::anyhow!(why)),
-        Ok(()) if join => state.ledger.add_members(task, &members),
-        Ok(()) => state.ledger.create_task(task, &members),
+        Ok(()) if join => state.ledger.add_members_by(task, &members, by),
+        Ok(()) => state.ledger.create_task_by(task, &members, by),
     };
     let info = match recorded {
         Ok(info) => info,
@@ -2756,6 +3000,9 @@ impl DaemonState {
                     }),
                 );
                 self.inbox.record_hop(&message.to, message.hop);
+                if message.from.is_none() {
+                    self.reset_chains(&message.to);
+                }
                 if in_turn {
                     self.inbox.delivered_this_turn(&message.to, id);
                 }
@@ -2772,7 +3019,11 @@ impl DaemonState {
             return None;
         }
         let to = &message.to_label;
-        Some(match self.agents.get(&message.to) {
+        let agent = self.agents.get(&message.to);
+        if let Some(first) = agent.and_then(|agent| self.waits_first(agent, to)) {
+            return Some(first);
+        }
+        Some(match agent {
             None => format!("no agent is running in '{to}': it gets the message when one starts"),
             Some(_) if self.inbox.in_flight(&message.to).contains(&message.id) => {
                 format!("handed to the agent of '{to}', which reads it at its next step")
@@ -2839,18 +3090,7 @@ fn send_message(
             return Err("cannot send a message to yourself".into())
         }
         Some(sender) => {
-            let hop = state.inbox.next_hop(sender);
-            if hop > inbox::MAX_HOPS {
-                let label = state
-                    .ledger
-                    .message_label(sender)
-                    .unwrap_or_else(|| sender.to_string());
-                return Err(format!(
-                    "loop guard: this would be message {hop} of an exchange between agents (at most {}); it starts over once the user prompts '{label}'",
-                    inbox::MAX_HOPS
-                ));
-            }
-            state.inbox.check_rate(sender)?;
+            let hop = state.agent_sends(sender)?;
             let since = crate::ledger::now().saturating_sub(inbox::REPLY_WINDOW_SECS);
             let answered = state.ledger.unanswered_message(&recipient, sender, since);
             (hop, answered)
@@ -2881,6 +3121,9 @@ fn send_message(
     state.broadcast(Event::MessageSent {
         message: message.clone(),
     });
+    if let Some(sender) = &message.from {
+        state.agent_wrote(sender, &recipient);
+    }
     if let Some(answered) = &message.reply_to {
         let outcome = ReplyOutcome::Reply {
             message: Some(message.clone()),
@@ -2939,20 +3182,20 @@ fn reply_response(outcome: ReplyOutcome) -> Response {
 /// What the hooks of a member's (or chat's) agent tell about its messages:
 /// the prompt that shows them to the model (delivered), a prompt the user
 /// typed (its agent-to-agent exchanges start over; a chat's last turn), the
-/// end of a turn (the reply to the messages it got).
+/// end of a turn (the reply to the messages it got). Returns the turn a
+/// prompt starts, for `tam diff --turn`.
 async fn handle_inbox_hook(
     state: &Arc<Mutex<DaemonState>>,
     agent_id: &str,
     event: &str,
     payload: Option<&serde_json::Value>,
-) {
+) -> Option<Started> {
     let mut state = state.lock().await;
-    let Some((member, pi)) = state.agents.get(agent_id).and_then(|agent| {
+    let (member, pi) = state.agents.get(agent_id).and_then(|agent| {
         let member = agent.owner()?.to_string();
         Some((member, agent.provider_name() == "pi"))
-    }) else {
-        return;
-    };
+    })?;
+    let mut turn = None;
     let field = |key: &str| {
         payload
             .and_then(|p| p.get(key))
@@ -2963,16 +3206,34 @@ async fn handle_inbox_hook(
         "UserPromptSubmit" => {
             let prompt = field("prompt");
             let ids = inbox::ids_in(prompt, state.inbox.in_flight(&member));
+            let from_user = |id: &String| {
+                let message = state.ledger.message(id);
+                message.is_some_and(|m| m.from.is_none())
+            };
+            // Whether its user asks for this turn. `None`: nobody does (its
+            // own work coming back to it), it goes on with the last one.
+            let by_user = state.agents.get(agent_id).and_then(|agent| {
+                if !ids.is_empty() {
+                    return Some(ids.iter().all(from_user));
+                }
+                let origin = inbox::prompt_origin(prompt, agent.scheduled_prompts());
+                (origin == PromptOrigin::User).then(|| !agent.awaits_given_prompt())
+            });
+            if by_user.is_some() {
+                turn = state.turn_started(&member);
+            }
+            state.agent_prompted(&member, by_user);
             if !ids.is_empty() {
                 state.inbox.land(&member, &ids);
                 for id in &ids {
                     state.record_delivery(id, true);
                 }
-            } else if inbox::is_user_prompt(prompt) && !inbox::is_delivery(prompt) {
-                // A delivery whose messages are no longer in flight (pi
-                // reports the messages it was handed as they are steered
-                // in, a second time if pi takes one twice) is no turn.
-                state.inbox.reset_chain(&member);
+            } else if by_user == Some(true) {
+                // Not a delivery no longer in flight (pi reports a message
+                // again if it takes it twice), nor the agent's own work coming
+                // back (a background task, a wake-up).
+                state.reset_chains(&member);
+                state.wake_agent(agent_id, "prompt");
                 if state.ledger.is_chat(&member) {
                     state.chat_turn(&member);
                 }
@@ -3017,6 +3278,7 @@ async fn handle_inbox_hook(
         }
         _ => {}
     }
+    turn
 }
 
 /// An agent's inbox hook waits for its messages: hold the connection until
@@ -3137,6 +3399,7 @@ impl DaemonState {
                     pending: detail.pending,
                     error: detail.error,
                     response: agent.response().cloned(),
+                    background: detail.background,
                 }
             }
             None => MemberOutcome {
@@ -3150,6 +3413,7 @@ impl DaemonState {
                 pending: None,
                 error: None,
                 response: self.ledger.last_response(member),
+                background: None,
             },
         };
         Some(outcome)
@@ -3173,9 +3437,9 @@ async fn handle_get_outcomes(state: &Arc<Mutex<DaemonState>>, targets: &[String]
 /// without someone acting).
 fn wait_over(outcomes: &[MemberOutcome], until: &[MemberState]) -> bool {
     let stuck = |o: &MemberOutcome| {
-        matches!(o.state, MemberState::Exit | MemberState::Error) && !o.state.satisfies(until)
+        matches!(o.state, MemberState::Exit | MemberState::Error) && !o.satisfies(until)
     };
-    outcomes.iter().any(stuck) || outcomes.iter().all(|o| o.state.satisfies(until))
+    outcomes.iter().any(stuck) || outcomes.iter().all(|o| o.satisfies(until))
 }
 
 /// Wait until the members' agents settle (`Request::WaitAgents`).
@@ -3184,6 +3448,7 @@ async fn handle_wait_agents(
     targets: &[String],
     until: Vec<MemberState>,
     timeout_secs: Option<u64>,
+    from: Option<&str>,
 ) -> Response {
     let until = if until.is_empty() {
         MemberState::SETTLED.to_vec()
@@ -3203,7 +3468,7 @@ async fn handle_wait_agents(
     };
     let mut outcomes: Vec<MemberOutcome> = Vec::new();
     loop {
-        {
+        let over = {
             let mut state = state.lock().await;
             state.reap_exited();
             outcomes = ids
@@ -3217,13 +3482,23 @@ async fn handle_wait_agents(
                             state: MemberState::Exit,
                             pending: None,
                             error: None,
+                            background: None,
                             ..gone
                         })
                     })
                 })
                 .collect();
-        }
-        if wait_over(&outcomes, &until) {
+            let over = wait_over(&outcomes, &until);
+            // The caller may read these results itself: also that of one that
+            // got there before the others.
+            for one in &outcomes {
+                if over || one.state.satisfies(&until) {
+                    state.report_waited(&one.member, from);
+                }
+            }
+            over
+        };
+        if over {
             return Response::Outcomes {
                 members: outcomes,
                 timed_out: false,
@@ -3707,6 +3982,25 @@ impl DaemonState {
             }
         }
     }
+
+    /// The request agent `id` waited on is answered: by an agent (`given`),
+    /// else by the user.
+    fn request_answered(&mut self, id: &str, given: Option<ask::Answered>) {
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.answered();
+        }
+        match given {
+            Some(answered) => self.answered_by(id, answered),
+            None => self.user_answered(id),
+        }
+        self.question_over(id);
+        if let Some(info) = self.agent_info(id) {
+            self.broadcast(Event::AgentUpdated {
+                id: id.to_string(),
+                info,
+            });
+        }
+    }
 }
 
 /// A hook event that tells the request an agent waits on is over (its tool
@@ -3765,6 +4059,7 @@ async fn handle_wait_answer(
                         }),
                     );
                     state.show_ask(agent_id, Some(ask));
+                    state.look_at_question(agent_id);
                     (token, rx)
                 })
         } else {
@@ -3790,63 +4085,61 @@ async fn handle_wait_answer(
         _ = reader.read(&mut buf) => {
             // The hook went away: answered "no" in the terminal, or timed out.
             let mut state = state.lock().await;
-            // Logged only if it is this hook's (a newer one may have
-            // replaced it).
-            let waiting = state
-                .asks
-                .waiting(agent_id)
-                .map(|(ask, open)| (ask.to_string(), open));
-            if state.asks.unregister(agent_id, token) {
-                if let Some((ask, open)) = waiting {
-                    state.activity.record(
-                        "ask.end",
-                        json!({
-                            "id": agent_id,
-                            "ask": ask,
-                            "how": "hook_gone",
-                            "ms": activity::ms(open),
-                            "wait": true,
-                        }),
-                    );
+            if let Some((ask, open)) = state.asks.unregister(agent_id, token) {
+                state.activity.record(
+                    "ask.end",
+                    json!({
+                        "id": agent_id,
+                        "ask": ask,
+                        "how": "hook_gone",
+                        "ms": activity::ms(open),
+                        "wait": true,
+                    }),
+                );
+                if answer::timed_out(open) {
+                    state.show_ask(agent_id, None);
+                } else {
+                    // No other hook tells of a no.
+                    state.request_answered(agent_id, None);
                 }
-                state.show_ask(agent_id, None);
             }
         }
     }
     Ok(())
 }
 
-/// A client answers the request `ask` of agent `agent_id`: hand it to the
-/// hook waiting on that request, and reply once the hook has it.
+/// A client answers the request `ask` of agent `agent_id`, for the user or
+/// the agent of `from`: hand it to the hook waiting on that request, and
+/// reply once the hook has it.
 async fn handle_answer(
     state: &Arc<Mutex<DaemonState>>,
     agent_id: &str,
     ask: &str,
     answer: tam_proto::AskAnswer,
+    from: Option<&str>,
 ) -> Response {
-    let (written, open, activity) = {
+    let (written, open, by, activity) = {
         let mut state = state.lock().await;
         let open = state.asks.waiting(agent_id).map(|(_, open)| open);
+        let given = match from {
+            Some(from) => match state.agent_answers(from, agent_id, ask, &answer) {
+                Ok(answered) => Some(answered),
+                Err(message) => return Response::Error { message },
+            },
+            None => None,
+        };
+        let by = given.as_ref().map(|answered| answered.by.clone());
         match state.asks.answer(agent_id, ask, &answer) {
             Ok(written) => {
-                if let Some(agent) = state.agents.get_mut(agent_id) {
-                    agent.answered();
-                }
-                state.user_answered(agent_id);
-                if let Some(info) = state.agent_info(agent_id) {
-                    state.broadcast(Event::AgentUpdated {
-                        id: agent_id.to_string(),
-                        info,
-                    });
-                }
-                (written, open, state.activity.clone())
+                state.request_answered(agent_id, given);
+                (written, open, by, state.activity.clone())
             }
             Err(message) => return Response::Error { message },
         }
     };
     // Not the answer itself: a reason or an answer typed is the user's text.
     let kind = activity::answer_kind(&answer);
-    info!(id = %agent_id, ask = %ask, answer = kind, "answered");
+    info!(id = %agent_id, ask = %ask, answer = kind, by = ?by, "answered");
     let delivered = matches!(
         tokio::time::timeout(ANSWER_WRITE_TIMEOUT, written).await,
         Ok(Ok(true))
@@ -3858,18 +4151,20 @@ async fn handle_answer(
             "ask": ask,
             "how": "answered",
             "answer": kind,
+            "by": by,
             "delivered": delivered,
             "ms": open.map(activity::ms),
             "wait": true,
         }),
     );
-    match delivered {
-        true => Response::Ok,
-        false => Response::Error {
+    if !delivered {
+        state.lock().await.answered.remove(agent_id);
+        return Response::Error {
             message: "the agent's hook went away before it got the answer: answer in its terminal"
                 .into(),
-        },
+        };
     }
+    Response::Ok
 }
 
 // ---------------------------------------------------------------------------
@@ -3890,7 +4185,7 @@ impl DaemonState {
         Option<Agent>,
         Result<(tam_proto::ChatInfo, Vec<tam_proto::RunInfo>)>,
     ) {
-        let agent = self.take_member_agent(id);
+        let agent = self.take_member_agent(id, None);
         let chat = self.ledger.chat(id).expect("the chat is still open");
         let runs = self.ledger.runs_of(id);
         let closed = self.ledger.close_chat(id).map(|()| {
@@ -4270,8 +4565,9 @@ async fn handle_chat_history(
 
 impl DaemonState {
     /// The user answered what agent `agent_id` waited on (a permission, a
-    /// question): for a chat's agent, a turn.
+    /// question): its task or chat wakes if snoozed, and a chat has a turn.
     fn user_answered(&mut self, agent_id: &str) {
+        self.wake_agent(agent_id, "answer");
         let chat = self.agents.get(agent_id).and_then(Agent::owner);
         if let Some(chat) = chat.filter(|id| self.ledger.is_chat(id)) {
             let chat = chat.to_string();
@@ -4279,8 +4575,8 @@ impl DaemonState {
         }
     }
 
-    /// The open chats past their time at `now` that may be closed: no agent
-    /// runs for them, or one at the prompt nobody is attached to or typing in.
+    /// The open chats past their time at `now` that may be closed (see
+    /// [`autoclean::may_close`]).
     fn chats_due(&self, now: u64) -> Vec<tam_proto::ChatInfo> {
         self.ledger
             .chats()
@@ -4288,7 +4584,7 @@ impl DaemonState {
             .filter(|chat| chat.closes_at.is_some_and(|at| at <= now))
             .filter(|chat| {
                 let agent = self.agents.get(&chat.id).map(|a| a.info(&chat.id));
-                autoclean::may_close(agent.map(|a| (a.state, a.viewers)))
+                autoclean::may_close(agent.as_ref())
             })
             .collect()
     }

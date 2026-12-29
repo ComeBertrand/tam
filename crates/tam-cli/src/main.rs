@@ -25,11 +25,14 @@ macro_rules! eprintln {
 }
 
 mod approve;
+mod ask;
+mod background;
 mod brief;
 mod chat;
 mod cli;
 mod client;
 mod config;
+mod diff;
 mod drop_report;
 mod health;
 mod hook;
@@ -38,8 +41,10 @@ mod msg;
 mod peers;
 mod repos;
 mod shell;
+mod snooze;
 mod task;
 mod tui;
+mod when;
 
 mod activity;
 mod output;
@@ -47,12 +52,12 @@ mod ps;
 mod schema;
 mod script;
 
-use cli::{Cli, Commands};
+use cli::{AskCommand, Cli, Commands};
 use tam_proto::{MemberInfo, RunInfo, SessionChoice, TaskInfo};
 
 #[tokio::main]
 async fn main() {
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse().and_then(snooze::check) {
         Ok(cli) => cli,
         Err(e) => {
             activity::usage_error(e.kind());
@@ -227,19 +232,13 @@ async fn run(cli: Cli) -> Result<()> {
                 .iter()
                 .filter(|m| running.iter().any(|a| a.id == m.id))
             {
-                // The daemon records the end of the run.
-                let resp = client
-                    .send(tam_proto::Request::Kill {
-                        id: member.id.clone(),
-                    })
-                    .await?;
-                match resp {
-                    tam_proto::Response::Ok => {
+                match client.stop_agent(&member.id).await {
+                    Ok(()) => {
                         println!("Stopped agent in task '{}'", task.member_label(member));
                         stopped += 1;
                     }
-                    tam_proto::Response::Error { message } => eprintln!("Error: {}", message),
-                    _ => {}
+                    Err(e) if script::kind_of(&e) == script::ErrorKind::Daemon => return Err(e),
+                    Err(e) => eprintln!("Error: {e:#}"),
                 }
             }
             if stopped == 0 {
@@ -429,23 +428,13 @@ async fn run(cli: Cli) -> Result<()> {
 
             tasks.sort_by_key(|t| (t.status().sort_priority(), t.name.clone()));
 
-            // Chats first, most urgent first, else in creation order.
+            // Most urgent first, else in creation order.
             let mut chats: Vec<chat::Chat> = chats
                 .into_iter()
                 .map(|info| chat::Chat::new(info, &agents))
                 .collect();
             chats.sort_by_key(|c| c.status().sort_priority());
-            // Then the shells on main checkouts; those in a task's worktree
-            // are below its member.
-            for table in [ps::chat_lines(&chats), ps::shell_lines(&shells)] {
-                if !table.is_empty() {
-                    for line in table {
-                        println!("{line}");
-                    }
-                    println!();
-                }
-            }
-            for line in ps::lines(&tasks, &shells) {
+            for line in ps::text(tasks, chats, &shells, when::Clock::system()) {
                 println!("{line}");
             }
         }
@@ -609,6 +598,22 @@ async fn run(cli: Cli) -> Result<()> {
 
         Commands::Result { name, json } => script::result(name, json).await?,
 
+        Commands::Diff {
+            name,
+            turn,
+            git_args,
+        } => diff::diff(name.as_deref(), turn.flatten(), &git_args).await?,
+
+        Commands::Ask { json, command } => match command.unwrap_or(AskCommand::List { json }) {
+            AskCommand::List { json } => ask::list(json).await?,
+            AskCommand::Read { name, json } => ask::read(&name, json).await?,
+            AskCommand::Answer {
+                name,
+                answers,
+                json,
+            } => ask::answer(&name, &answers, json).await?,
+        },
+
         Commands::Brief {
             name,
             set,
@@ -641,6 +646,10 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Close { chat, yes, json } => chat::close(&chat, yes, json).await?,
         Commands::Rename { chat, name, json } => chat::rename(&chat, name.as_deref(), json).await?,
         Commands::Keep { chat, off, json } => chat::keep(&chat, off, json).await?,
+
+        Commands::Snooze { name, when, json } => snooze::snooze(&name, &when, json).await?,
+
+        Commands::Wake { name, json } => snooze::wake(&name, json).await?,
         Commands::Split { member, name, json } => {
             moves::split(&member, name.as_deref(), json).await?
         }
@@ -679,11 +688,11 @@ async fn run_and_attach(
     member: &MemberInfo,
     start: Start,
 ) -> Result<()> {
-    let (id, _resumed) = client
+    let running = client
         .run_agent(&member.id, start.session, start.prompt, start.args)
         .await?;
     let client = client::Client::connect().await?;
-    client.attach(&id, &task.member_label(member)).await
+    client.attach(&running.id, &task.member_label(member)).await
 }
 
 /// Ask a yes/no question on the terminal; `false` without one.
@@ -740,19 +749,9 @@ async fn stop_chat(client: &mut client::Client, chat: &tam_proto::ChatInfo) -> R
         eprintln!("Error: no agent running in chat {}", chat::describe(chat));
         activity::exit(1);
     }
-    match client
-        .send(tam_proto::Request::Kill {
-            id: chat.id.clone(),
-        })
-        .await?
-    {
-        tam_proto::Response::Ok => {
-            println!("Stopped the agent of chat {}", chat::describe(chat));
-            Ok(())
-        }
-        tam_proto::Response::Error { message } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response to Kill: {other:?}"),
-    }
+    client.stop_agent(&chat.id).await?;
+    println!("Stopped the agent of chat {}", chat::describe(chat));
+    Ok(())
 }
 
 fn format_age(timestamp: Option<u64>) -> String {
@@ -769,6 +768,14 @@ fn format_age(timestamp: Option<u64>) -> String {
         format!("{}h", elapsed / 3600)
     } else {
         format!("{}d", elapsed / 86400)
+    }
+}
+
+/// How long ago `at` was: `12m ago`, `just now`.
+fn ago(at: u64) -> String {
+    match format_age(Some(at)).as_str() {
+        "now" => "just now".into(),
+        age => format!("{age} ago"),
     }
 }
 
@@ -868,7 +875,7 @@ async fn start_members(
             .run_agent(&member.id, start.session, start.prompt, start.args)
             .await;
         match run {
-            Ok((id, _)) => started.push((id, label)),
+            Ok(running) => started.push((running.id, label)),
             Err(e) => eprintln!("Error: cannot start an agent in '{label}': {e:#}"),
         }
     }

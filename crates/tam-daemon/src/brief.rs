@@ -235,6 +235,7 @@ mod tests {
             branch: "feat".into(),
             dir: PathBuf::from("/w").join(name),
             health: None,
+            by: None,
         };
         TaskInfo {
             name: name.into(),
@@ -242,6 +243,7 @@ mod tests {
             created_at,
             run_count: 0,
             last_activity: None,
+            snooze: None,
         }
     }
 

@@ -219,6 +219,7 @@ fn run(chat: &str) -> Request {
         prompt: None,
         env: Default::default(),
         wrapper: Vec::new(),
+        from: None,
     }
 }
 
@@ -382,7 +383,11 @@ async fn chats_take_titles_and_sessions_from_claudes_files() {
     let chat = events.titled(&id, None).await;
     assert_eq!(chat.label(), id);
     assert!(matches!(
-        conn.request(&Request::Kill { id: id.clone() }).await,
+        conn.request(&Request::Kill {
+            id: id.clone(),
+            from: None
+        })
+        .await,
         Response::Ok
     ));
     events.titled(&id, Some("pool")).await;

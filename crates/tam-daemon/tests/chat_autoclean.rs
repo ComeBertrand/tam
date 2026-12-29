@@ -89,6 +89,7 @@ impl Conn {
             agent_id: agent.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         })
         .await;
     }
@@ -356,6 +357,7 @@ async fn on_the_timer_once_at_the_prompt(dir: &Path) {
             prompt: None,
             env,
             wrapper: Vec::new(),
+            from: None,
         })
         .await
     {

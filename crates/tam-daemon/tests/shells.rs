@@ -215,6 +215,7 @@ fn create(root: &Path, name: &str, repos: &[&Path]) -> Request {
         source: None,
         join: false,
         env: BTreeMap::new(),
+        from: None,
     }
 }
 
@@ -447,6 +448,7 @@ async fn shells_open_on_members_and_checkouts_and_are_numbered() {
     let why = conn
         .refused(&Request::Kill {
             id: again.id.clone(),
+            from: None,
         })
         .await;
     assert!(why.contains("is a shell"), "{why}");
@@ -1019,6 +1021,7 @@ async fn a_drop_closes_the_shells_before_removing_the_worktree() {
             name: "feat".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await,
         Response::DropRefused { .. }
@@ -1032,6 +1035,7 @@ async fn a_drop_closes_the_shells_before_removing_the_worktree() {
             name: "feat".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await
     {
@@ -1068,6 +1072,7 @@ async fn a_drop_closes_the_shells_before_removing_the_worktree() {
             name: "both/web".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await
     {
@@ -1088,6 +1093,7 @@ async fn a_drop_closes_the_shells_before_removing_the_worktree() {
             name: "both/api".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await
     {
@@ -1293,6 +1299,7 @@ async fn a_merge_keeps_a_shell_with_its_member() {
             name: "web-fix".into(),
             force: true,
             delete_branch: false,
+            from: None,
         })
         .await
     {
@@ -1395,6 +1402,7 @@ async fn shells_are_refused_where_they_cannot_run() {
             name: "going".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await;
     events

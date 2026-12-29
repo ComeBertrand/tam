@@ -7,9 +7,9 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use tam_proto::{
-    AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request, Response,
-    RunInfo, ScreenInfo, ServerMessage, SessionChoice, SessionInfo, ShellInfo, ShellPlace,
-    TaskInfo, WorktreeReport,
+    AgentInfo, AskAnswer, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request,
+    Response, RunInfo, ScreenInfo, SeenResponse, ServerMessage, SessionChoice, SessionInfo,
+    ShellInfo, ShellPlace, Snooze, TaskInfo, Turn, WorktreeReport,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
@@ -37,6 +37,24 @@ pub enum DropOutcome {
     Refused { worktrees: Vec<WorktreeReport> },
 }
 
+/// An agent that was started (`Response::Running`).
+pub struct Running {
+    pub id: String,
+    /// The session it resumed, if any.
+    pub resumed: Option<String>,
+    /// The loop guard keeps tam from telling the agent that started it how it
+    /// goes.
+    pub held: bool,
+}
+
+/// The agent this command runs in (`$TAM_AGENT_ID`), when tam started one;
+/// `None`: the user's terminal, or a shell.
+pub fn caller() -> Option<String> {
+    std::env::var("TAM_AGENT_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 pub struct Client {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
@@ -44,9 +62,34 @@ pub struct Client {
     pending_events: VecDeque<tam_proto::Event>,
     /// The message being read, kept when a read is cancelled.
     line: Vec<u8>,
+    /// The agent these requests are made for ([`caller`]); `None`: the user.
+    from: Option<String>,
 }
 
 impl Client {
+    fn new(stream: UnixStream) -> Self {
+        let (reader, writer) = stream.into_split();
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            pending_events: VecDeque::new(),
+            line: Vec::new(),
+            from: caller(),
+        }
+    }
+
+    /// The user makes these requests, wherever this process runs: the
+    /// dashboard's.
+    pub fn for_the_user(mut self) -> Self {
+        self.from = None;
+        self
+    }
+
+    /// Whether an agent makes these requests, not the user.
+    pub fn is_an_agent_s(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Try to connect without starting the daemon. Returns None if not running.
     pub async fn try_connect() -> Result<Option<Self>> {
         Self::try_connect_at(&tam_proto::default_socket_path()).await
@@ -56,13 +99,7 @@ impl Client {
     pub async fn try_connect_at(socket_path: &Path) -> Result<Option<Self>> {
         match UnixStream::connect(socket_path).await {
             Ok(stream) => {
-                let (reader, writer) = stream.into_split();
-                let mut client = Self {
-                    reader: BufReader::new(reader),
-                    writer,
-                    pending_events: VecDeque::new(),
-                    line: Vec::new(),
-                };
+                let mut client = Self::new(stream);
                 client.handshake().await?;
                 Ok(Some(client))
             }
@@ -117,13 +154,7 @@ impl Client {
             }
         };
 
-        let (reader, writer) = stream.into_split();
-        Ok(Self {
-            reader: BufReader::new(reader),
-            writer,
-            pending_events: VecDeque::new(),
-            line: Vec::new(),
-        })
+        Ok(Self::new(stream))
     }
 
     /// Perform protocol version handshake with the daemon.
@@ -267,9 +298,7 @@ impl Client {
         let request = Request::ResolveMember {
             target: target.map(str::to_string),
             dir: dir.map(Path::to_path_buf),
-            from: std::env::var("TAM_AGENT_ID")
-                .ok()
-                .filter(|id| !id.is_empty()),
+            from: self.from.clone(),
         };
         match self.send(request).await? {
             Response::Member { task, member, runs } => Ok((task, *member, runs)),
@@ -279,16 +308,15 @@ impl Client {
     }
 
     /// Start a member's agent in the chosen session, in our environment, through
-    /// the configured wrapper (read now: a dashboard sees a change). Returns
-    /// the agent id and the session it resumed, if any. The agent is the
-    /// configured one (`[agent] program`).
+    /// the configured wrapper (read now: a dashboard sees a change). The
+    /// agent is the configured one (`[agent] program`).
     pub async fn run_agent(
         &mut self,
         member: &str,
         session: SessionChoice,
         prompt: Option<String>,
         args: Vec<String>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<Running> {
         let config = crate::config::load_config().context("cannot read tam's config")?;
         self.start_agent(&config.agent, config.wrapper, member, session, prompt, args)
             .await
@@ -303,7 +331,7 @@ impl Client {
         session: SessionChoice,
         prompt: Option<String>,
         args: Vec<String>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<Running> {
         let config = crate::config::load_config().context("cannot read tam's config")?;
         self.start_agent(
             &chat.provider,
@@ -324,7 +352,7 @@ impl Client {
         session: SessionChoice,
         prompt: Option<String>,
         args: Vec<String>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<Running> {
         let request = Request::RunAgent {
             member: member.into(),
             provider: Some(provider.into()),
@@ -334,9 +362,10 @@ impl Client {
             // The agent runs where we are, not where the daemon started.
             env: crate::repos::agent_env(),
             wrapper,
+            from: self.from.clone(),
         };
         match self.send(request).await? {
-            Response::Running { id, resumed } => Ok((id, resumed)),
+            Response::Running { id, resumed, held } => Ok(Running { id, resumed, held }),
             Response::Error { message } => anyhow::bail!("{message}"),
             other => Err(unexpected("RunAgent", other)),
         }
@@ -354,6 +383,7 @@ impl Client {
             name: name.into(),
             force,
             delete_branch,
+            from: self.from.clone(),
         };
         match self.send(request).await? {
             Response::Dropped { warnings } => Ok(DropOutcome::Dropped { warnings }),
@@ -421,6 +451,7 @@ impl Client {
             join,
             // Git runs with ours: hooks and filters see our PATH.
             env: crate::repos::git_env(),
+            from: self.from.clone(),
         };
         match self.send(request).await? {
             Response::Task { task, .. } => Ok(task),
@@ -606,10 +637,68 @@ impl Client {
             members,
             until,
             timeout_secs,
+            from: self.from.clone(),
         };
         match self.send(request).await? {
             Response::Outcomes { members, timed_out } => Ok((members, timed_out)),
             other => Err(unexpected("WaitAgents", other)),
+        }
+    }
+
+    /// Say that the responses of `outcomes` were shown, in full.
+    pub async fn outcomes_seen(&mut self, outcomes: &[MemberOutcome]) {
+        let seen = |o: &MemberOutcome| {
+            let at = Some(o.response.as_ref()?.at);
+            let id = o.member.clone();
+            Some(SeenResponse { id, at })
+        };
+        self.seen(outcomes.iter().filter_map(seen).collect()).await;
+    }
+
+    /// The turns kept of the member `id`, oldest first, and why no other is
+    /// kept from now on (`None`: they are).
+    pub async fn list_turns(&mut self, id: &str) -> Result<(Vec<Turn>, Option<String>)> {
+        let member = id.to_string();
+        match self.send(Request::ListTurns { member }).await? {
+            Response::Turns { turns, off } => Ok((turns, off)),
+            other => Err(unexpected("ListTurns", other)),
+        }
+    }
+
+    /// Answer the request `ask` of agent `id`. The error says why nothing
+    /// was sent.
+    pub async fn answer(&mut self, id: &str, ask: &str, answer: AskAnswer) -> Result<()> {
+        let request = Request::Answer {
+            agent: id.into(),
+            ask: ask.into(),
+            answer,
+            from: self.from.clone(),
+        };
+        match self.send(request).await? {
+            Response::Ok => Ok(()),
+            other => Err(unexpected("Answer", other)),
+        }
+    }
+
+    /// Say that these responses were shown, in full. They were, whatever
+    /// becomes of this: no error.
+    pub async fn seen(&mut self, responses: Vec<SeenResponse>) {
+        if !responses.is_empty() {
+            let from = self.from.clone();
+            let _ = self.send(Request::Seen { responses, from }).await;
+        }
+    }
+
+    /// Stop the agent of a member or a chat; the daemon records the end of
+    /// its run. The error says why it could not.
+    pub async fn stop_agent(&mut self, id: &str) -> Result<()> {
+        let request = Request::Kill {
+            id: id.into(),
+            from: self.from.clone(),
+        };
+        match self.send(request).await? {
+            Response::Ok => Ok(()),
+            other => Err(unexpected("Kill", other)),
         }
     }
 }
@@ -686,9 +775,7 @@ impl Client {
     pub async fn resolve_target(&mut self, target: &str) -> Result<Target> {
         let request = Request::ResolveTarget {
             target: target.into(),
-            from: std::env::var("TAM_AGENT_ID")
-                .ok()
-                .filter(|id| !id.is_empty()),
+            from: self.from.clone(),
         };
         match self.send(request).await? {
             Response::Member { task, member, .. } => Ok(Target::Member(task, *member)),
@@ -764,6 +851,21 @@ impl Client {
         Ok(chat_reply("KeepChat", self.send(request).await?)?.0)
     }
 
+    /// Put a task (its name) or a chat (its id) out of the list, until
+    /// `until` (`None`: no end). Returns it as it is now.
+    pub async fn snooze(&mut self, target: &str, until: Option<u64>) -> Result<Listed> {
+        let target = target.into();
+        let response = self.send(Request::Snooze { target, until }).await?;
+        listed("Snooze", response)
+    }
+
+    /// Bring a snoozed task or chat back to the list.
+    pub async fn wake(&mut self, target: &str) -> Result<Listed> {
+        let target = target.into();
+        let response = self.send(Request::Wake { target }).await?;
+        listed("Wake", response)
+    }
+
     /// The sessions of the configured agent (`[agent] program`) on the
     /// repository whose main checkout is `dir` that a chat can be made
     /// from, newest first (those a chat holds left out).
@@ -837,6 +939,29 @@ impl Client {
     }
 }
 
+/// What can be snoozed: a whole task, or a chat.
+pub enum Listed {
+    Task(TaskInfo),
+    Chat(Box<ChatInfo>),
+}
+
+impl Listed {
+    pub fn snooze(&self) -> Option<Snooze> {
+        match self {
+            Self::Task(task) => task.snooze.as_deref().copied(),
+            Self::Chat(chat) => chat.snooze.as_deref().copied(),
+        }
+    }
+}
+
+fn listed(request: &str, response: Response) -> Result<Listed> {
+    match response {
+        Response::Task { task, .. } => Ok(Listed::Task(task)),
+        Response::Chat { chat, .. } => Ok(Listed::Chat(chat)),
+        other => Err(unexpected(request, other)),
+    }
+}
+
 /// Why a chat request failed: the daemon refused it, or something else.
 enum ChatError {
     Refused(String),
@@ -880,8 +1005,8 @@ fn is_unknown_request(message: &str) -> bool {
 /// Turn a daemon error (or an unexpected reply) into an error.
 fn unexpected(request: &str, response: Response) -> anyhow::Error {
     match response {
-        // A request newer than the daemon (the protocol is unreleased: no
-        // version bump for new requests).
+        // A request newer than the daemon: a new one does not always raise
+        // the protocol version.
         Response::Error { message } if is_unknown_request(&message) => {
             anyhow::anyhow!(
                 "{message}\nThe running tam daemon is older than this tam: restart it \

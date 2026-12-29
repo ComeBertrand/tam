@@ -1,5 +1,5 @@
-//! Answering an agent's permission requests from a client (the dashboard)
-//! instead of in the agent's terminal.
+//! Answering what an agent asks (a permission, a plan, questions) from a
+//! client (`tam ask`, the dashboard) instead of in the agent's terminal.
 //!
 //! A Claude agent's `PermissionRequest` hook (`tam hook-notify`) reports the
 //! request (`HookEvent`), then waits for its answer (`WaitAnswer`). The
@@ -15,24 +15,33 @@
 //! A request is over without an answer from tam, and its hook released
 //! (it prints nothing: Claude keeps to its own dialog), when:
 //! - the hook goes away: the user said no in the terminal (Claude kills the
-//!   hook), or it timed out;
+//!   hook), or it timed out ([`timed_out`]: the dialog is still there);
 //! - its tool ran (`PostToolUse`): the user said yes in the terminal, which
 //!   leaves the hook running;
 //! - a newer request comes, or a turn ends or starts;
 //! - the agent exits (its hooks outlive it).
+//!
+//! A subagent's request is never held: Claude (seen with 2.1.358) shows the
+//! dialog of a subagent in the background only once the hook is done, so one
+//! that waited would keep the user from answering.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tam_proto::{Ask, AskAnswer, AskKind, AskOption, AskQuestion, QuestionAnswer};
 use tokio::sync::oneshot;
 
+use crate::provider::CLAUDE_PERMISSION_TIMEOUT;
+
 /// Longest input or plan an `Ask` carries, in characters (every
 /// `AgentInfo` of the agent carries it).
 pub const MAX_ASK_TEXT: usize = 16_000;
 
-const ASK_USER_QUESTION: &str = "AskUserQuestion";
+pub(crate) const ASK_USER_QUESTION: &str = "AskUserQuestion";
 const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+
+const GONE: &str = "the request was answered or changed meanwhile: nothing was sent";
 
 /// Input fields shown first, in this order (the others follow, sorted).
 const FIRST_FIELDS: &[&str] = &[
@@ -78,12 +87,16 @@ impl Asks {
     /// Register the request of a `PermissionRequest` hook's `payload` for
     /// `agent`, releasing an older one. Returns the request as clients see
     /// it, the registration's token, and where its answer comes; `None` when
-    /// it is not one a client can answer (no tool, unreadable questions).
+    /// it is not one a client can answer (a subagent's, no tool, unreadable
+    /// questions).
     pub fn register(
         &mut self,
         agent: &str,
         payload: &Value,
     ) -> Option<(Ask, u64, oneshot::Receiver<Delivery>)> {
+        if payload.get("agent_id").is_some_and(Value::is_string) {
+            return None;
+        }
         let tool = payload.get("tool_name")?.as_str()?.to_string();
         let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
         let kind = ask_kind(&tool, &input)?;
@@ -112,13 +125,12 @@ impl Asks {
     }
 
     /// The hook of `agent`'s request registered as `token` went away:
-    /// forget the request. Returns `false` when a newer one replaced it.
-    pub fn unregister(&mut self, agent: &str, token: u64) -> bool {
-        if self.waiting.get(agent).is_some_and(|w| w.token == token) {
-            self.waiting.remove(agent);
-            return true;
-        }
-        false
+    /// forget the request. Returns its id and for how long it waited; `None`
+    /// when it waits no more (answered, released, or a newer one came).
+    pub fn unregister(&mut self, agent: &str, token: u64) -> Option<(String, Duration)> {
+        self.waiting.get(agent).filter(|w| w.token == token)?;
+        let waiting = self.waiting.remove(agent)?;
+        Some((waiting.ask.id, waiting.opened.elapsed()))
     }
 
     /// The id of the request `agent` waits on, and for how long.
@@ -152,6 +164,18 @@ impl Asks {
         }
     }
 
+    fn waiting_on(&self, agent: &str, id: &str) -> Option<&Waiting> {
+        let waiting = self.waiting.get(agent);
+        waiting.filter(|w| w.ask.id == id && !w.tx.is_closed())
+    }
+
+    /// `agent`'s request `id`, if its hook still waits for the answer; else
+    /// the error of answering it.
+    pub fn current(&self, agent: &str, id: &str) -> Result<&Ask, String> {
+        let waiting = self.waiting_on(agent, id);
+        waiting.map(|w| &w.ask).ok_or_else(|| GONE.to_string())
+    }
+
     /// Answer `agent`'s request `id`: hand its hook the decision. Returns
     /// where the hook's connection tells whether it got it; an error when
     /// `id` is not the request the agent waits on (answered or changed
@@ -162,12 +186,8 @@ impl Asks {
         id: &str,
         answer: &AskAnswer,
     ) -> Result<oneshot::Receiver<bool>, String> {
-        let gone = || "the request was answered or changed meanwhile: nothing was sent".to_string();
-        let waiting = self
-            .waiting
-            .get(agent)
-            .filter(|w| w.ask.id == id && !w.tx.is_closed())
-            .ok_or_else(gone)?;
+        let gone = || GONE.to_string();
+        let waiting = self.waiting_on(agent, id).ok_or_else(gone)?;
         let output = decision(&waiting.ask, &waiting.input, answer)?;
         let waiting = self.waiting.remove(agent).expect("just found");
         let (written, rx) = oneshot::channel();
@@ -179,9 +199,16 @@ impl Asks {
     }
 }
 
+/// Whether a hook that went away after it `waited` that long ran out of time,
+/// rather than was killed as the user said no.
+pub fn timed_out(waited: Duration) -> bool {
+    // It started a little before its wait.
+    waited + Duration::from_secs(60) >= Duration::from_secs(CLAUDE_PERMISSION_TIMEOUT)
+}
+
 /// What a request asks for, from its tool and input: `None` for questions
-/// the dashboard could not show.
-fn ask_kind(tool: &str, input: &Value) -> Option<AskKind> {
+/// that cannot be read.
+pub(crate) fn ask_kind(tool: &str, input: &Value) -> Option<AskKind> {
     Some(match tool {
         ASK_USER_QUESTION => AskKind::Questions {
             questions: questions(input)?,
@@ -229,6 +256,58 @@ fn questions(input: &Value) -> Option<Vec<AskQuestion>> {
         })
         .collect::<Option<Vec<_>>>()?;
     (!questions.is_empty()).then_some(questions)
+}
+
+/// Whether the options of `question` go by number: not when one starts with a
+/// digit (`3` of `3, 5 or 10`: the third, or the label?).
+pub fn numbered(question: &AskQuestion) -> bool {
+    let digit = |o: &AskOption| o.label.starts_with(|c: char| c.is_ascii_digit());
+    !question.options.iter().any(digit)
+}
+
+pub fn questions_text(questions: &[AskQuestion]) -> String {
+    let one = |(i, q): (usize, &AskQuestion)| {
+        let mut text = match questions.len() {
+            1 => q.question.clone(),
+            _ => format!("Question {}: {}", i + 1, q.question),
+        };
+        if q.multi_select {
+            text.push_str(" (one or more)");
+        }
+        for (i, option) in q.options.iter().enumerate() {
+            let mark = match numbered(q) {
+                true => format!("{}.", i + 1),
+                false => "-".into(),
+            };
+            text.push_str(&format!("\n{mark} {}", option.label));
+            if let Some(description) = &option.description {
+                text.push_str(&format!(": {description}"));
+            }
+        }
+        text
+    };
+    let texts: Vec<String> = questions.iter().enumerate().map(one).collect();
+    texts.join("\n\n")
+}
+
+/// The command that answers the questions `ask` asks, and what it takes.
+pub fn command(ask: &str, questions: &[AskQuestion]) -> String {
+    let answers: Vec<String> = match questions.len() {
+        1 => vec!["\"<answer>\"".into()],
+        n => (1..=n).map(|i| format!("\"<answer {i}>\"")).collect(),
+    };
+    let number = match questions.iter().any(numbered) {
+        true => "number or ",
+        false => "",
+    };
+    let several = match questions.iter().any(|q| q.multi_select) {
+        true => ", several separated by commas",
+        false => "",
+    };
+    format!(
+        "tam ask answer {ask} {} (an option's {number}text{several}, or your own words)",
+        answers.join(" ")
+    )
 }
 
 /// A tool's input as text: a line per field (`command: ls`), the most
@@ -353,7 +432,7 @@ pub fn decision(ask: &Ask, input: &Value, answer: &AskAnswer) -> Result<String, 
 /// Claude's `answers`: each question's text to its answer, as Claude's own
 /// dialog gives it (the options chosen, then the typed answer, joined by
 /// `, `).
-fn answer_map(
+pub(crate) fn answer_map(
     questions: &[AskQuestion],
     answers: &[QuestionAnswer],
 ) -> Result<serde_json::Map<String, Value>, String> {
@@ -463,6 +542,41 @@ mod tests {
     }
 
     #[test]
+    fn questions_as_text_and_the_command_that_answers_them() {
+        let mut asked = questions(&questions_input()).unwrap();
+        assert_eq!(
+            questions_text(&asked),
+            "Question 1: Which colors? (one or more)\n1. Red: Red\n2. Blue\n\n\
+             Question 2: Which size?\n1. Small\n2. Large"
+        );
+        assert_eq!(
+            command("ask-1", &asked),
+            "tam ask answer ask-1 \"<answer 1>\" \"<answer 2>\" (an option's number or text, \
+             several separated by commas, or your own words)"
+        );
+        asked.remove(0);
+        asked[0].options[1].label = "42 cm".into();
+        assert!(!numbered(&asked[0]));
+        assert_eq!(questions_text(&asked), "Which size?\n- Small\n- 42 cm");
+        assert_eq!(
+            command("ask-1", &asked),
+            "tam ask answer ask-1 \"<answer>\" (an option's text, or your own words)"
+        );
+    }
+
+    #[test]
+    fn a_request_is_the_current_one_while_its_hook_waits() {
+        let mut asks = Asks::default();
+        let input = request(ASK_USER_QUESTION, questions_input());
+        let (ask, _, rx) = asks.register("m-1", &input).unwrap();
+        assert_eq!(asks.current("m-1", &ask.id), Ok(&ask));
+        assert_eq!(asks.current("m-1", "ask-00000000"), Err(GONE.into()));
+        assert_eq!(asks.current("m-2", &ask.id), Err(GONE.into()));
+        drop(rx);
+        assert_eq!(asks.current("m-1", &ask.id), Err(GONE.into()));
+    }
+
+    #[test]
     fn long_inputs_and_plans_are_cut() {
         let big = "x".repeat(MAX_ASK_TEXT + 10);
         let write = json!({ "content": big });
@@ -502,7 +616,7 @@ mod tests {
         assert_eq!(questions[0].options[0].description.as_deref(), Some("Red"));
         assert_eq!(questions[0].options[1].description, None);
         assert_eq!(questions[1].options[1].label, "Large");
-        // Questions the dashboard cannot show are left to the terminal.
+        // Questions that cannot be read are left to the terminal.
         assert!(ask_kind(ASK_USER_QUESTION, &json!({})).is_none());
         assert!(ask_kind(
             ASK_USER_QUESTION,
@@ -660,7 +774,7 @@ mod tests {
         );
         // Answered: there is nothing left to answer.
         assert!(asks.answer("m-1", &second.id, &AskAnswer::Allow).is_err());
-        assert!(!asks.unregister("m-1", token));
+        assert!(asks.unregister("m-1", token).is_none());
     }
 
     #[test]
@@ -668,9 +782,9 @@ mod tests {
         let mut asks = Asks::default();
         let (_, old, _old_rx) = asks.register("m-1", &request("Bash", json!({}))).unwrap();
         let (ask, new, _rx) = asks.register("m-1", &request("Bash", json!({}))).unwrap();
-        assert!(!asks.unregister("m-1", old));
+        assert!(asks.unregister("m-1", old).is_none());
         assert!(asks.ended_by("m-1", "Stop", None));
-        assert!(asks.unregister("m-1", new));
+        assert_eq!(asks.unregister("m-1", new).unwrap().0, ask.id);
         let gone = asks.answer("m-1", &ask.id, &AskAnswer::Allow).unwrap_err();
         assert!(gone.contains("nothing was sent"), "{gone}");
         assert!(!asks.release("m-1"));
@@ -732,5 +846,17 @@ mod tests {
         }
         assert!(asks.release("m-1"));
         assert!(!asks.ended_by("m-1", "Stop", None));
+
+        let mut asked = request("Bash", json!({"command": "make"}));
+        asked["agent_id"] = json!("a1");
+        assert!(asks.register("m-1", &asked).is_none());
+    }
+
+    #[test]
+    fn a_hook_that_goes_before_its_time_was_told_no() {
+        let day = Duration::from_secs(CLAUDE_PERMISSION_TIMEOUT);
+        assert!(!timed_out(Duration::from_secs(3)));
+        assert!(!timed_out(day / 2));
+        assert!(timed_out(day - Duration::from_secs(1)));
     }
 }

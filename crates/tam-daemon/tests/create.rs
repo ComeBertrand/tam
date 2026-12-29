@@ -103,6 +103,7 @@ fn create_request(task: &str, members: &[NewMember], source: Option<&str>, join:
         source: source.map(str::to_string),
         join,
         env: Default::default(),
+        from: None,
     }
 }
 
@@ -264,6 +265,7 @@ async fn one_task_across_repositories_then_one_more() {
             name: "feat".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await;
     assert!(matches!(resp, Response::Dropped { .. }), "{resp:?}");
@@ -294,6 +296,7 @@ async fn git_runs_in_the_environment_of_the_request() {
         source: None,
         join: false,
         env,
+        from: None,
     };
     created(cmd.request(&request).await);
     assert_eq!(std::fs::read_to_string(&mark).unwrap(), "from the client\n");
@@ -548,6 +551,7 @@ async fn joining_a_task_being_dropped_is_undone() {
             name: "feat".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await;
     assert!(matches!(resp, Response::Dropped { .. }), "{resp:?}");
@@ -591,6 +595,7 @@ async fn one_member_is_dropped_alone() {
         name: name.into(),
         force,
         delete_branch: false,
+        from: None,
     };
     // Work would be lost: nothing happens.
     match cmd.request(&drop("feat/web", false)).await {

@@ -21,11 +21,17 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `reconcile.slow` | the daemon | a check of the worktrees that took a second or more |
 | `member.health` | the daemon | a worktree's health changed (gone, broken, back, another branch) |
 | `agent.spawn` | the daemon | an agent started: resumed or not, wrapper or not, how long it took |
-| `agent.state` | the daemon | an agent's state changed: `from`, `to`, `prev_ms` (how long it was `from`), the tool it waits on, whether you were viewing it, whether a notification fired |
+| `agent.state` | the daemon | an agent's state changed: `from`, `to`, `prev_ms` (how long it was `from`), the tool it waits on, whether you were viewing it, whether a notification fired; `busy` when it is `ready` with work in the background, so not done |
+| `agent.done` | the daemon | such an agent counts as done, no other turn having started in ten minutes: how many things still go on (`left`), whether a notification fired |
+| `agent.seen` | the daemon | the user saw how an agent's turn ended after it did: `how` (`viewer`: attached, typing into its pane or scrolling it; `shown`: in the dashboard's pane, by `tam result`…), `waited_ms` |
+| `turn.snapshot` | the daemon | the snapshot of a worktree at the start of a turn, for [`tam diff --turn`](tasks.md#what-a-turn-changed): `turn` (its number), `ms` (the agent waited for the first second of them), `error` when there is none |
 | `agent.exit` | the daemon | an agent's run ended: `exit_code` (-1: tam stopped it), `run_ms`, `states_ms` (time in each state), `hooks` (how many of each event) |
-| `ask.open`, `ask.end` | the daemon | a permission request, plan or question an agent waits on, and how it ended: answered from the dashboard (`answer`: `allow`, `deny`, …), by a hook event (its tool ran: you said yes in the terminal), its hook gone (no in the terminal, or its timeout), the agent gone; `ms` it waited |
-| `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered |
+| `ask.open`, `ask.end` | the daemon | a permission request, plan or question an agent waits on (a subagent's shows in `agent.state` alone), and how it ended: answered through tam (`answer`: `allow`, `deny`, `answers`, …; `by`: the member or chat whose agent gave it, left out when you did), by a hook event (its tool ran: you said yes in the terminal), its hook gone (no in the terminal, or its timeout), the agent gone; `ms` it waited |
+| `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered; `report` when it is one of tam's [to a starter](collaboration.md#what-the-starter-is-told) (`finished`, `failed`, `exited`, `question`) |
+| `message.withdrawn` | the daemon | a report taken back before its recipient got it: `why` (`newer`, `read`, `over`: the question was answered) |
+| `report.held` | the daemon | a report that waits, said once: `why` (`hops`, `rate`, the limits of messages; `ledger`, it could not be written) |
 | `chat.autoclean` | the daemon | a chat closed for want of turns |
+| `snooze.end` | the daemon | a task or chat back in the list: `why` (`time`, `question`, `permission`, `failure`, `crash`, `prompt`, `answer`, `by_hand`), `slept_s` |
 | `shell.exit` | the daemon | a shell that ended by itself |
 | `daemon.warn`, `daemon.error` | the daemon | its warnings and errors, as it words them |
 

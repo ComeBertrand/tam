@@ -7,9 +7,9 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use tam_proto::{
-    AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request, Response,
-    RunInfo, ScreenInfo, SeenResponse, ServerMessage, SessionChoice, SessionInfo, ShellInfo,
-    ShellPlace, Snooze, TaskInfo, Turn, WorktreeReport,
+    AgentInfo, AskAnswer, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request,
+    Response, RunInfo, ScreenInfo, SeenResponse, ServerMessage, SessionChoice, SessionInfo,
+    ShellInfo, ShellPlace, Snooze, TaskInfo, Turn, WorktreeReport,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
@@ -662,6 +662,21 @@ impl Client {
         match self.send(Request::ListTurns { member }).await? {
             Response::Turns { turns, off } => Ok((turns, off)),
             other => Err(unexpected("ListTurns", other)),
+        }
+    }
+
+    /// Answer the request `ask` of agent `id`. The error says why nothing
+    /// was sent.
+    pub async fn answer(&mut self, id: &str, ask: &str, answer: AskAnswer) -> Result<()> {
+        let request = Request::Answer {
+            agent: id.into(),
+            ask: ask.into(),
+            answer,
+            from: self.from.clone(),
+        };
+        match self.send(request).await? {
+            Response::Ok => Ok(()),
+            other => Err(unexpected("Answer", other)),
         }
     }
 

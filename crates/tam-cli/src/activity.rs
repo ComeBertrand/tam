@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity};
 
-use crate::cli::Commands;
+use crate::cli::{AskCommand, Commands};
 use crate::script;
 
 /// This process's log, once [`start`] ran (else off).
@@ -292,6 +292,21 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             "diff",
             json!({ "target": name, "turn": turn.flatten(), "git_args": git_args.len() }),
         ),
+        Commands::Ask { json, command } => match command {
+            None => ("ask list", json!({ "json": json })),
+            Some(AskCommand::List { json }) => ("ask list", json!({ "json": json })),
+            Some(AskCommand::Read { name, json }) => {
+                ("ask read", json!({ "target": name, "json": json }))
+            }
+            Some(AskCommand::Answer {
+                name,
+                answers,
+                json,
+            }) => (
+                "ask answer",
+                json!({ "target": name, "answers": answers.len(), "json": json }),
+            ),
+        },
         Commands::Brief {
             name,
             set,

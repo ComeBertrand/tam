@@ -1,5 +1,5 @@
-//! Answering an agent's permission requests from a client (the dashboard)
-//! instead of in the agent's terminal.
+//! Answering what an agent asks (a permission, a plan, questions) from a
+//! client (`tam ask`, the dashboard) instead of in the agent's terminal.
 //!
 //! A Claude agent's `PermissionRequest` hook (`tam hook-notify`) reports the
 //! request (`HookEvent`), then waits for its answer (`WaitAnswer`). The
@@ -32,8 +32,10 @@ use tokio::sync::oneshot;
 /// `AgentInfo` of the agent carries it).
 pub const MAX_ASK_TEXT: usize = 16_000;
 
-const ASK_USER_QUESTION: &str = "AskUserQuestion";
+pub(crate) const ASK_USER_QUESTION: &str = "AskUserQuestion";
 const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+
+const GONE: &str = "the request was answered or changed meanwhile: nothing was sent";
 
 /// Input fields shown first, in this order (the others follow, sorted).
 const FIRST_FIELDS: &[&str] = &[
@@ -157,6 +159,18 @@ impl Asks {
         }
     }
 
+    fn waiting_on(&self, agent: &str, id: &str) -> Option<&Waiting> {
+        let waiting = self.waiting.get(agent);
+        waiting.filter(|w| w.ask.id == id && !w.tx.is_closed())
+    }
+
+    /// `agent`'s request `id`, if its hook still waits for the answer; else
+    /// the error of answering it.
+    pub fn current(&self, agent: &str, id: &str) -> Result<&Ask, String> {
+        let waiting = self.waiting_on(agent, id);
+        waiting.map(|w| &w.ask).ok_or_else(|| GONE.to_string())
+    }
+
     /// Answer `agent`'s request `id`: hand its hook the decision. Returns
     /// where the hook's connection tells whether it got it; an error when
     /// `id` is not the request the agent waits on (answered or changed
@@ -167,12 +181,8 @@ impl Asks {
         id: &str,
         answer: &AskAnswer,
     ) -> Result<oneshot::Receiver<bool>, String> {
-        let gone = || "the request was answered or changed meanwhile: nothing was sent".to_string();
-        let waiting = self
-            .waiting
-            .get(agent)
-            .filter(|w| w.ask.id == id && !w.tx.is_closed())
-            .ok_or_else(gone)?;
+        let gone = || GONE.to_string();
+        let waiting = self.waiting_on(agent, id).ok_or_else(gone)?;
         let output = decision(&waiting.ask, &waiting.input, answer)?;
         let waiting = self.waiting.remove(agent).expect("just found");
         let (written, rx) = oneshot::channel();
@@ -185,7 +195,7 @@ impl Asks {
 }
 
 /// What a request asks for, from its tool and input: `None` for questions
-/// the dashboard could not show.
+/// that cannot be read.
 pub(crate) fn ask_kind(tool: &str, input: &Value) -> Option<AskKind> {
     Some(match tool {
         ASK_USER_QUESTION => AskKind::Questions {
@@ -234,6 +244,58 @@ fn questions(input: &Value) -> Option<Vec<AskQuestion>> {
         })
         .collect::<Option<Vec<_>>>()?;
     (!questions.is_empty()).then_some(questions)
+}
+
+/// Whether the options of `question` go by number: not when one starts with a
+/// digit (`3` of `3, 5 or 10`: the third, or the label?).
+pub fn numbered(question: &AskQuestion) -> bool {
+    let digit = |o: &AskOption| o.label.starts_with(|c: char| c.is_ascii_digit());
+    !question.options.iter().any(digit)
+}
+
+pub fn questions_text(questions: &[AskQuestion]) -> String {
+    let one = |(i, q): (usize, &AskQuestion)| {
+        let mut text = match questions.len() {
+            1 => q.question.clone(),
+            _ => format!("Question {}: {}", i + 1, q.question),
+        };
+        if q.multi_select {
+            text.push_str(" (one or more)");
+        }
+        for (i, option) in q.options.iter().enumerate() {
+            let mark = match numbered(q) {
+                true => format!("{}.", i + 1),
+                false => "-".into(),
+            };
+            text.push_str(&format!("\n{mark} {}", option.label));
+            if let Some(description) = &option.description {
+                text.push_str(&format!(": {description}"));
+            }
+        }
+        text
+    };
+    let texts: Vec<String> = questions.iter().enumerate().map(one).collect();
+    texts.join("\n\n")
+}
+
+/// The command that answers the questions `ask` asks, and what it takes.
+pub fn command(ask: &str, questions: &[AskQuestion]) -> String {
+    let answers: Vec<String> = match questions.len() {
+        1 => vec!["\"<answer>\"".into()],
+        n => (1..=n).map(|i| format!("\"<answer {i}>\"")).collect(),
+    };
+    let number = match questions.iter().any(numbered) {
+        true => "number or ",
+        false => "",
+    };
+    let several = match questions.iter().any(|q| q.multi_select) {
+        true => ", several separated by commas",
+        false => "",
+    };
+    format!(
+        "tam ask answer {ask} {} (an option's {number}text{several}, or your own words)",
+        answers.join(" ")
+    )
 }
 
 /// A tool's input as text: a line per field (`command: ls`), the most
@@ -358,7 +420,7 @@ pub fn decision(ask: &Ask, input: &Value, answer: &AskAnswer) -> Result<String, 
 /// Claude's `answers`: each question's text to its answer, as Claude's own
 /// dialog gives it (the options chosen, then the typed answer, joined by
 /// `, `).
-fn answer_map(
+pub(crate) fn answer_map(
     questions: &[AskQuestion],
     answers: &[QuestionAnswer],
 ) -> Result<serde_json::Map<String, Value>, String> {
@@ -468,6 +530,41 @@ mod tests {
     }
 
     #[test]
+    fn questions_as_text_and_the_command_that_answers_them() {
+        let mut asked = questions(&questions_input()).unwrap();
+        assert_eq!(
+            questions_text(&asked),
+            "Question 1: Which colors? (one or more)\n1. Red: Red\n2. Blue\n\n\
+             Question 2: Which size?\n1. Small\n2. Large"
+        );
+        assert_eq!(
+            command("ask-1", &asked),
+            "tam ask answer ask-1 \"<answer 1>\" \"<answer 2>\" (an option's number or text, \
+             several separated by commas, or your own words)"
+        );
+        asked.remove(0);
+        asked[0].options[1].label = "42 cm".into();
+        assert!(!numbered(&asked[0]));
+        assert_eq!(questions_text(&asked), "Which size?\n- Small\n- 42 cm");
+        assert_eq!(
+            command("ask-1", &asked),
+            "tam ask answer ask-1 \"<answer>\" (an option's text, or your own words)"
+        );
+    }
+
+    #[test]
+    fn a_request_is_the_current_one_while_its_hook_waits() {
+        let mut asks = Asks::default();
+        let input = request(ASK_USER_QUESTION, questions_input());
+        let (ask, _, rx) = asks.register("m-1", &input).unwrap();
+        assert_eq!(asks.current("m-1", &ask.id), Ok(&ask));
+        assert_eq!(asks.current("m-1", "ask-00000000"), Err(GONE.into()));
+        assert_eq!(asks.current("m-2", &ask.id), Err(GONE.into()));
+        drop(rx);
+        assert_eq!(asks.current("m-1", &ask.id), Err(GONE.into()));
+    }
+
+    #[test]
     fn long_inputs_and_plans_are_cut() {
         let big = "x".repeat(MAX_ASK_TEXT + 10);
         let write = json!({ "content": big });
@@ -507,7 +604,7 @@ mod tests {
         assert_eq!(questions[0].options[0].description.as_deref(), Some("Red"));
         assert_eq!(questions[0].options[1].description, None);
         assert_eq!(questions[1].options[1].label, "Large");
-        // Questions the dashboard cannot show are left to the terminal.
+        // Questions that cannot be read are left to the terminal.
         assert!(ask_kind(ASK_USER_QUESTION, &json!({})).is_none());
         assert!(ask_kind(
             ASK_USER_QUESTION,

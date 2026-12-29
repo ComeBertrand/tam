@@ -18,7 +18,7 @@ use tam_worktree::worktree::same_path;
 
 use crate::client::{Client, Target};
 use crate::script::{self, ErrorKind};
-use crate::{activity, chat, format_age, health, resolve_target, shell};
+use crate::{activity, ago, chat, health, resolve_target, shell};
 
 /// `tam diff`: turn `number` of the member `name` names (default: of the
 /// current directory), by default its last one. `git_args` go to `git diff`.
@@ -148,14 +148,6 @@ fn snapshot_of(turn: &Turn) -> Option<Snapshot> {
         tree: turn.tree.clone()?,
         store: turn.store.clone(),
     })
-}
-
-/// How long ago `at` was: `12m ago`, `just now`.
-fn ago(at: u64) -> String {
-    match format_age(Some(at)).as_str() {
-        "now" => "just now".into(),
-        age => format!("{age} ago"),
-    }
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use serde::Serialize;
 use tam_proto::{AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, ShellInfo, TaskInfo};
 
 use crate::background;
-use crate::cli::{Commands, Until};
+use crate::cli::{AskCommand, Commands, Until};
 use crate::client::{Client, Target};
 use crate::schema::{self, ErrorInfo, SCHEMA_VERSION};
 use crate::when::Clock;
@@ -126,7 +126,20 @@ pub fn json_output(command: &Commands) -> bool {
         | Commands::Keep { json, .. }
         | Commands::Snooze { json, .. }
         | Commands::Wake { json, .. }
-        | Commands::Shell { json, .. } => *json,
+        | Commands::Shell { json, .. }
+        | Commands::Ask {
+            json,
+            command: None,
+        }
+        | Commands::Ask {
+            command:
+                Some(
+                    AskCommand::List { json }
+                    | AskCommand::Read { json, .. }
+                    | AskCommand::Answer { json, .. },
+                ),
+            ..
+        } => *json,
         _ => false,
     }
 }

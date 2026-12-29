@@ -324,7 +324,8 @@ async fn a_question_is_told_while_it_is_one() {
     let mut hook = world.waits_for_messages(&chat).await;
     conn.asks(&fix.id, "Which database?").await;
     let text = hook.inbox().await;
-    let question = "'fix' asks its user, and waits for the answer:\n\nWhich database?\n- yes\n- no";
+    let question =
+        "'fix' asks its user, and waits for the answer:\n\nWhich database?\n1. yes\n2. no\n";
     assert!(text.contains(question), "{text}");
     let first = report(&mut events).await;
     assert_eq!(first.report, Some(ReportKind::Question));
@@ -365,6 +366,7 @@ async fn a_question_is_told_while_it_is_one() {
         agent: fix.id.clone(),
         ask: ask.id,
         answer: AskAnswer::Deny { reason: None },
+        from: None,
     })
     .await;
     assert_eq!(withdrawn(&mut events).await, told.id);

@@ -1,9 +1,10 @@
 //! The JSON documents tam prints for agents and scripts: `--json` of `ps`,
 //! `new`, `run`, `wait`, `result`, `merge`, `split`, of the chat commands
-//! (`chat`, `close`, `rename`, `keep`), of `snooze`, `wake` and `shell`,
-//! version [`SCHEMA_VERSION`]. Built from the daemon's types but kept apart
-//! from them, so that the wire protocol can change without changing them. Documented in `docs/scripting.md`:
-//! a change here is a change there.
+//! (`chat`, `close`, `rename`, `keep`), of `snooze`, `wake`, `ask` and
+//! `shell`, version [`SCHEMA_VERSION`]. Built from the daemon's types but
+//! kept apart from them, so that the wire protocol can change without
+//! changing them. Documented in `docs/scripting.md`: a change here is a
+//! change there.
 //!
 //! Every key is always present, `null` when it has no value.
 
@@ -11,12 +12,13 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use tam_proto::{
-    AgentError, AgentInfo, Background, ChatInfo, DeniedTool, MemberHealth, MemberInfo,
+    AgentError, AgentInfo, AskQuestion, Background, ChatInfo, DeniedTool, MemberHealth, MemberInfo,
     MemberOutcome, Pending, RunInfo, ShellInfo, Snooze, TaskInfo,
 };
 
+use crate::ask::Asking;
 use crate::chat::Chat;
-use crate::client::Listed;
+use crate::client::{Listed, Target};
 use crate::task::{Member, Task};
 
 /// Version of the documents. Raised when one changes incompatibly (a key
@@ -58,6 +60,138 @@ pub struct Ps {
 pub enum Subject {
     Task(String),
     Chat(String),
+}
+
+impl Subject {
+    pub fn of(target: &Target) -> Self {
+        match target {
+            Target::Member(task, _) => Self::Task(task.name.clone()),
+            Target::Chat(chat, _) => Self::Chat(chat.id.clone()),
+            Target::Shell(shell) => unreachable!("{} is a shell", shell.id),
+        }
+    }
+}
+
+/// How `tam` shows a member (`fix/api`) or a chat. A chat's is not always a
+/// name tam takes back.
+pub fn label(target: &Target) -> String {
+    match target {
+        Target::Member(task, member) => task.member_label(member),
+        Target::Chat(chat, _) => chat.label(),
+        Target::Shell(shell) => shell.label(),
+    }
+}
+
+/// `tam ask list --json`: the questions agents wait on, the oldest first.
+#[derive(Serialize)]
+pub struct Asks {
+    pub schema_version: u32,
+    pub asks: Vec<AskView>,
+}
+
+/// `tam ask read --json`: one of them.
+#[derive(Serialize)]
+pub struct AskDoc {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub ask: AskView,
+}
+
+/// The questions an agent asks its user together.
+#[derive(Serialize)]
+pub struct AskView {
+    /// Names it to `tam ask answer`; `null` when only the agent's terminal
+    /// takes the answer.
+    pub ask: Option<String>,
+    /// `task`, or `chat` for a chat's agent.
+    #[serde(flatten)]
+    pub of: Subject,
+    /// The member's id, or the chat's.
+    pub id: String,
+    pub label: String,
+    /// The member (or chat) whose agent started it, which may answer; `null`
+    /// when the user did.
+    pub by: Option<String>,
+    /// Unix timestamp (seconds) of when it asked.
+    pub since: Option<u64>,
+    pub questions: Vec<QuestionView>,
+}
+
+#[derive(Serialize)]
+pub struct QuestionView {
+    pub question: String,
+    /// A label of a word or two.
+    pub header: Option<String>,
+    pub multi_select: bool,
+    /// Empty when it takes an answer in one's own words only; also when `ask`
+    /// is `null`, whatever the agent's terminal offers.
+    pub options: Vec<OptionView>,
+}
+
+#[derive(Serialize)]
+pub struct OptionView {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+impl AskView {
+    pub fn new(asking: &Asking) -> Self {
+        let questions = match asking.questions() {
+            Some((_, questions)) => questions.iter().map(QuestionView::new).collect(),
+            None => vec![QuestionView {
+                question: asking.summary().to_string(),
+                header: None,
+                multi_select: false,
+                options: Vec::new(),
+            }],
+        };
+        Self {
+            ask: asking.questions().map(|(id, _)| id.to_string()),
+            of: Subject::of(&asking.of),
+            id: asking.agent.id.clone(),
+            label: label(&asking.of),
+            by: match &asking.of {
+                Target::Member(_, member) => member.by.clone(),
+                _ => None,
+            },
+            since: asking.agent.state_since,
+            questions,
+        }
+    }
+}
+
+impl QuestionView {
+    fn new(question: &AskQuestion) -> Self {
+        let options = question.options.iter().map(|o| OptionView {
+            label: o.label.clone(),
+            description: o.description.clone(),
+        });
+        Self {
+            question: question.question.clone(),
+            header: question.header.clone(),
+            multi_select: question.multi_select,
+            options: options.collect(),
+        }
+    }
+}
+
+/// `tam ask answer --json`: the answers, as the agent gets them.
+#[derive(Serialize)]
+pub struct AnswerDoc {
+    pub schema_version: u32,
+    pub ask: String,
+    /// `task`, or `chat` for a chat's agent.
+    #[serde(flatten)]
+    pub of: Subject,
+    pub id: String,
+    pub label: String,
+    pub answers: Vec<Answered>,
+}
+
+#[derive(Serialize)]
+pub struct Answered {
+    pub question: String,
+    pub answer: String,
 }
 
 /// A task in `tam ps --json`. The keys before `created_at` are those of

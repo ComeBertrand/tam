@@ -13,6 +13,48 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+pub enum AskCommand {
+    /// List the questions agents wait on, the oldest first
+    List {
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a question with its options, and how to answer it
+    Read {
+        /// The question's id (tam ask list), or whose it is: a task name,
+        /// TASK/MEMBER, a member id, or a chat's id or name
+        name: String,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Answer a question
+    ///
+    /// The agent goes on with it, as with an answer given in its terminal.
+    /// By the question's id, the answer reaches that question or none; by
+    /// a name, whatever the agent asks now.
+    Answer {
+        /// The question's id (tam ask list), or whose it is: a task name,
+        /// TASK/MEMBER, a member id, or a chat's id or name
+        name: String,
+
+        /// The answer to each question it asks, in order: an option's
+        /// number or text (several separated by commas, where it takes
+        /// several), or your own words
+        #[arg(value_name = "ANSWER", required = true)]
+        answers: Vec<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum Commands {
     /// Create a new task: a worktree on branch NAME in the current repository,
     /// or in each --repo, and start an agent in each
@@ -388,6 +430,23 @@ pub enum Commands {
         /// For git diff: options (--stat) and paths, after --
         #[arg(last = true, value_name = "GIT_ARGS")]
         git_args: Vec<std::ffi::OsString>,
+    },
+
+    /// The questions agents wait on: list them (the default), read one,
+    /// answer it
+    ///
+    /// Questions only: what an agent asks its user to approve, a permission
+    /// or a plan, is answered in its terminal (tam attach). You answer any
+    /// question; an agent only those of the agents it started. Exit status:
+    /// 0 done, 1 refused, 3 no such question or agent, 5 daemon unreachable.
+    #[command(args_conflicts_with_subcommands = true)]
+    Ask {
+        /// Output the list as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+
+        #[command(subcommand)]
+        command: Option<AskCommand>,
     },
 
     /// Show or change a task's brief: what its members work from

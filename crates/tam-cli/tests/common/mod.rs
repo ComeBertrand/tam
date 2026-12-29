@@ -122,7 +122,9 @@ impl Env {
         document(output(self.tam(&self.root, args)).await)
     }
 
-    /// Play a hook of agent `agent` as Claude runs it: what it prints.
+    /// Play a hook of agent `agent` as Claude runs it; returns what it prints
+    /// once it ends. Not for a `PermissionRequest`: that one waits for the
+    /// answer.
     pub async fn hook(&self, agent: &str, event: &str, extra: Value) -> String {
         let mut payload = json!({ "hook_event_name": event, "session_id": SESSION });
         payload

@@ -13,7 +13,7 @@ tam peers                      The other members of your task, and what their ag
 tam peers --all                ...of every task (--json: machine-readable)
 ```
 
-An agent gets a message right away: when idle it wakes up, when busy it reads it at its next step (after a pending permission prompt is answered). A member with no running agent gets it when its next agent starts. Sent from inside an agent tam started, a message comes from that agent, which the recipient can answer with `tam msg`; otherwise it comes from you. The reply `--wait` prints is the recipient's next message back, or its response at the end of the turn that got the message. Two agents answering each other are stopped after 6 messages, until you prompt one of them; an agent sends at most 20 messages per 10 minutes.
+An agent gets a message right away: when idle it wakes up, when busy it reads it at its next step (once what it waits on, a permission or a [question](#questions), is answered: `tam msg` then says so). A member with no running agent gets it when its next agent starts. Sent from inside an agent tam started, a message comes from that agent, which the recipient can answer with `tam msg`; otherwise it comes from you. The reply `--wait` prints is the recipient's next message back, or its response at the end of the turn that got the message. Two agents answering each other are stopped after 6 messages, until you prompt one of them; an agent sends at most 20 messages per 10 minutes.
 
 ## What an agent knows
 
@@ -31,7 +31,7 @@ tam tells the starter how the agents of the members it started go, in a [message
 |---|---|
 | A turn ends | The agent's last message (past 4,000 characters, its start and the `tam result` command that prints all of it), and what still goes on: work of the agent's [in the background](tasks.md#work-in-the-background), tasks it started itself |
 | A turn fails | Why: a usage limit, an API error |
-| The agent asks you a question | The question and its options, once you are not looking at that agent. The answer is yours. A permission request is not told: it is between you and the agent |
+| The agent asks you a question | The question and its options, once you are not looking at that agent, and the command that [answers it](#questions), for when you told the starter enough to do so. A permission request is not told: it is between you and the agent |
 | The agent ends before its work does | That it exited, or that you or another agent stopped or dropped it |
 
 For more than the agent's last message, the starter can run `tam diff NAME --turn`, which shows [what the turn changed](tasks.md#what-a-turn-changed).
@@ -41,9 +41,29 @@ The end of a turn is told two seconds after it, or once what the agent left in t
 - The turns you prompt yourself, once the starter has a result: you go on with that agent on your own. When you step in before that, the next result still goes to the starter; so does the next one after each message the starter sends.
 - What the starter did or read itself: it stopped or dropped the agent, or ran `tam result`, `tam wait --json` or `tam msg --wait`.
 - What the agent wrote to its starter itself in that turn, with `tam msg`: only that the turn ended.
-- What is over before the starter reads it: a question you answered, a result a newer one follows. The message is taken back.
+- What is over before the starter reads it: a question already answered, a result a newer one follows. The message is taken back.
 
 Reports are messages from the member, marked as tam's: `tam history` lists them, they wait for the starter's next agent when it runs none, and the limits of messages hold for them too. An agent and what it started go back and forth 6 times at most, then wait for you to prompt one of them; starting an agent on a prompt counts as a message to it. A report over a limit is kept until it may go; an agent that goes on starting others past it is told by `tam new` to wait for them itself. A [snoozed](tasks.md#snoozing) task reports like any other.
+
+## Questions
+
+```
+tam ask                        The questions agents wait on, the oldest first
+tam ask read NAME              One of them, with its options and how to answer it
+tam ask answer NAME ANSWER...  Answer it
+```
+
+An agent that asks you a question stops until it has the answer. Give it in the agent's terminal (`a` in the dashboard goes there), or from any shell with `tam ask answer`: the first answer counts, and the agent goes on with either in the same way.
+
+NAME is the question's id, as `tam ask` prints it, or whose question it is: a task, `TASK/MEMBER` or a chat. With the id, the answer reaches that question or nothing; with a name, it is for whatever that agent asks now.
+
+Give one ANSWER per question, in order: Claude Code may ask up to four at once. An ANSWER is an option's number, its text, or your own words. Where a question takes several options, separate them with commas, your own words last: `tam ask answer fix-auth 2 "1,3, and the docs"`.
+
+An agent can answer too, but only a question of an agent it [started](#who-started-a-task). The one that asked is told whose answer it got. While you are at its terminal (attached, typing into its pane or scrolling it), the answer is yours and the other agent's is refused. An agent's answer counts as a message in the [limits above](#messages), and does not bring back a [snoozed](tasks.md#snoozing) task.
+
+`tam ask` is for questions only. You approve a permission request or a plan in the agent's terminal: no tam command does it, and the daemon refuses it from an agent. This holds for agents that say who they are, as those tam starts do; it does not stop a program that runs as you and hides it.
+
+A dialog of a pi extension and a question an MCP server asks are listed without an id: only the agent's terminal takes the answer.
 
 ## Brief
 

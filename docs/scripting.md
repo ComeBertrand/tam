@@ -13,6 +13,7 @@ tam ps --json                  Every task, chat and shell, as JSON
 tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
+tam ask answer NAME ANSWER     Answer the question an agent waits on (tam ask: list them)
 tam snooze NAME WHEN --json    Put a task or a chat out of the list for a time (tam wake: back)
 tam merge INTO FROM --json     Merge tasks; print who moved where
 tam split TASK/MEMBER --json   Split a member out; print who moved where
@@ -33,9 +34,9 @@ Claude Code and pi both ask whether to trust a folder they do not know yet, and 
 | Exit status | Meaning | `error.kind` |
 |---|---|---|
 | 0 | Done | |
-| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge, split or snooze refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed; `tam diff` has no snapshot of the turn (from `git diff` on, its exit status is git's) | `failed`, `unreachable`, `no_result` |
+| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge, split, snooze or answer refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed; `tam diff` has no snapshot of the turn (from `git diff` on, its exit status is git's) | `failed`, `unreachable`, `no_result` |
 | 2 | Invalid arguments (reported as text by the argument parser) | |
-| 3 | No such task, member, chat, open shell or turn; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
+| 3 | No such task, member, chat, open shell, turn or question; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
 | 4 | `tam wait` timed out | `timeout` |
 | 5 | The daemon cannot be reached, or broke off | `daemon` |
 
@@ -226,6 +227,56 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
     }
   ],
   "error": null
+}
+```
+
+### tam ask
+
+`tam ask --json` (or `tam ask list --json`): the [questions](collaboration.md#questions) agents wait on, the one that waits the longest first. `tam ask read --json` prints one: the same keys, next to `schema_version`.
+
+```json
+{
+  "schema_version": 1,
+  "asks": [
+    {
+      "ask": "ask-1a2b3c4d",
+      "task": "feat",
+      "id": "m-1a2b3c4d",
+      "label": "feat",
+      "by": "c-1a2b3c4d",
+      "since": 1763400000,
+      "questions": [
+        {
+          "question": "Which database?",
+          "header": "Database",
+          "multi_select": false,
+          "options": [
+            { "label": "Postgres", "description": "What production has" },
+            { "label": "SQLite", "description": null }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `ask` names the question to `tam ask answer`; `null` when only the agent's terminal takes the answer.
+- `task` is the member's task; for a chat's question, `chat` (its id) comes instead. `id` is the member's or the chat's, `by` as in `tam ps --json`: the agent of that one may answer too.
+- `header` is a label of a word or two, `null` without one. `multi_select` says whether the question takes several options.
+
+`tam ask answer --json`: what was sent. `answer` is the text the agent gets: the options, then your own words, joined by `, `.
+
+```json
+{
+  "schema_version": 1,
+  "ask": "ask-1a2b3c4d",
+  "task": "feat",
+  "id": "m-1a2b3c4d",
+  "label": "feat",
+  "answers": [
+    { "question": "Which database?", "answer": "Postgres" }
+  ]
 }
 ```
 

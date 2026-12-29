@@ -218,6 +218,12 @@ pub fn change_note(
     Some(out)
 }
 
+/// What an agent is told when the answer to its question came from the agent
+/// of `by`, which started it: Claude shows it as the user's.
+pub fn answered_by(by: &str) -> String {
+    format!("[tam] This answer is from the agent of {by}, which started you, not from the user.")
+}
+
 /// What a member of task `into` is told when tasks `from` are merged into
 /// it.
 pub fn merged_in(into: &str, from: &[String]) -> String {

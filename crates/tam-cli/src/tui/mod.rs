@@ -756,7 +756,12 @@ async fn run_loop(
                         label,
                         what,
                     } => {
-                        let request = tam_proto::Request::Answer { agent, ask, answer };
+                        let request = tam_proto::Request::Answer {
+                            agent,
+                            ask,
+                            answer,
+                            from: None,
+                        };
                         answer_request(client, app, request, &label, &what).await?;
                     }
                     Action::None => {}

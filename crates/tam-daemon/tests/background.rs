@@ -198,6 +198,7 @@ async fn a_subagent_goes_on_and_asks_after_the_turn() {
         agent: id.into(),
         ask,
         answer: AskAnswer::Allow,
+        from: None,
     };
     conn.ok(&allow).await;
     let told = hook.response().await;
@@ -221,6 +222,7 @@ async fn a_subagent_goes_on_and_asks_after_the_turn() {
         agent: id.into(),
         ask: agent.detail.ask.expect("still answerable").id,
         answer: AskAnswer::Deny { reason: None },
+        from: None,
     };
     conn.ok(&deny).await;
     let told = hook.response().await;

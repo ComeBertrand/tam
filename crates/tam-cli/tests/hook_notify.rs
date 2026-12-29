@@ -280,6 +280,7 @@ async fn hooks_reach_the_daemon_through_hook_notify() {
         agent: member.clone(),
         ask: ask.id,
         answer: tam_proto::AskAnswer::Allow,
+        from: None,
     };
     assert!(matches!(send(&mut stream, &answer).await, Response::Ok));
     let decision = serde_json::json!({"hookSpecificOutput": {

@@ -25,6 +25,7 @@ macro_rules! eprintln {
 }
 
 mod approve;
+mod ask;
 mod background;
 mod brief;
 mod chat;
@@ -51,7 +52,7 @@ mod ps;
 mod schema;
 mod script;
 
-use cli::{Cli, Commands};
+use cli::{AskCommand, Cli, Commands};
 use tam_proto::{MemberInfo, RunInfo, SessionChoice, TaskInfo};
 
 #[tokio::main]
@@ -603,6 +604,16 @@ async fn run(cli: Cli) -> Result<()> {
             git_args,
         } => diff::diff(name.as_deref(), turn.flatten(), &git_args).await?,
 
+        Commands::Ask { json, command } => match command.unwrap_or(AskCommand::List { json }) {
+            AskCommand::List { json } => ask::list(json).await?,
+            AskCommand::Read { name, json } => ask::read(&name, json).await?,
+            AskCommand::Answer {
+                name,
+                answers,
+                json,
+            } => ask::answer(&name, &answers, json).await?,
+        },
+
         Commands::Brief {
             name,
             set,
@@ -757,6 +768,14 @@ fn format_age(timestamp: Option<u64>) -> String {
         format!("{}h", elapsed / 3600)
     } else {
         format!("{}d", elapsed / 86400)
+    }
+}
+
+/// How long ago `at` was: `12m ago`, `just now`.
+fn ago(at: u64) -> String {
+    match format_age(Some(at)).as_str() {
+        "now" => "just now".into(),
+        age => format!("{age} ago"),
     }
 }
 

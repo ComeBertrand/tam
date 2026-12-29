@@ -475,8 +475,9 @@ adopt). `tam-cli` depends on all three.
   ending or starting comes
   (`Asks::ended_by`, `handle_answer_hook`), or the agent exits (its hooks
   outlive it). MCP elicitation has nothing to
-  answer from a client: attach, or `tam msg`. No CLI command answers (an
-  approval path agents could call is #29's). The dashboard's dialog
+  answer from a client: attach, or `tam msg`. The CLI answers questions
+  only (`tam ask`, see Questions from the command line: an approval path
+  agents could call is #29's). The dashboard's dialog
   (`tui/answer.rs`, `Mode::Answer`) has no key since #98: the agent's own
   dialog is answered, in the pane. `a` goes there (#115,
   `App::next_request`): the agent `blocked` or on a `question` for the
@@ -533,8 +534,9 @@ adopt). `tam-cli` depends on all three.
   that ended (`Stop`: its last message, `MAX_QUOTE` characters at most, else a
   `tam result` command; one line when it wrote to its starter in that turn) or
   failed (`StopFailure`); a question (`snooze::Need::Question`, decided in the
-  hook, with its options: `answer::ask_kind`), once nobody views the agent; the
-  agent gone, exited, stopped or dropped, with its work unfinished (`agent_gone`'s
+  hook, with its options and the command that answers it:
+  `answer::{questions_text, command}`), once nobody views the agent; the agent
+  gone, exited, stopped or dropped, with its work unfinished (`agent_gone`'s
   `Gone`; `farewells`, taken before the ledger forgets a dropped member, sent
   after). Never a guessed `ready`, a permission, pi's trust question, nor a
   shutdown. State in memory (`DaemonState::reports`, by member): `Due`, one at
@@ -561,6 +563,32 @@ adopt). `tam-cli` depends on all three.
   (`Ledger::withdraw_message`: `MessageWithdrawn`, the message leaves the folded
   state) by a newer one (`replaced_by`), by `Seen`, or once its question is over
   (`question_over`); not one handed to an inbox hook.
+- **Questions from the command line (#114)** — `tam ask` (`tam-cli/src/ask.rs`:
+  `list`, the default, `read`, `answer`), over the same `Answer`: questions
+  only, whoever runs it, never a permission nor a plan. A name is an open
+  question's id first (`ask-…`: the answer reaches that one or none), else a
+  member or chat (`resolve_target`: what its agent asks now). Listed: every
+  agent in `question`, one with no `ask` (a pi dialog, an MCP elicitation)
+  without an id, to read, not to answer. What is typed (`given`, `one`): an
+  argument per question; an option's text in any case, or its number,
+  several at commas where the question takes several, else one's own words; a
+  number that names no option is refused. `answer::numbered` (no label starts
+  with a digit) says whether options go by number, for that parser and for the
+  text `tam ask read` and the starter's report print. `Answer.from`
+  (`Client::from`) makes the answer an agent's: `daemon/ask.rs` takes it from
+  the asker's starter alone (`Ledger::starter_id`; a `from` that names nobody
+  is refused), for questions alone, not while the asker is viewed, within the
+  loop guard and the rate limit (`agent_sends`, shared with `send_message`; the
+  asker gets the hop). It is not the user's word (`user_answered` is: a snooze
+  ends, a chat has a turn); the starter is owed that turn's result
+  (`agent_wrote`); the asker is told whose answer it got
+  (`peers::answered_by`) at the `PostToolUse` of that `AskUserQuestion`,
+  unless its `tool_input.answers` are not those sent: the user's came first.
+  Until then it is in memory (`DaemonState::answered`), forgotten when a turn
+  starts or ends or the agent exits. The report of a question waits for the
+  hook that takes the answer, which comes just after the one that tells of it
+  (`Asked::since`, `SETTLE` at most). `tam msg` says what its recipient waits
+  on first (`waits_first`).
 - **Turns (#114)** — `tam diff NAME --turn [N]` (`tam-cli/src/diff.rs`): what
   an agent changed in a turn, as `git diff` from the snapshot of its worktree
   at the prompt that started it to the next turn's that has one, else to one
@@ -1674,6 +1702,14 @@ cargo test
   whom; `ps`), `mod.rs` (`result_shown` and what starts its time again, the
   place kept in either order), `ui.rs` (its row, the count, two members). That
   the terminal's focus counts: by hand.
+- Questions from the command line: `answer.rs` (options by number or not, the
+  text, the command, an answer to another question), the CLI's `ask.rs` (what a
+  typed answer means), the daemon's `tests/ask.rs` (the starter answers: its
+  report, the decision, the note once, the hop, the result it is owed; who and
+  what is refused, a permission and a plan always; the user's answer stays
+  theirs; what `tam msg` says), the CLI's `tests/ask.rs` (list, read and answer
+  as text and JSON, by whom, exit statuses). That a real Claude shows the
+  note, and gives `tool_input.answers` as sent: by hand in the sandbox.
 - Turns: `snapshot.rs` (real repositories: what a tree has and has not, an
   edit within the second of the index, conflicts, links, large files, the
   limits, the repository's files compared before and after), the daemon's

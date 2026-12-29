@@ -468,6 +468,7 @@ async fn a_chats_claude_agent() {
             agent: id.clone(),
             ask: ask.id,
             answer: AskAnswer::Allow,
+            from: None,
         })
         .await;
     assert!(matches!(answered, Response::Ok), "{answered:?}");

@@ -206,8 +206,8 @@ pub enum AskAnswer {
         reason: Option<String>,
     },
     /// Answer the questions, in order: for each, the labels of the options
-    /// chosen (one unless `multi_select`) and the user's own answer, if
-    /// typed (`other`).
+    /// chosen (one unless `multi_select`) and the answer in one's own words,
+    /// if typed (`other`).
     Answers { answers: Vec<QuestionAnswer> },
 }
 
@@ -1101,11 +1101,17 @@ pub enum Request {
     },
     /// Answer the request `ask` (`Ask::id`) of agent `agent`. Replies `Ok`
     /// once the agent's hook has the answer, else `Error` (the request was
-    /// answered or changed meanwhile: nothing was sent).
+    /// answered or changed meanwhile: nothing was sent). Only the user
+    /// answers a permission request or a plan; the agent that started this
+    /// one may answer its questions (`tam ask answer`).
     Answer {
         agent: String,
         ask: String,
         answer: AskAnswer,
+        /// Agent id of the caller (`$TAM_AGENT_ID`), when an agent answers;
+        /// absent: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Make a chat on the repository whose main checkout is `dir` (no
     /// worktree, no branch: its agent runs there). Records it only:
@@ -1493,9 +1499,10 @@ pub enum Response {
     },
     /// Text for the agent's model, which the hook that sent the `HookEvent`
     /// adds to its context (Claude: `additionalContext`). Replied to the
-    /// `SessionStart` of a member's agent: its task and the other members.
-    /// After a merge or split changed them, also to the agent's next
-    /// `UserPromptSubmit` or `PostToolUse`.
+    /// `SessionStart` of a member's or a chat's agent (what it is, its task,
+    /// the other members), to its next `UserPromptSubmit` or `PostToolUse`
+    /// after a merge or split changed them, and to the `PostToolUse` of a
+    /// question that the agent that started it answered.
     HookContext {
         context: String,
     },

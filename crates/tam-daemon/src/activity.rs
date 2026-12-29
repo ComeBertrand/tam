@@ -607,10 +607,15 @@ pub fn describe(request: &Request) -> Described {
             false,
             json!({ "agent": agent_id, "tool": tool_name(Some(payload)) }),
         ),
-        Request::Answer { agent, ask, answer } => (
+        Request::Answer {
+            agent,
+            ask,
+            answer,
+            from,
+        } => (
             "answer",
             false,
-            json!({ "agent": agent, "ask": ask, "answer": answer_kind(answer) }),
+            json!({ "agent": agent, "ask": ask, "answer": answer_kind(answer), "from": from }),
         ),
         Request::CreateChat {
             dir,
@@ -977,6 +982,7 @@ mod tests {
                 answer: AskAnswer::Deny {
                     reason: Some(secret.into()),
                 },
+                from: None,
             },
             Request::SetBrief {
                 task: "t".into(),

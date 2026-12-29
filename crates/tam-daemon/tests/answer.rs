@@ -105,6 +105,7 @@ impl Conn {
             agent: agent.into(),
             ask: ask.into(),
             answer,
+            from: None,
         };
         self.request(&request).await
     }

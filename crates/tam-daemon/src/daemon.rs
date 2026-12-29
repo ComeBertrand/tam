@@ -33,6 +33,7 @@ use crate::shell::{self, Place, Shell};
 use crate::turns::{Started, Turns, HOLD};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
+mod ask;
 mod reports;
 mod seen;
 mod snooze;
@@ -96,6 +97,9 @@ struct DaemonState {
     /// What changed in a member's task since its agent last heard (merge,
     /// split), by member id: told at its next prompt or tool call.
     peer_changes: HashMap<String, Vec<String>>,
+    /// The answers other agents gave, by the agent that asked, until it is
+    /// told whose they are.
+    answered: HashMap<String, ask::Answered>,
     /// Permission requests agents' hooks wait on, for clients to answer.
     asks: answer::Asks,
     /// The activity log (see [`activity`]).
@@ -302,6 +306,7 @@ impl Daemon {
             reports: Reports::new(self.report_after),
             turns,
             peer_changes: HashMap::new(),
+            answered: HashMap::new(),
             asks: answer::Asks::default(),
             activity: activity.clone(),
         }));
@@ -775,6 +780,7 @@ impl DaemonState {
             return;
         };
         self.peer_changes.remove(member);
+        self.answered.remove(member);
         self.report_gone(member, agent, gone);
         match self
             .ledger
@@ -1502,7 +1508,12 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::WaitAnswer { .. } => Response::Error {
             message: "wait_answer should be handled by connection handler".into(),
         },
-        Request::Answer { agent, ask, answer } => handle_answer(state, &agent, &ask, answer).await,
+        Request::Answer {
+            agent,
+            ask,
+            answer,
+            from,
+        } => handle_answer(state, &agent, &ask, answer, from.as_deref()).await,
         Request::CreateChat {
             dir,
             name,
@@ -1999,9 +2010,15 @@ async fn handle_hook_event(
         state.wake_for(agent_id, need);
     }
     state.report_hook(agent_id, event, payload, need);
-    // After a merge or split: what changed, and its task now.
-    if let Some(context) = state.take_peer_note(agent_id, event, payload) {
-        return Response::HookContext { context };
+    let notes = [
+        state.take_answer_note(agent_id, event, payload),
+        state.take_peer_note(agent_id, event, payload),
+    ];
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    if !notes.is_empty() {
+        return Response::HookContext {
+            context: notes.join("\n\n"),
+        };
     }
     // Whenever a session starts (resumed, cleared, compacted too): what its
     // task is now, and its peers.
@@ -3002,7 +3019,11 @@ impl DaemonState {
             return None;
         }
         let to = &message.to_label;
-        Some(match self.agents.get(&message.to) {
+        let agent = self.agents.get(&message.to);
+        if let Some(first) = agent.and_then(|agent| self.waits_first(agent, to)) {
+            return Some(first);
+        }
+        Some(match agent {
             None => format!("no agent is running in '{to}': it gets the message when one starts"),
             Some(_) if self.inbox.in_flight(&message.to).contains(&message.id) => {
                 format!("handed to the agent of '{to}', which reads it at its next step")
@@ -3069,18 +3090,7 @@ fn send_message(
             return Err("cannot send a message to yourself".into())
         }
         Some(sender) => {
-            let hop = state.inbox.next_hop(sender);
-            if hop > inbox::MAX_HOPS {
-                let label = state
-                    .ledger
-                    .message_label(sender)
-                    .unwrap_or_else(|| sender.to_string());
-                return Err(format!(
-                    "loop guard: this would be message {hop} of an exchange between agents (at most {}); it starts over once the user prompts '{label}'",
-                    inbox::MAX_HOPS
-                ));
-            }
-            state.inbox.check_rate(sender)?;
+            let hop = state.agent_sends(sender)?;
             let since = crate::ledger::now().saturating_sub(inbox::REPLY_WINDOW_SECS);
             let answered = state.ledger.unanswered_message(&recipient, sender, since);
             (hop, answered)
@@ -4030,6 +4040,7 @@ async fn handle_wait_answer(
                         }),
                     );
                     state.show_ask(agent_id, Some(ask));
+                    state.look_at_question(agent_id);
                     (token, rx)
                 })
         } else {
@@ -4081,23 +4092,36 @@ async fn handle_wait_answer(
     Ok(())
 }
 
-/// A client answers the request `ask` of agent `agent_id`: hand it to the
-/// hook waiting on that request, and reply once the hook has it.
+/// A client answers the request `ask` of agent `agent_id`, for the user or
+/// the agent of `from`: hand it to the hook waiting on that request, and
+/// reply once the hook has it.
 async fn handle_answer(
     state: &Arc<Mutex<DaemonState>>,
     agent_id: &str,
     ask: &str,
     answer: tam_proto::AskAnswer,
+    from: Option<&str>,
 ) -> Response {
-    let (written, open, activity) = {
+    let (written, open, by, activity) = {
         let mut state = state.lock().await;
         let open = state.asks.waiting(agent_id).map(|(_, open)| open);
+        let given = match from {
+            Some(from) => match state.agent_answers(from, agent_id, ask, &answer) {
+                Ok(answered) => Some(answered),
+                Err(message) => return Response::Error { message },
+            },
+            None => None,
+        };
+        let by = given.as_ref().map(|answered| answered.by.clone());
         match state.asks.answer(agent_id, ask, &answer) {
             Ok(written) => {
                 if let Some(agent) = state.agents.get_mut(agent_id) {
                     agent.answered();
                 }
-                state.user_answered(agent_id);
+                match given {
+                    Some(answered) => state.answered_by(agent_id, answered),
+                    None => state.user_answered(agent_id),
+                }
                 state.question_over(agent_id);
                 if let Some(info) = state.agent_info(agent_id) {
                     state.broadcast(Event::AgentUpdated {
@@ -4105,14 +4129,14 @@ async fn handle_answer(
                         info,
                     });
                 }
-                (written, open, state.activity.clone())
+                (written, open, by, state.activity.clone())
             }
             Err(message) => return Response::Error { message },
         }
     };
     // Not the answer itself: a reason or an answer typed is the user's text.
     let kind = activity::answer_kind(&answer);
-    info!(id = %agent_id, ask = %ask, answer = kind, "answered");
+    info!(id = %agent_id, ask = %ask, answer = kind, by = ?by, "answered");
     let delivered = matches!(
         tokio::time::timeout(ANSWER_WRITE_TIMEOUT, written).await,
         Ok(Ok(true))
@@ -4124,18 +4148,20 @@ async fn handle_answer(
             "ask": ask,
             "how": "answered",
             "answer": kind,
+            "by": by,
             "delivered": delivered,
             "ms": open.map(activity::ms),
             "wait": true,
         }),
     );
-    match delivered {
-        true => Response::Ok,
-        false => Response::Error {
+    if !delivered {
+        state.lock().await.answered.remove(agent_id);
+        return Response::Error {
             message: "the agent's hook went away before it got the answer: answer in its terminal"
                 .into(),
-        },
+        };
     }
+    Response::Ok
 }
 
 // ---------------------------------------------------------------------------

@@ -443,6 +443,11 @@ impl Agent {
         self.hook_data.detail.pending.as_ref()
     }
 
+    /// The request a client can answer.
+    pub fn ask(&self) -> Option<&Ask> {
+        self.hook_data.detail.ask.as_ref()
+    }
+
     /// Show `ask` to clients as the request they can answer (`None`: no
     /// longer). Returns whether it changed.
     pub fn set_ask(&mut self, ask: Option<Ask>) -> bool {

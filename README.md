@@ -224,6 +224,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam drop NAME [-b]` | Stop the agents, remove the worktrees (`-b`: and the branches), forget the task |
 | `tam ps` | List chats, shells and tasks with their status |
 | `tam msg NAME TEXT [--wait]` | Send a message to an agent |
+| `tam ask` | List the questions agents wait on (`tam ask read`, `tam ask answer`) |
 | `tam chat [REPO]` | Start a chat on a repository's main checkout |
 | `tam shell [NAME]` | Open a shell in a task's worktree |
 | `tam wait NAME` / `tam result NAME` | Wait until agents stop working / print their last response |
@@ -243,7 +244,7 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 | [Dashboard](docs/dashboard.md) | Every key, the pane, scrolling or reading in nvim, the mouse |
 | [Chats](docs/chats.md) | Agent sessions on a repository's main checkout |
 | [Shells](docs/shells.md) | Shells the daemon keeps running |
-| [Agents working together](docs/collaboration.md) | Messages, peers, and the task's brief |
+| [Agents working together](docs/collaboration.md) | Messages, peers, questions, and the task's brief |
 | [Scripting](docs/scripting.md) | Running without a terminal, exit statuses, JSON output |
 | [Configuration](docs/configuration.md) | Every option, notifications, per-repository setup |
 | [How tam runs Claude Code](docs/claude-code.md) | Hooks, environment, dev-environment wrapper, sessions |

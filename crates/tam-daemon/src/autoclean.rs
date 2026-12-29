@@ -156,8 +156,9 @@ pub fn may_close(agent: Option<&AgentInfo>) -> bool {
     })
 }
 
-/// Whether an agent in `state` waits on the user (a permission, a question):
-/// only the user ends that, so a chat's agent leaving it is a turn.
+/// Whether an agent in `state` waits on the user (a permission, a question).
+/// When a hook ends that wait, the user did, in the terminal: an answer
+/// given through tam (maybe another agent's) ended it before.
 pub fn waits_on_user(state: AgentState) -> bool {
     matches!(state, AgentState::Blocked | AgentState::Question)
 }

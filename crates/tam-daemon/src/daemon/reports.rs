@@ -26,8 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tam_proto::{
-    AgentError, AgentState, AskKind, AskQuestion, Background, Event, MessageInfo, Pending,
-    ReportKind,
+    AgentError, AgentState, AskKind, Background, Event, MessageInfo, Pending, ReportKind,
 };
 use tracing::{error, info};
 
@@ -100,6 +99,7 @@ struct Due {
 struct Asked {
     pending: Pending,
     text: String,
+    since: Instant,
     /// The id of its report, once sent.
     message: Option<String>,
 }
@@ -219,6 +219,7 @@ impl DaemonState {
                 Some(Asked {
                     pending,
                     text,
+                    since: Instant::now(),
                     message: None,
                 })
             });
@@ -461,7 +462,7 @@ impl DaemonState {
 
     /// Tell the starter of `id` what its user is asked, once they do not
     /// look at it; take that back once it is over.
-    fn look_at_question(&mut self, id: &str) {
+    pub(super) fn look_at_question(&mut self, id: &str) {
         let asked = self.reports.members.get(id).and_then(|s| s.asked.as_ref());
         let Some(asked) = asked else {
             return;
@@ -474,11 +475,30 @@ impl DaemonState {
         if asked.message.is_some() || agent.viewers() > 0 {
             return;
         }
+        let command = agent.ask().and_then(|ask| match &ask.kind {
+            AskKind::Questions { questions } => Some(answer::command(&ask.id, questions)),
+            _ => None,
+        });
+        // The hook that takes an answer comes just after the one that tells
+        // of the question.
+        if command.is_none() && asked.since.elapsed() < self.reports.settle {
+            return;
+        }
+        let label = self.label(id);
+        let how = match command {
+            Some(command) => format!(
+                "If your user told you enough to answer, do: {command}. Else the answer is theirs \
+                 to give, that way or in its terminal (tam attach {label}): tell them if they \
+                 wait for you."
+            ),
+            None => format!(
+                "The answer is theirs to give, in its terminal (tam attach {label}): tell your \
+                 user if they wait for you."
+            ),
+        };
         let text = format!(
-            "'{}' asks its user, and waits for the answer:\n\n{}\n\nThe answer is theirs to give, \
-             in its terminal (tam attach {0}): tell your user if they wait for you.",
-            self.label(id),
-            asked.text,
+            "'{label}' asks its user, and waits for the answer:\n\n{}\n\n{how}",
+            asked.text
         );
         let Some(starter) = self.ledger.starter_id(id).map(str::to_string) else {
             return;
@@ -726,7 +746,7 @@ fn question_text(event: &str, payload: Option<&Value>, pending: &Pending) -> Opt
     let asked =
         pending.tool.as_deref().zip(payload).and_then(|(tool, p)| {
             match answer::ask_kind(tool, p.get("tool_input")?)? {
-                AskKind::Questions { questions } => Some(questions_text(&questions)),
+                AskKind::Questions { questions } => Some(answer::questions_text(&questions)),
                 _ => None,
             }
         });
@@ -735,28 +755,6 @@ fn question_text(event: &str, payload: Option<&Value>, pending: &Pending) -> Opt
         None => text,
         Some((cut, _)) => format!("{}…", &text[..cut]),
     })
-}
-
-/// Questions with their options, numbered when there are several.
-fn questions_text(questions: &[AskQuestion]) -> String {
-    let one = |(i, q): (usize, &AskQuestion)| {
-        let mut text = match questions.len() {
-            1 => q.question.clone(),
-            _ => format!("{}. {}", i + 1, q.question),
-        };
-        if q.multi_select {
-            text.push_str(" (one or more)");
-        }
-        for option in &q.options {
-            text.push_str(&format!("\n- {}", option.label));
-            if let Some(description) = &option.description {
-                text.push_str(&format!(": {description}"));
-            }
-        }
-        text
-    };
-    let texts: Vec<String> = questions.iter().enumerate().map(one).collect();
-    texts.join("\n\n")
 }
 
 #[cfg(test)]
@@ -839,8 +837,8 @@ mod tests {
         ] } });
         assert_eq!(
             question_text("PreToolUse", Some(&input), &ask).unwrap(),
-            "1. Which database?\n- Postgres: what prod has\n- SQLite\n\n2. Which checks? (one or \
-             more)\n- lint\n- test"
+            "Question 1: Which database?\n1. Postgres: what prod has\n2. SQLite\n\nQuestion 2: \
+             Which checks? (one or more)\n1. lint\n2. test"
         );
         let dialog = pending(None, "Name of the release?");
         let text = question_text("PiDialogStart", Some(&json!({})), &dialog);

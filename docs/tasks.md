@@ -15,7 +15,7 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 | `◈ ready` | Its turn is over, but something it started goes on and will give it another (see [Work in the background](#work-in-the-background)) |
 | `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen) |
 | `▲ block` | Agent waiting for permission (or plan approval) |
-| `? question` | Agent asked the user a question |
+| `? question` | Agent asked the user a question ([`tam ask`](collaboration.md#questions) lists them) |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
 | `○ idle` | No agent running, task exists |
 | `◌ stale` | No activity for 30 days |

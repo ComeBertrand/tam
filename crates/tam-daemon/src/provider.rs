@@ -2017,8 +2017,8 @@ mod tests {
         }
         assert_eq!(hooks["PreToolUse"][0]["matcher"], "AskUserQuestion");
         assert!(hooks["Stop"][0].get("matcher").is_none());
-        // The permission hook waits for an answer from the dashboard; the
-        // others report and are done.
+        // The permission hook waits for a client's answer; the others report
+        // and are done.
         assert_eq!(hooks["PermissionRequest"][0]["hooks"][0]["timeout"], 86400);
         assert_eq!(hooks["Stop"][0]["hooks"][0]["timeout"], 5);
     }

@@ -233,7 +233,7 @@ fn closes(chat: &tam_proto::ChatInfo, now: u64) -> String {
 }
 
 /// Rows as lines, each column as wide as its widest cell.
-fn table<const N: usize>(rows: &[[String; N]], right: [bool; N]) -> Vec<String> {
+pub fn table<const N: usize>(rows: &[[String; N]], right: [bool; N]) -> Vec<String> {
     let width = |c: usize| rows.iter().map(|r| r[c].chars().count()).max();
     let widths: Vec<usize> = (0..N).map(|c| width(c).unwrap_or(0)).collect();
     rows.iter()

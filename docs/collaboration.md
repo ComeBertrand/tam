@@ -9,7 +9,8 @@ tam msg NAME TEXT              Send a message to the member's agent (TEXT or std
 tam msg NAME TEXT --wait       ...and print its reply (--timeout SECS, default 90)
 
 tam history NAME               The task's agent runs and messages
-tam peers                      The other members of your task, and what their agents do
+tam peers                      The other members of your task, what their agents do, and the
+                               shells open in their worktrees and yours
 tam peers --all                ...of every task (--json: machine-readable)
 ```
 
@@ -17,7 +18,7 @@ An agent gets a message right away: when idle it wakes up, when busy it reads it
 
 ## What an agent knows
 
-An agent tam starts knows its task. It is told when its session starts (again on resume, `/clear` and compaction): its task, its name, the other members with their repositories and worktrees, and the task's brief and scratch directory (see [Brief](#brief)), so a backend and a frontend session can agree on an API without you relaying. With other members in the task, it is also told how to share the work: do its own worktree's part and leave the others' to them; message a peer before it changes something the peer's part depends on (an API, a schema, a shared name), when it is blocked on that part, and when something the peer waits on is done; ask it about its side before asking you; and say what a message refers to, since a peer does not see its session. When a member joins its task (`tam new --join`, `tam adopt --join`), or `tam merge` or `tam split` changed the task, it is told at its next prompt or tool call: what changed, then all of the above as it is now (an idle agent is not woken for it). It also has its member id in `$TAM_AGENT_ID`, and `tam peers` for what changed since. From an agent, `tam msg`, `tam run`, `tam stop`, `tam attach` and `tam split` take the short name of another member of its task (`tam msg frontend ...`), unless a task has that name; `tam peers` prints the name that works from where you run it (`TASK/MEMBER` from outside the task).
+An agent tam starts knows its task. It is told when its session starts (again on resume, `/clear` and compaction): its task, its name, the other members with their repositories and worktrees, and the task's brief and scratch directory (see [Brief](#brief)), so a backend and a frontend session can agree on an API without you relaying. With other members in the task, it is also told how to share the work: do its own worktree's part and leave the others' to them; message a peer before it changes something the peer's part depends on (an API, a schema, a shared name), when it is blocked on that part, and when something the peer waits on is done; ask it about its side before asking you; and say what a message refers to, since a peer does not see its session. When a member joins its task (`tam new --join`, `tam adopt --join`), or `tam merge` or `tam split` changed the task, it is told at its next prompt or tool call: what changed, then all of the above as it is now (an idle agent is not woken for it). It also has its member id in `$TAM_AGENT_ID`, and `tam peers` for what changed since. It can also read [the shells you open](shells.md#showing-a-shell-to-an-agent) in its task's worktrees, with `tam output`. From an agent, `tam msg`, `tam run`, `tam stop`, `tam attach` and `tam split` take the short name of another member of its task (`tam msg frontend ...`), unless a task has that name; `tam peers` prints the name that works from where you run it (`TASK/MEMBER` from outside the task).
 
 ## Who started a task
 

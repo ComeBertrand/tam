@@ -1651,6 +1651,7 @@ async fn open_editor(
     let request = tam_proto::Request::Scrollback {
         id: agent.to_string(),
         formatted: app.scroll_mode == ScrollMode::Nvim,
+        from: None,
     };
     let text = match client.send(request).await {
         Ok(tam_proto::Response::Scrollback { data, formatted }) => {
@@ -5868,6 +5869,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 

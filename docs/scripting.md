@@ -12,6 +12,7 @@ tam diff NAME --turn -- --stat What an agent changed in its last turn, by git di
 tam ps --json                  Every task, chat and shell, as JSON
 tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
+tam output SHELL --json        The last lines a shell shows
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
 tam ask answer NAME ANSWER     Answer the question an agent waits on (tam ask: list them)
 tam snooze NAME WHEN --json    Put a task or a chat out of the list for a time (tam wake: back)
@@ -160,6 +161,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 - `session_id` is the running agent's session, else the last run's. `last_message` is the start of the agent's last response: `tam result` has all of it. A run's `exit_code` is -1 when it was stopped.
 - `health` is what the daemon saw in git: `{"state": "ok", "branch"}`, `{"state": "gone", "cannot_repair"}` or `{"state": "broken", "problem"}`; `null` until checked.
 - `by` is the id of the member or chat whose agent started the member with `tam new`, which may be gone since; `null` when you did. `tam peers --json` has it for the caller (`self`) and its peers.
+- `tam peers --json` also has the `shells` open in the worktree of each of them: `[{"id", "name", "command", "cwd"}]`, as below.
 - A chat's `id` is how to name it to tam; `label` is how tam shows it (its `name`, else its `title`, else its id) and may not be a name tam takes back. `title` (in Claude the user's `/rename`, else Claude's title; in pi the user's `/name`, else its first prompt) and `last_prompt` come from the files of its agent, of the session it is in; `provider` is that agent (`claude` or `pi`). `status` is its agent's (`run`, `ready`, `block`, `question`, `error`), else `idle`. `last_turn_at` is when the user last prompted its agent; `closes_at` when autoclean closes it (`null` when kept or snoozed, or autoclean is off); `session_id` the running agent's session, else the one it resumes next. The keys from `agent` on are those of a task member.
 - A shell's `id` is how to name it to tam (`tam attach`, `tam stop`, `tam rename`); `name` is how tam shows it: the name it was given (`tam rename`), else `Shell #` and its `number` among the shells of its place. `task` and `member` are those of the worktree it runs in, `null` elsewhere; `repo` is `null` in a directory in neither a worktree nor a main checkout (a home); `dir` is where it opened, `cwd` where it is now (`null` when unknown); `command` what runs in its foreground (`null` at its prompt; on macOS the program's name only); `pid` its process's (the wrapper's, which `exec`s the shell); `viewers` the clients attached to it or typing into it. A shell has no status.
 - Before version 1, `tam ps --json` printed the `tasks` array alone, with the keys up to `last_activity` (tasks) and `health` (members).
@@ -334,6 +336,26 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
   "opened_at": 1763400100,
   "command": null,
   "cwd": "/home/me/worktrees/app--feat"
+}
+```
+
+### tam output
+
+`tam output --json`: `text` is the last lines the shell shows, without colours, `lines` how many they are, and `kept` how many tam keeps of it: `--all`, or a larger `-n`, gives the rest. `shell` is its id; `task` and `member` are `null` for a shell not in a task's worktree. A shell the calling agent may not read is a failure, `failed` (see [Showing a shell to an agent](shells.md#showing-a-shell-to-an-agent)).
+
+```json
+{
+  "schema_version": 1,
+  "shell": "sh-1a2b3c4d",
+  "name": "Shell #1",
+  "task": "feat",
+  "member": "m-1a2b3c4d",
+  "repo": "app",
+  "dir": "/home/me/worktrees/app--feat",
+  "command": null,
+  "text": "test result: FAILED. 41 passed; 1 failed\nerror: test failed",
+  "lines": 2,
+  "kept": 120
 }
 ```
 

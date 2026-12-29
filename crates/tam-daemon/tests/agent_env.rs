@@ -275,6 +275,7 @@ async fn an_agent_runs_in_its_callers_environment_and_nothing_of_it_is_kept() {
         Request::Scrollback {
             id: member.clone(),
             formatted: true,
+            from: None,
         },
     ] {
         cmd.request(&request).await;

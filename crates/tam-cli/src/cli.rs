@@ -637,6 +637,37 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Print the end of what a shell shows: its last lines
+    ///
+    /// Without SHELL, from the shells of the worktree (or the main checkout)
+    /// you are in, the one that printed something last; from an agent, those
+    /// of its own worktree. An agent can read the shells of its task's
+    /// worktrees (tam peers lists them), a chat's agent those on its main
+    /// checkout.
+    Output {
+        /// A shell's id (tam ps lists them)
+        #[arg(value_name = "SHELL")]
+        target: Option<String>,
+
+        /// How many lines
+        #[arg(
+            short = 'n',
+            long,
+            value_name = "LINES",
+            default_value_t = 100,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        lines: u32,
+
+        /// Every line kept (the last 1,000 or so) instead
+        #[arg(long, conflicts_with = "lines")]
+        all: bool,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Open a shell in a task's worktree or on a repository's main
     /// checkout, then attach
     ///

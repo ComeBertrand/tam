@@ -103,6 +103,13 @@ fn on_signals() {
     }
 }
 
+/// Add to what the line of the command running will say.
+pub fn note(key: &str, value: impl Into<Value>) {
+    if let Some(running) = RUNNING.lock().ok().as_mut().and_then(|r| r.as_mut()) {
+        running.fields.insert(key.into(), value.into());
+    }
+}
+
 /// The command ends with exit status `code` (`error`: why): its line.
 /// Once; later calls do nothing.
 pub fn end(code: i32, error: Option<&anyhow::Error>) {
@@ -365,6 +372,15 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             json!({ "name": name, "when": when.join(" "), "json": json }),
         ),
         Commands::Wake { name, json } => ("wake", json!({ "name": name, "json": json })),
+        Commands::Output {
+            target,
+            lines,
+            all,
+            json,
+        } => (
+            "output",
+            json!({ "target": target, "n": (!all).then_some(lines), "all": all, "json": json }),
+        ),
         Commands::Shell {
             target,
             repo,

@@ -917,6 +917,20 @@ impl Client {
         }
     }
 
+    /// The text of a shell's terminal: its history, then its screen, wrapped
+    /// lines joined. An agent reads those where it works only.
+    pub async fn shell_text(&mut self, id: &str) -> Result<String> {
+        let request = Request::Scrollback {
+            id: id.into(),
+            formatted: false,
+            from: self.from.clone(),
+        };
+        match self.send(request).await? {
+            Response::Scrollback { data, .. } => Ok(data),
+            other => Err(unexpected("Scrollback", other)),
+        }
+    }
+
     /// Name a shell (`None`: `Shell #3` again). Returns it named.
     pub async fn rename_shell(&mut self, id: &str, name: Option<&str>) -> Result<ShellInfo> {
         let request = Request::RenameShell {

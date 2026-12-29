@@ -227,6 +227,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam ask` | List the questions agents wait on (`tam ask read`, `tam ask answer`) |
 | `tam chat [REPO]` | Start a chat on a repository's main checkout |
 | `tam shell [NAME]` | Open a shell in a task's worktree |
+| `tam output [SHELL]` | Print the last lines a shell shows, for you or an agent |
 | `tam wait NAME` / `tam result NAME` | Wait until agents stop working / print their last response |
 | `tam diff NAME --turn` | Show what an agent changed in its last turn |
 | `tam adopt`, `tam repair` | Make a worktree created by hand a task / recreate a deleted one |

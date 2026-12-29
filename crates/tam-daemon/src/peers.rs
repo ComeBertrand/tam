@@ -34,6 +34,17 @@ const WORKING_TOGETHER: &str =
      you are blocked on its part, and when something it waits on is done; ask it about its side \
      before asking the user. It does not see this session: say in the message what it refers to.";
 
+/// Where to read what the user runs next to a member's agent (#122).
+const MEMBER_SHELLS: &str =
+    "\nThe user may run commands in shells of their own in this worktree: tam output prints the \
+     end of what the latest one shows, tam output <id> another's, one in a peer's worktree \
+     too. tam peers lists them.";
+
+/// The same for a chat's agent.
+const CHAT_SHELLS: &str =
+    "The user may run commands in shells of their own on this checkout: tam output prints the \
+     end of what the latest one shows, tam output <id> another's (tam ps lists them).";
+
 /// What an agent counts on when it hands work to another (`daemon/reports.rs`).
 const REPORTS: &str = "tam tells you how they go in messages that wake you (the last message of \
                        each turn they end, a turn that fails, a question for the user, an agent \
@@ -63,6 +74,7 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
     let mut out = note(&task, &member, &peers);
     out.push_str(&access_note(&peers, readable));
     out.push_str(&brief_note(&brief, &member));
+    out.push_str(MEMBER_SHELLS);
     if let Some(starter) = ledger.starter(id) {
         out.push_str(&starter_note(&starter, &ledger.address_of(id, &starter)));
     }
@@ -99,7 +111,7 @@ fn chat_note(chat: &ChatInfo) -> String {
     format!(
         "[tam] This session is the agent of {}, on the main checkout of repository {}. The \
          tasks you start with tam new, each a worktree of its own with its own agent, know that \
-         you started them. {REPORTS}",
+         you started them. {REPORTS}\n{CHAT_SHELLS}",
         chat_name(chat),
         chat.repo
     )
@@ -430,7 +442,9 @@ mod tests {
              its own agent, know that you started them. tam tells you how they go in messages \
              that wake you (the last message of each turn they end, a turn that fails, a question \
              for the user, an agent that ends before its work is done): end your turn rather than \
-             poll them. tam diff <name> --turn shows what one changed in its last turn."
+             poll them. tam diff <name> --turn shows what one changed in its last turn.\n\
+             The user may run commands in shells of their own on this checkout: tam output prints \
+             the end of what the latest one shows, tam output <id> another's (tam ps lists them)."
         );
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -438,7 +452,7 @@ mod tests {
         let src = std::path::Path::new("/src/api");
         let id = ledger.create_chat(src, "claude", None, None).unwrap().id;
         let bare = session_note(&ledger, &id, &[]).unwrap();
-        assert!(bare.ends_with(REPORTS), "{bare}");
+        assert!(bare.ends_with(CHAT_SHELLS), "{bare}");
         let mut ids = Vec::new();
         for i in 0..10 {
             let new = tam_proto::NewMember {
@@ -461,6 +475,7 @@ mod tests {
         let end = "\n- and 2 more (tam ps lists every task)";
         assert!(list.ends_with(end), "{list}");
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        assert!(note.contains(MEMBER_SHELLS), "{note}");
         let starter = format!("started by the agent of chat {id}. Each");
         assert!(note.contains(&starter), "{note}");
         assert!(!note.contains(REPORTS), "{note}");

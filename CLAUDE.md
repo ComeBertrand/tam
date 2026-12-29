@@ -1542,6 +1542,17 @@ adopt). `tam-cli` depends on all three.
   checkout). `tam drop` counts the shells of the members it drops
   (`ListShells` first) and says so: before `Drop anyway?`, and `Dropped
   task 'x' and closed its 2 shells`.
+- **Shells read by agents (#122)** — `tam output [SHELL] [-n N | --all]`
+  (`shell::output`): the end of `Scrollback { formatted: false }`. Without an id,
+  `shells_here`: the calling agent's member's (a chat's: its checkout's), else
+  those of the worktree or main checkout at the cwd, the one with the latest
+  `ShellInfo::last_output_at` (milliseconds, from its `Pty`, as of the reply: no
+  event is sent for it). `Scrollback.from` (`Client::from`) makes it an agent's:
+  `DaemonState::refuse_reading` gives it shells alone, those of its task's members,
+  or a chat's checkout's; the dashboard sends none. A guard, like `tam ask`'s. The
+  start notes name the command (`peers::MEMBER_SHELLS`, `CHAT_SHELLS`), `tam
+  peers` lists the shells (`shell::listed`, `ps`'s wording). The log's `cli` line
+  gets counts only (`activity::note`).
 
 - **Activity log** — what tam did, when, how long it took, to read
   afterwards (`docs/activity-log.md` documents every `kind`). JSONL, a
@@ -1889,6 +1900,11 @@ cargo test
   `not_found`); `attach` taking it; `rename` naming it (text, `--json`,
   `ps`) and taking the name back; `stop` by id, then not found; the
   wrapper run in the worktree; `tam drop` saying it closed two.
+- Shells read by agents: the daemon's `shells.rs`
+  (`an_agent_reads_the_shells_where_it_works`: which, for a member, a chat, an
+  unknown id and the user; an agent's terminal refused), the CLI's
+  `shell_output.rs` (by id, `-n`, `--all`, `--json`, without an id from an agent, a
+  worktree and a chat, refusals, `tam peers`, the log's counts).
 - Activity log: `activity.rs` unit tests (a line's header, files per
   day, dates, prune, settings, requests saying lengths never text,
   `ConnStats`); the daemon's `tests/activity.rs` (a daemon logging to its

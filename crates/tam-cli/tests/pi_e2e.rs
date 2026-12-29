@@ -306,6 +306,7 @@ impl Env {
         match self.request(&Request::Scrollback {
             id: id.into(),
             formatted: false,
+            from: None,
         }) {
             Response::Scrollback { data, .. } => data,
             other => panic!("Scrollback: {other:?}"),

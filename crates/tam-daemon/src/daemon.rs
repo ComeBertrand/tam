@@ -1303,7 +1303,11 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 id
             ),
         },
-        Request::Scrollback { id, formatted } => handle_scrollback(state, &id, formatted).await,
+        Request::Scrollback {
+            id,
+            formatted,
+            from,
+        } => handle_scrollback(state, &id, formatted, from.as_deref()).await,
         Request::Resize { id, cols, rows } => handle_resize(state, &id, cols, rows).await,
         Request::HookEvent {
             agent_id,
@@ -1910,8 +1914,16 @@ async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str, from: Option<&st
     }
 }
 
-async fn handle_scrollback(state: &Arc<Mutex<DaemonState>>, id: &str, formatted: bool) -> Response {
+async fn handle_scrollback(
+    state: &Arc<Mutex<DaemonState>>,
+    id: &str,
+    formatted: bool,
+    from: Option<&str>,
+) -> Response {
     let state = state.lock().await;
+    if let Some(message) = from.and_then(|from| state.refuse_reading(from, id)) {
+        return Response::Error { message };
+    }
     match state.pty(id) {
         Some(pty) if formatted => Response::Scrollback {
             data: pty.formatted(),
@@ -4781,6 +4793,47 @@ impl DaemonState {
             }
             None => (Place::Dir(dir.clone()), dir, None),
         })
+    }
+}
+
+impl DaemonState {
+    /// Why the agent `from` may not read terminal `id` (`tam output`, #122);
+    /// `None`: it may. It reads shells, never an agent's terminal: those in its
+    /// task's worktrees, or for a chat those on its main checkout. As for `tam
+    /// ask`, who calls is what `$TAM_AGENT_ID` says: an agent that unsets it
+    /// passes for the user.
+    fn refuse_reading(&self, from: &str, id: &str) -> Option<String> {
+        let Some(shell) = self.shells.get(id) else {
+            return Some(match self.agents.contains_key(id) {
+                true => format!("'{id}' is an agent, not a shell"),
+                false => not_found(id),
+            });
+        };
+        let reader = self.sender_member(Some(from));
+        match (reader.and_then(|r| self.ledger.owner(&r)), shell.place()) {
+            (Some(Owner::Member(task, _)), Place::Member(member))
+                if task.members.iter().any(|m| m.id == *member) =>
+            {
+                None
+            }
+            (Some(Owner::Chat(chat)), Place::Checkout(root))
+                if worktree::same_path(root, &chat.dir) =>
+            {
+                None
+            }
+            (Some(Owner::Member(..)), _) => Some(format!(
+                "shell {id} is not in a worktree of your task: an agent reads the shells of its \
+                 own and its peers' worktrees (tam peers lists them)"
+            )),
+            (Some(Owner::Chat(chat)), _) => Some(format!(
+                "shell {id} is not on the main checkout of {}: a chat's agent reads the shells \
+                 open there",
+                chat.repo
+            )),
+            (None, _) => Some(format!(
+                "agent '{from}' is no task member's nor chat's: it reads no shell"
+            )),
+        }
     }
 }
 

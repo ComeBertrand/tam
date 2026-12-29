@@ -1,6 +1,6 @@
 //! `tam peers`: the other members of the caller's task (of every task with
-//! `--all`), what their agents are doing, and how to name them to `tam msg`
-//! from where it runs.
+//! `--all`), what their agents are doing, how to name them to `tam msg` from
+//! where it runs, and the shells open in their worktrees and its own.
 //!
 //! The caller is the member of `$TAM_AGENT_ID` (an agent tam started, any
 //! provider), else the member whose worktree holds the current directory.
@@ -9,9 +9,10 @@
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use tam_proto::{AgentInfo, AgentState, Request, Response};
+use tam_proto::{AgentInfo, AgentState, Request, Response, ShellInfo};
 
 use crate::client::Client;
+use crate::shell::of_member;
 use crate::task::{Member, Task};
 use crate::when::Clock;
 
@@ -54,6 +55,8 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
         .map(|info| Task::from_info(info, &agents))
         .collect();
 
+    // The shells open next to them. Extra: a failure leaves the list without.
+    let shells = client.list_shells().await.unwrap_or_default();
     // The caller's task first, then the others (by name) with --all.
     let own = caller.as_ref().map(|c| c.task.as_str());
     let listed = tasks
@@ -87,10 +90,10 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
     if json {
         let out = json!({
             "schema_version": SCHEMA_VERSION,
-            "self": me.map(|(_, task, member)| member_json(task, member, None)),
+            "self": me.map(|(_, task, member)| member_json(task, member, &shells, None)),
             "peers": rows
                 .iter()
-                .map(|r| member_json(r.task, r.member, Some(&r.address)))
+                .map(|r| member_json(r.task, r.member, &shells, Some(&r.address)))
                 .collect::<Vec<_>>(),
             "brief": brief
                 .as_ref()
@@ -120,6 +123,13 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
             println!("{line}");
         }
     }
+    let own: Vec<&ShellInfo> = me.map_or_else(Vec::new, |(_, _, m)| of_member(&shells, m.id()));
+    if !own.is_empty() {
+        println!("Shells in this worktree (tam output ID prints what one shows):");
+        for shell in own {
+            println!("  {}", crate::shell::listed(shell));
+        }
+    }
     if rows.is_empty() {
         match me {
             Some((_, task, _)) if !all => println!(
@@ -130,7 +140,7 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
         }
         return Ok(());
     }
-    for line in table(&rows) {
+    for line in table(&rows, &shells) {
         println!("{line}");
     }
     println!("To message one: tam msg NAME \"<text>\"");
@@ -224,8 +234,12 @@ async fn address(
 }
 
 /// A member in `--json` output; `address` for a peer.
-fn member_json(task: &Task, member: &Member, address: Option<&str>) -> Value {
+fn member_json(task: &Task, member: &Member, shells: &[ShellInfo], address: Option<&str>) -> Value {
     let agent = member.agent_info.as_ref();
+    let shells: Vec<Value> = of_member(shells, member.id())
+        .into_iter()
+        .map(|s| json!({ "id": s.id, "name": s.label(), "command": s.command, "cwd": s.cwd }))
+        .collect();
     let mut out = json!({
         "task": task.name,
         "id": member.info.id,
@@ -239,6 +253,7 @@ fn member_json(task: &Task, member: &Member, address: Option<&str>) -> Value {
         "description": agent.and_then(description),
         "health": member.info.health,
         "by": member.info.by,
+        "shells": shells,
     });
     if let Some(address) = address {
         out["address"] = address.into();
@@ -279,9 +294,9 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// The rows as aligned columns under a header, each followed by its
-/// description (indented) when there is one.
-fn table(rows: &[Row]) -> Vec<String> {
+/// The rows as aligned columns under a header, each followed (indented) by
+/// its description when there is one, and the shells in its worktree.
+fn table(rows: &[Row], shells: &[ShellInfo]) -> Vec<String> {
     let header = [
         "NAME", "ID", "STATUS", "AGENT", "REPO", "BRANCH", "WORKTREE",
     ];
@@ -326,6 +341,10 @@ fn table(rows: &[Row]) -> Vec<String> {
         out.push(line(&cells.each_ref().map(String::as_str)));
         if let Some(description) = row.member.agent_info.as_ref().and_then(description) {
             out.push(format!("{}  {description}", " ".repeat(widths[0])));
+        }
+        for shell in of_member(shells, row.member.id()) {
+            let shell = crate::shell::listed(shell);
+            out.push(format!("{}  {shell}", " ".repeat(widths[0])));
         }
     }
     out
@@ -434,13 +453,28 @@ mod tests {
                 address: m.info.name.clone(),
             })
             .collect();
+        let shell = ShellInfo {
+            id: "sh-0000abcd".into(),
+            member: Some("m-2".into()),
+            name: None,
+            dir: "/w/frontend".into(),
+            repo: Some("frontend".into()),
+            number: 1,
+            pid: 7,
+            opened_at: 0,
+            viewers: 0,
+            command: Some("npm test".into()),
+            cwd: None,
+            last_output_at: 0,
+        };
         assert_eq!(
-            table(&rows),
+            table(&rows, &[shell]),
             [
                 "NAME      ID   STATUS  AGENT   REPO      BRANCH  WORKTREE",
                 "api       m-1  idle    -       api       feat    /w/api",
                 "frontend  m-2  ready   claude  frontend  feat    /w/frontend",
                 "          last response: Agreed: POST /items",
+                "          Shell #1 (sh-0000abcd) · npm test",
             ]
         );
     }

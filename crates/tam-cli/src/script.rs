@@ -140,6 +140,7 @@ pub fn json_output(command: &Commands) -> bool {
         | Commands::Snooze { json, .. }
         | Commands::Wake { json, .. }
         | Commands::Shell { json, .. }
+        | Commands::Output { json, .. }
         | Commands::Ask {
             json,
             command: None,

@@ -446,10 +446,14 @@ pub fn describe(request: &Request) -> Described {
             false,
             json!({ "id": id, "cols": cols, "rows": rows }),
         ),
-        Request::Scrollback { id, formatted } => (
+        Request::Scrollback {
+            id,
+            formatted,
+            from,
+        } => (
             "scrollback",
             true,
-            json!({ "id": id, "formatted": formatted.then_some(true) }),
+            json!({ "id": id, "formatted": formatted.then_some(true), "from": from }),
         ),
         Request::Resize { id, cols, rows } => (
             "resize",

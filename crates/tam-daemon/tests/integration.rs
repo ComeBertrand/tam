@@ -854,6 +854,7 @@ async fn resize_updates_pty_and_signals_agent() {
             &Request::Scrollback {
                 id: "resize-test".into(),
                 formatted: false,
+                from: None,
             },
         )
         .await
@@ -1209,6 +1210,7 @@ async fn member_agent_runs_in_its_worktree_under_its_id() {
             .request(&Request::Scrollback {
                 id: member.clone(),
                 formatted: false,
+                from: None,
             })
             .await
         {

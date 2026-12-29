@@ -658,6 +658,15 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Split { member, name, json } => {
             moves::split(&member, name.as_deref(), json).await?
         }
+        Commands::Output {
+            target,
+            lines,
+            all,
+            json,
+        } => {
+            let lines = (!all).then_some(lines as usize);
+            shell::output(target.as_deref(), lines, json).await?
+        }
         Commands::Shell {
             target,
             repo,

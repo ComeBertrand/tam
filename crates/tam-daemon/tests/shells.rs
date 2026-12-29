@@ -219,6 +219,16 @@ fn create(root: &Path, name: &str, repos: &[&Path]) -> Request {
     }
 }
 
+/// `shell` is the one open, as it was then, but for when it last printed
+/// something: it may have been drawing its prompt.
+async fn assert_only(conn: &mut Conn, shell: &ShellInfo) {
+    let mut there = conn.shells().await;
+    for s in &mut there {
+        s.last_output_at = shell.last_output_at;
+    }
+    assert_eq!(there, std::slice::from_ref(shell));
+}
+
 /// The caller's environment for a shell: `PATH` with `bin` first, `HOME`
 /// (no one's rc files), `SHELL`, and `extra`.
 fn env(home: &Path, bin: Option<&Path>, shell: &str, extra: &[(&str, &str)]) -> AgentEnv {
@@ -693,6 +703,7 @@ async fn a_shells_terminal_takes_screen_keys_attach_and_resize() {
     let scrollback = Request::Scrollback {
         id: id.clone(),
         formatted: false,
+        from: None,
     };
     match conn.request(&scrollback).await {
         Response::Scrollback {
@@ -705,6 +716,7 @@ async fn a_shells_terminal_takes_screen_keys_attach_and_resize() {
     let scrollback = Request::Scrollback {
         id: id.clone(),
         formatted: true,
+        from: None,
     };
     match conn.request(&scrollback).await {
         Response::Scrollback {
@@ -1210,6 +1222,7 @@ exec sleep 120
         Request::Scrollback {
             id: wrapped.id.clone(),
             formatted: true,
+            from: None,
         },
         Request::Screen {
             id: wrapped.id.clone(),
@@ -1284,7 +1297,7 @@ async fn a_merge_keeps_a_shell_with_its_member() {
         other => panic!("expected Moved, got {other:?}"),
     }
     // The same shell, still its member's, alive.
-    assert_eq!(conn.shells().await, std::slice::from_ref(&shell));
+    assert_only(&mut conn, &shell).await;
     let pwd = run_in(&mut conn, &shell.id, "pwd -P", &root.join("pwd")).await;
     assert_eq!(Path::new(&pwd), moving.dir.canonicalize().unwrap());
     // Its member numbers on, under the name it has now.
@@ -1330,7 +1343,7 @@ async fn the_daemon_stays_up_while_a_shell_is_open() {
     // No agent, no client: the shell keeps it up.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let mut conn = Conn::connect(&sock).await;
-    assert_eq!(conn.shells().await, std::slice::from_ref(&shell));
+    assert_only(&mut conn, &shell).await;
     conn.shell(&close(&shell.id)).await;
     drop(conn);
 
@@ -1466,5 +1479,103 @@ async fn shells_are_refused_where_they_cannot_run() {
 
     // None of it opened anything.
     assert!(conn.shells().await.is_empty());
+    conn.request(&Request::Shutdown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_reads_the_shells_where_it_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let sock = root.join("d.sock");
+    start_daemon(&sock, &root.join("ledger.jsonl")).await;
+    let mut conn = Conn::connect(&sock).await;
+    let (api, web) = (repo(&root, "api"), repo(&root, "web"));
+    let feat = conn.task(&create(&root, "feat", &[&api, &web])).await;
+    conn.task(&create(&root, "other", &[&api])).await;
+    let mut chats = Vec::new();
+    for dir in [&api, &web] {
+        let chat = Request::CreateChat {
+            dir: dir.clone(),
+            name: None,
+            session: None,
+            provider: None,
+        };
+        match conn.request(&chat).await {
+            Response::Chat { chat, .. } => chats.push(chat.id),
+            other => panic!("expected Chat, got {other:?}"),
+        }
+    }
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = env(&home, None, "sh", &[]);
+    let mut shells = Vec::new();
+    for on in [
+        member("feat/api"),
+        member("feat/web"),
+        member("other"),
+        checkout(&api),
+        ShellPlace::Dir(home.clone()),
+    ] {
+        shells.push(conn.shell(&open(on, &env)).await.id);
+    }
+
+    let read = |id: &str, from: Option<&str>| Request::Scrollback {
+        id: id.into(),
+        formatted: false,
+        from: from.map(str::to_string),
+    };
+    // Its own worktree's and its peers'; a chat, its checkout's; the user,
+    // all of them.
+    let (own, chat) = (feat.members[0].id.as_str(), chats[0].as_str());
+    let readers = [
+        (Some(own), [true, true, false, false, false]),
+        (Some(chat), [false, false, false, true, false]),
+        (Some(chats[1].as_str()), [false; 5]),
+        (Some("m-00000000"), [false; 5]),
+        (None, [true; 5]),
+    ];
+    for (from, may) in readers {
+        for (shell, may) in shells.iter().zip(may) {
+            let resp = conn.request(&read(shell, from)).await;
+            let read = matches!(resp, Response::Scrollback { .. });
+            assert_eq!(read, may, "{from:?} reads {shell}: {resp:?}");
+        }
+    }
+    let why = conn.refused(&read(&shells[2], Some(own))).await;
+    assert!(why.contains("not in a worktree of your task"), "{why}");
+    let why = conn.refused(&read(&shells[0], Some(chat))).await;
+    assert!(why.contains("not on the main checkout of api"), "{why}");
+    let why = conn.refused(&read("sh-00000000", Some(own))).await;
+    assert!(why.contains("sh-00000000"), "{why}");
+
+    // Never another agent's terminal, its peer's included.
+    let peer = feat.members[1].id.as_str();
+    let spawn = Request::Spawn {
+        provider: "sleep".into(),
+        dir: PathBuf::new(),
+        id: None,
+        args: vec!["3600".into()],
+        resume_session: None,
+        prompt: None,
+        member: Some(peer.into()),
+    };
+    let resp = conn.request(&spawn).await;
+    assert!(matches!(resp, Response::Spawned { .. }), "{resp:?}");
+    let why = conn.refused(&read(peer, Some(own))).await;
+    assert!(why.contains("is an agent, not a shell"), "{why}");
+    let resp = conn.request(&read(peer, None)).await;
+    assert!(matches!(resp, Response::Scrollback { .. }), "{resp:?}");
+
+    // When each last printed something: the one just typed into, last.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run_in(&mut conn, &shells[1], "echo hi", &root.join("hi")).await;
+    let listed = conn.shells().await;
+    let latest = listed.iter().max_by_key(|s| s.last_output_at).unwrap();
+    assert_eq!(latest.id, shells[1]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(now.abs_diff(latest.last_output_at) < 60_000, "{latest:?}");
     conn.request(&Request::Shutdown).await;
 }

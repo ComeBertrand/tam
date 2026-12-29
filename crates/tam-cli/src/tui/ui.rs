@@ -4012,6 +4012,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 
@@ -4029,6 +4030,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 

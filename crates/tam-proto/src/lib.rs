@@ -523,6 +523,11 @@ pub struct ShellInfo {
     /// is where it opened). `None` when it cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// Unix timestamp in milliseconds of its last output, as of this reply:
+    /// `tam output` takes the latest of several shells. No event is sent when
+    /// it changes.
+    #[serde(default)]
+    pub last_output_at: u64,
 }
 
 impl ShellInfo {
@@ -762,6 +767,12 @@ pub enum Request {
         /// field replies plain text, unflagged.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         formatted: bool,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: an agent reads shells only, those in its task's worktrees (a
+        /// chat's, those on its main checkout). `None`: the user, who reads
+        /// any terminal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Resize an agent's (or a shell's) PTY (e.g. when a viewer's terminal
     /// changes size).
@@ -2452,14 +2463,19 @@ mod tests {
     fn scrollback_asks_and_says_formatted_and_older_peers_read_plain_text() {
         // An older client's request: plain text. Plain stays off the wire.
         match serde_json::from_str::<Request>(r#"{"type":"scrollback","id":"m-1"}"#).unwrap() {
-            Request::Scrollback { id, formatted } => {
-                assert_eq!((id.as_str(), formatted), ("m-1", false))
+            Request::Scrollback {
+                id,
+                formatted,
+                from,
+            } => {
+                assert_eq!((id.as_str(), formatted, from), ("m-1", false, None))
             }
             other => panic!("{other:?}"),
         }
         let plain = Request::Scrollback {
             id: "m-1".into(),
             formatted: false,
+            from: None,
         };
         assert_eq!(
             serde_json::to_string(&plain).unwrap(),
@@ -2468,6 +2484,7 @@ mod tests {
         let asked = Request::Scrollback {
             id: "m-1".into(),
             formatted: true,
+            from: None,
         };
         let json = serde_json::to_string(&asked).unwrap();
         assert!(json.contains(r#""formatted":true"#), "{json}");
@@ -3297,6 +3314,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 
@@ -3307,7 +3325,7 @@ mod tests {
         let json = serde_json::to_string(&shell).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"sh-0000abcd","member":"m-1","dir":"/w/api--fix","repo":"api","number":3,"pid":42,"opened_at":100,"viewers":0}"#
+            r#"{"id":"sh-0000abcd","member":"m-1","dir":"/w/api--fix","repo":"api","number":3,"pid":42,"opened_at":100,"viewers":0,"last_output_at":0}"#
         );
         assert_eq!(serde_json::from_str::<ShellInfo>(&json).unwrap(), shell);
         // On a main checkout: no member.
@@ -3329,7 +3347,7 @@ mod tests {
         let json = serde_json::to_string(&home).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"sh-0000abcd","name":"logs","dir":"/w/api--fix","number":3,"pid":42,"opened_at":100,"viewers":0}"#
+            r#"{"id":"sh-0000abcd","name":"logs","dir":"/w/api--fix","number":3,"pid":42,"opened_at":100,"viewers":0,"last_output_at":0}"#
         );
         assert_eq!(serde_json::from_str::<ShellInfo>(&json).unwrap(), home);
         // What it is doing.
@@ -3340,7 +3358,9 @@ mod tests {
         };
         let json = serde_json::to_string(&busy).unwrap();
         assert!(
-            json.ends_with(r#""viewers":0,"command":"cargo test","cwd":"/w/api--fix/src"}"#),
+            json.ends_with(
+                r#""viewers":0,"command":"cargo test","cwd":"/w/api--fix/src","last_output_at":0}"#
+            ),
             "{json}"
         );
         assert_eq!(serde_json::from_str::<ShellInfo>(&json).unwrap(), busy);

@@ -7,6 +7,7 @@ A **shell** is your `$SHELL`, run by the daemon in a task's worktree, on a repos
 ```
 tam shell [NAME]               Open a shell in the task's worktree (default: where you are) and attach
 tam shell -r REPO              ... on the repository's main checkout instead
+tam shell --project NAME       ... in this project (not for a task's worktree: it is where the task is)
 tam shell -d                   Don't attach: print its id (--json: print a receipt)
 
 tam attach SHELL               Attach to the shell

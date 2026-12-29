@@ -387,6 +387,7 @@ mod tests {
             run_count: 0,
             last_activity: None,
             snooze: None,
+            project: None,
         }
     }
 

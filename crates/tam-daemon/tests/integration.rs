@@ -954,7 +954,7 @@ impl Conn {
         {
             Response::Task { task, runs } => {
                 assert!(runs.is_empty());
-                task
+                *task
             }
             other => panic!("expected Task, got {other:?}"),
         }
@@ -1797,7 +1797,7 @@ impl Conn {
             })
             .await
         {
-            Response::Task { task, .. } => task,
+            Response::Task { task, .. } => *task,
             other => panic!("expected Task, got {other:?}"),
         }
     }
@@ -1831,6 +1831,7 @@ impl Conn {
             dir: dir.into(),
             name: name.map(str::to_string),
             join: join.map(str::to_string),
+            from: None,
         })
         .await
     }
@@ -2055,7 +2056,7 @@ async fn adopted_worktree_behaves_like_any_task() {
         .wait_event(3, |e| matches!(e, Event::TaskCreated { .. }))
         .await;
     assert!(
-        matches!(&event, Some(Event::TaskCreated { task: t }) if *t == task),
+        matches!(&event, Some(Event::TaskCreated { task: t }) if *t == *task),
         "{event:?}"
     );
 

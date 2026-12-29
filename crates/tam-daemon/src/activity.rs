@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use tam_proto::{AskAnswer, Request, Response, SessionChoice, ShellPlace};
+use tam_proto::{
+    AskAnswer, ProjectChange, Request, Response, SessionChoice, ShellPlace, Supervisor,
+};
 
 use crate::clock::{civil, days_from_civil, local_offset};
 
@@ -528,10 +530,15 @@ pub fn describe(request: &Request) -> Described {
         Request::RepairMember { member, env: _ } => {
             ("repair_member", false, json!({ "member": member }))
         }
-        Request::AdoptWorktree { dir, name, join } => (
+        Request::AdoptWorktree {
+            dir,
+            name,
+            join,
+            from,
+        } => (
             "adopt_worktree",
             false,
-            json!({ "dir": dir, "task": name, "join": join }),
+            json!({ "dir": dir, "task": name, "join": join, "from": from }),
         ),
         Request::Screen { id, from } => ("screen", true, json!({ "id": id, "from": from })),
         Request::WatchScreen { id, viewing } => (
@@ -580,6 +587,7 @@ pub fn describe(request: &Request) -> Described {
             join,
             env: _,
             from,
+            project,
         } => (
             "create_members",
             false,
@@ -589,6 +597,7 @@ pub fn describe(request: &Request) -> Described {
                 "source": source,
                 "join": join,
                 "from": from,
+                "project": project,
             }),
         ),
         Request::ListTurns { member } => ("list_turns", true, json!({ "member": member })),
@@ -628,10 +637,19 @@ pub fn describe(request: &Request) -> Described {
             name,
             session,
             provider,
+            project,
+            from,
         } => (
             "create_chat",
             false,
-            json!({ "dir": dir, "name": name, "session": session, "provider": provider }),
+            json!({
+                "dir": dir,
+                "name": name,
+                "session": session,
+                "provider": provider,
+                "project": project,
+                "from": from,
+            }),
         ),
         Request::ListChats => ("list_chats", true, json!({})),
         Request::GetChat { chat } => ("get_chat", true, json!({ "chat": chat })),
@@ -656,6 +674,8 @@ pub fn describe(request: &Request) -> Described {
             on,
             env: _,
             wrapper,
+            project,
+            from,
         } => {
             let (member, dir) = match on {
                 ShellPlace::Member(target) => (Some(target), None),
@@ -664,7 +684,13 @@ pub fn describe(request: &Request) -> Described {
             (
                 "open_shell",
                 false,
-                json!({ "member": member, "dir": dir, "wrapper": !wrapper.is_empty() }),
+                json!({
+                    "member": member,
+                    "dir": dir,
+                    "wrapper": !wrapper.is_empty(),
+                    "project": project,
+                    "from": from,
+                }),
             )
         }
         Request::ListShells => ("list_shells", true, json!({})),
@@ -681,6 +707,49 @@ pub fn describe(request: &Request) -> Described {
             }),
         ),
         Request::Wake { target } => ("wake", false, json!({ "target": target })),
+        Request::ListProjects => ("list_projects", true, json!({})),
+        Request::CreateProject {
+            name,
+            supervisor,
+            from,
+        } => {
+            let (chat, dir) = match supervisor {
+                Supervisor::Chat(chat) => (Some(chat), None),
+                Supervisor::New { dir, .. } => (None, Some(dir)),
+            };
+            (
+                "create_project",
+                false,
+                json!({ "project": name, "chat": chat, "dir": dir, "from": from }),
+            )
+        }
+        Request::ChangeProject {
+            project,
+            changes,
+            from,
+        } => (
+            "change_project",
+            false,
+            json!({
+                "project": project,
+                "changes": changes.iter().map(project_change).collect::<Vec<_>>(),
+                "from": from,
+            }),
+        ),
+        Request::PlaceInProject {
+            project,
+            entries,
+            from,
+        } => (
+            "place_in_project",
+            false,
+            json!({ "project": project, "targets": entries, "from": from }),
+        ),
+        Request::CloseProject { project, from } => (
+            "close_project",
+            false,
+            json!({ "project": project, "from": from }),
+        ),
     };
     let fields = match fields {
         Value::Object(map) => map,
@@ -697,6 +766,14 @@ pub fn describe(request: &Request) -> Described {
 fn tool_name(payload: Option<&Value>) -> Option<String> {
     let name = payload?.get("tool_name")?.as_str()?;
     Some(cut(name, 100))
+}
+
+/// What a change to a project is about, without its value.
+fn project_change(change: &ProjectChange) -> &'static str {
+    match change {
+        ProjectChange::Name(_) => "name",
+        ProjectChange::Supervisor(_) => "supervisor",
+    }
 }
 
 fn session_choice(session: &SessionChoice) -> &'static str {
@@ -749,6 +826,9 @@ pub fn reply(response: &Response) -> (&'static str, Option<String>) {
         Response::Sessions { .. } => "sessions",
         Response::Shell { .. } => "shell",
         Response::Shells { .. } => "shells",
+        Response::Projects { .. } => "projects",
+        Response::Project { .. } => "project",
+        Response::Placed { .. } => "placed",
     };
     (kind, None)
 }
@@ -975,6 +1055,8 @@ mod tests {
                 on: ShellPlace::Member("t".into()),
                 env,
                 wrapper: vec![secret.into()],
+                project: None,
+                from: None,
             },
             Request::HookEvent {
                 agent_id: "m-1".into(),
@@ -1001,6 +1083,7 @@ mod tests {
                 join: false,
                 env: BTreeMap::from([("SECRET_VAR".into(), secret.into())]),
                 from: None,
+                project: None,
             },
         ] {
             let described = describe(&request);

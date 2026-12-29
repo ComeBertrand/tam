@@ -441,6 +441,7 @@ mod tests {
                 run_count: 1,
                 last_activity: None,
                 snooze: None,
+                project: None,
             },
             &[agent(AgentState::Ready, detail)],
         );
@@ -466,6 +467,7 @@ mod tests {
             command: Some("npm test".into()),
             cwd: None,
             last_output_at: 0,
+            project: None,
         };
         assert_eq!(
             table(&rows, &[shell]),

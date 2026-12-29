@@ -152,6 +152,7 @@ pub async fn rename(
 pub struct NewShell {
     pub target: Option<String>,
     pub repo: Option<String>,
+    pub project: Option<String>,
     pub detach: bool,
     pub json: bool,
 }
@@ -161,12 +162,28 @@ pub struct NewShell {
 /// dashboard does: `Client::open_shell`), then attach; or say what opened.
 pub async fn open(new: NewShell) -> Result<()> {
     let mut client = Client::connect().await?;
-    let (on, member) = match (&new.target, &new.repo) {
-        (_, Some(repo)) => (ShellPlace::Checkout(crate::repos::named(repo)?), None),
+    let asked = crate::project::asked(&mut client, new.project.as_deref()).await?;
+    let Place {
+        on,
+        member,
+        project,
+    } = match (&new.target, &new.repo) {
+        (_, Some(repo)) => Place::checkout(crate::repos::named(repo)?),
         (Some(target), None) => named_place(&mut client, target).await?,
         (None, None) => place_here(&mut client).await?,
     };
-    let shell = client.open_shell(on).await?;
+    if let (Some(asked), Some((task, _))) = (&asked, &member) {
+        return Err(script::error(
+            ErrorKind::Failed,
+            format!(
+                "a shell in the worktree of task '{task}' is where that task is: put the task in \
+                 project '{}' (tam project add)",
+                asked.name
+            ),
+        ));
+    }
+    let project = asked.map(|p| p.id).or(project);
+    let shell = client.open_shell(on, project.as_deref()).await?;
     let (task, label) = member.unzip();
     let what = named(&shell, &place(&shell, label));
 
@@ -189,20 +206,43 @@ pub async fn open(new: NewShell) -> Result<()> {
     Ok(())
 }
 
-/// Where a shell opens, and on a member, its task's name and the member's
-/// label.
-type Place = (ShellPlace, Option<(String, String)>);
+struct Place {
+    on: ShellPlace,
+    /// On a member: its task's name, and the member's label.
+    member: Option<(String, String)>,
+    /// On a chat's checkout: the project the chat is part of.
+    project: Option<String>,
+}
+
+impl Place {
+    /// By id: the name may mean another member once resolved again.
+    fn member(task: tam_proto::TaskInfo, member: tam_proto::MemberInfo) -> Self {
+        let label = task.member_label(&member);
+        Self {
+            on: ShellPlace::Member(member.id),
+            member: Some((task.name, label)),
+            project: None,
+        }
+    }
+
+    fn checkout(dir: PathBuf) -> Self {
+        Self {
+            on: ShellPlace::Checkout(dir),
+            member: None,
+            project: None,
+        }
+    }
+}
 
 /// Where `tam shell TARGET` opens: a task member's worktree (TARGET as
-/// `tam run` takes it), or a chat's main checkout.
+/// `tam run` takes it), or a chat's main checkout, in the chat's project.
 async fn named_place(client: &mut Client, target: &str) -> Result<Place> {
     match client.resolve_target(target).await? {
-        // By id: the name may mean another member once resolved again.
-        Target::Member(task, member) => {
-            let label = task.member_label(&member);
-            Ok((ShellPlace::Member(member.id), Some((task.name, label))))
-        }
-        Target::Chat(chat, _) => Ok((ShellPlace::Checkout(chat.dir), None)),
+        Target::Member(task, member) => Ok(Place::member(task, member)),
+        Target::Chat(chat, _) => Ok(Place {
+            project: chat.project,
+            ..Place::checkout(chat.dir)
+        }),
         Target::Shell(shell) => Err(misnamed(&shell, "a task member or a chat")),
     }
 }
@@ -214,14 +254,11 @@ async fn named_place(client: &mut Client, target: &str) -> Result<Place> {
 async fn place_here(client: &mut Client) -> Result<Place> {
     let cwd = std::fs::canonicalize(".")?;
     match client.resolve_member(None, Some(&cwd)).await {
-        Ok((task, member, _)) => {
-            let label = task.member_label(&member);
-            return Ok((ShellPlace::Member(member.id), Some((task.name, label))));
-        }
+        Ok((task, member, _)) => return Ok(Place::member(task, member)),
         Err(e) if script::kind_of(&e) == ErrorKind::Daemon => return Err(e),
         Err(_) => {}
     }
-    Ok((ShellPlace::Checkout(checkout_here(&cwd)?), None))
+    Ok(Place::checkout(checkout_here(&cwd)?))
 }
 
 /// The main checkout holding `cwd`, when `cwd` is in one (not in a linked
@@ -441,6 +478,7 @@ mod tests {
             command: None,
             cwd: None,
             last_output_at: 0,
+            project: None,
         }
     }
 
@@ -522,11 +560,13 @@ mod tests {
             run_count: 0,
             last_activity: None,
             snooze: None,
+            project: None,
         };
         let doc = serde_json::to_value(schema::Ps::new(
             vec![(task, vec![])],
             vec![],
             vec![shell(Some("m-1"), 2), shell(None, 1)],
+            &[],
             &[],
         ))
         .unwrap();
@@ -561,11 +601,12 @@ mod tests {
             Some(Commands::Shell {
                 target,
                 repo,
+                project,
                 detach,
                 json,
             }) => {
                 assert_eq!(target.as_deref(), Some("feat/api"));
-                assert!(repo.is_none() && detach && json);
+                assert!(repo.is_none() && project.is_none() && detach && json);
             }
             _ => panic!("not a shell"),
         }

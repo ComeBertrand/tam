@@ -54,6 +54,7 @@ tam new NAME -r REPO -r REPO   ... in each of these repositories instead (one me
 tam new NAME -r REPO --join    Add a worktree in another repository to the task NAME
 tam new -r REPO --join         ... to the task of the agent that runs it
 tam new NAME --brief REF       Give the task a brief: a URL, a ticket id or a path (tam brief)
+tam new NAME --project PROJECT Create it in a project
 
 tam run NAME                   Start the task's agent, resuming its current session
 tam run NAME --new-session     Start a new session instead
@@ -82,7 +83,7 @@ tam merge INTO FROM... [--name NAME]
                                named NAME from then on
 tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (default: its branch)
 
-tam snooze NAME [WHEN]         Put the task (or a chat) out of the list for a time
+tam snooze NAME [WHEN]         Put the task (or a chat, or a project) out of the list for a time
 tam wake NAME                  Bring it back
 
 tam diff NAME --turn           Show what the task's agent changed in its last turn
@@ -130,7 +131,7 @@ In the [dashboard](dashboard.md#merging-and-splitting), mark tasks with `space`,
 
 ## Snoozing
 
-`tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task or a [chat](chats.md) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
+`tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task, a [chat](chats.md) or a whole [project](projects.md#snoozing-a-project) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
 
 - `30m`, `3h`: from now;
 - `tomorrow`, `monday` (the next one), `3d`, `2w`, `2027-01-04`: that day at 9:00, or at a time that follows (`tam snooze fix monday 14:00`);
@@ -158,10 +159,11 @@ An agent starts on its prompt once its snapshot is taken: a few hundredths of a 
 ## Seeing what runs
 
 ```
-tam ps                         Chats, shells on main checkouts, then the task table
-                               with computed status, a row per member of a task
+tam ps                         Projects, chats, shells on main checkouts, then the task
+                               table with computed status, a row per member of a task
                                with several, and its shells below it; last, what is
                                snoozed, and when it comes back (WAKES)
+tam ps PROJECT                 What is in a project, which has one row above
 tam ps --json                  Machine-readable output
 
 tam ls                         Discover repositories and worktrees

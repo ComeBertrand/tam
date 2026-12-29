@@ -2420,7 +2420,7 @@ async fn do_new_task(
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => {
             notes = repos::diverged_notes(&members);
-            client.create_members(name, members, None, join).await
+            client.create_members(name, members, None, join, None).await
         }
         Err(e) => Err(e),
     };
@@ -2687,7 +2687,10 @@ async fn create_chat(client: &mut Client, app: &mut App, dir: &Path, session: Op
             lines: format!("{e:#}").lines().map(str::to_string).collect(),
         };
     };
-    let chat = match client.create_chat(dir, None, session.as_deref()).await {
+    let chat = match client
+        .create_chat(dir, None, session.as_deref(), None)
+        .await
+    {
         Ok(chat) => chat,
         Err(e) => return failed(app, e),
     };
@@ -2743,7 +2746,7 @@ async fn close_chat(client: &mut Client, app: &mut App, id: &str, label: &str) {
 /// and type into it (see `App::take_shell`); a notice says why it did not
 /// open.
 async fn open_shell(client: &mut Client, app: &mut App, on: ShellPlace) {
-    match client.open_shell(on).await {
+    match client.open_shell(on, None).await {
         Ok(shell) => {
             let what = format!(
                 "Opened {} in {}: typing into it",
@@ -3131,6 +3134,9 @@ fn apply_event(app: &mut App, event: tam_proto::Event) {
         tam_proto::Event::ShellClosed { id } => {
             app.remove_shell(&id);
         }
+        tam_proto::Event::ProjectCreated { .. }
+        | tam_proto::Event::ProjectUpdated { .. }
+        | tam_proto::Event::ProjectClosed { .. } => {}
     }
 }
 
@@ -3483,6 +3489,7 @@ mod tests {
             run_count: 0,
             last_activity: Some(task::now()),
             snooze: None,
+            project: None,
         };
         let mut app = App::new();
         app.set_tasks(vec![Task::from_info(info, &[])]);
@@ -3562,6 +3569,7 @@ mod tests {
             run_count: 0,
             last_activity: Some(task::now()),
             snooze: None,
+            project: None,
         };
         let mut web = info.members[0].clone();
         web.id = "m-2".into();
@@ -4206,6 +4214,7 @@ mod tests {
             run_count: 0,
             last_activity: Some(task::now()),
             snooze: None,
+            project: None,
         };
         let agents: Vec<tam_proto::AgentInfo> = agents
             .iter()
@@ -4556,6 +4565,7 @@ mod tests {
             title: Some(title.into()),
             last_prompt: None,
             snooze: None,
+            project: None,
         }
     }
 
@@ -5326,6 +5336,7 @@ mod tests {
             run_count: 1,
             last_activity: Some(task::now()),
             snooze: None,
+            project: None,
         };
         app.update_task_info(info);
         assert!(app.detail_stale());
@@ -5536,6 +5547,7 @@ mod tests {
             run_count: task.run_count,
             last_activity: task.last_activity,
             snooze,
+            project: None,
         }
     }
 
@@ -5734,6 +5746,7 @@ mod tests {
                 run_count: 0,
                 last_activity: Some(crate::task::now()),
                 snooze: None,
+                project: None,
             };
             Task::from_info(info, &[agent_info(id, Ready)])
         };
@@ -5920,6 +5933,7 @@ mod tests {
             command: None,
             cwd: None,
             last_output_at: 0,
+            project: None,
         }
     }
 

@@ -2,8 +2,9 @@
 //! (`[chat] autoclean` in the config, 3 days by default; `0` or `false`
 //! turns it off). Its clock starts at its creation, and again at each turn
 //! (a prompt the user typed, or an answer to what its agent waited on), when
-//! it is un-kept and when it wakes from a snooze. A kept or snoozed chat is
-//! never closed.
+//! it is un-kept, when it or its project wakes from a snooze, when it joins or
+//! leaves a project and when it no longer supervises one. A chat that is kept,
+//! snoozed (its project too) or supervises a project is never closed.
 //!
 //! The daemon looks for chats past their time at start (no agent runs then)
 //! and every [`INTERVAL`], and closes them as `CloseChat` does, if their

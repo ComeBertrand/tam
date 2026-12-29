@@ -1418,6 +1418,7 @@ impl App {
         match entry {
             Listed::Task(info) => self.update_task_info(info),
             Listed::Chat(info) => self.upsert_chat(*info),
+            Listed::Project(_) => {}
         }
     }
 

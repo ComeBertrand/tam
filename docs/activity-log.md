@@ -31,11 +31,11 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `message.withdrawn` | the daemon | a report taken back before its recipient got it: `why` (`newer`, `read`, `over`: the question was answered) |
 | `report.held` | the daemon | a report that waits, said once: `why` (`hops`, `rate`, the limits of messages; `ledger`, it could not be written) |
 | `chat.autoclean` | the daemon | a chat closed for want of turns |
-| `snooze.end` | the daemon | a task or chat back in the list: `why` (`time`, `question`, `permission`, `failure`, `crash`, `prompt`, `answer`, `by_hand`), `slept_s` |
+| `snooze.end` | the daemon | a task, chat or project back in the list: `why` (`time`, `question`, `permission`, `failure`, `crash`, `prompt`, `answer`, `by_hand`), `slept_s` |
 | `shell.exit` | the daemon | a shell that ended by itself |
 | `daemon.warn`, `daemon.error` | the daemon | its warnings and errors, as it words them |
 
-What it never holds: environments, prompts, messages, keys typed into an agent, a shell or nvim, what is typed into the dashboard's filter and pickers, answers' reasons and text, hook payloads, briefs. Their length or a count at most. Names (of tasks, chats and shells, also those typed in the dashboard), ids, paths and branches are in it, and errors as tam words them (one may quote git, or name the wrapper that failed).
+What it never holds: environments, prompts, messages, keys typed into an agent, a shell or nvim, what is typed into the dashboard's filter and pickers, answers' reasons and text, hook payloads, briefs. Their length or a count at most. Names (of tasks, chats, shells and projects, also those typed in the dashboard), ids, paths and branches are in it, and errors as tam words them (one may quote git, or name the wrapper that failed).
 
 It is meant to be read by a program, or an agent, as much as by you: for example
 

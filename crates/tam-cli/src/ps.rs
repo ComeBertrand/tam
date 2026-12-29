@@ -1,13 +1,20 @@
-//! `tam ps`'s text: the chats first, a row each, with their ids; then the
-//! shells on main checkouts, with their ids; then a row per task, and below
-//! a task with several members a row per member (its status, worktree and
-//! context), and below a member (or a task of one) a row per shell in its
-//! worktree, as in the dashboard's list; then what is wrong with worktrees;
-//! last, in a table of their own, the snoozed chats and tasks, and when they
-//! wake. `tam ps --json` is `script::ps`.
+//! `tam ps`'s text: the projects first, a row each, nothing of what is in
+//! them (`tam ps PROJECT` prints that: the tables below); the chats, a row
+//! each, with their ids; then the shells on main checkouts, with their ids;
+//! then a row per task, and below a task with several members a row per
+//! member (its status, worktree and context), and below a member (or a task
+//! of one) a row per shell in its worktree, as in the dashboard's list; then
+//! what is wrong with worktrees; last, in a table of their own, the snoozed
+//! projects, chats and tasks, and when they wake. `tam ps --json` is
+//! `script::ps`.
+
+use anyhow::Result;
 
 use crate::chat::{describe, time_left, Chat, Closes};
+use crate::client::Client;
 use crate::health;
+use crate::project::{Listing, Project};
+use crate::script;
 use crate::task::{Member, Task};
 use crate::when::{self, Clock};
 use crate::{format_age, shorten_home};
@@ -18,23 +25,85 @@ const HEADER: [&str; 6] = ["STATUS", "TASK", "RUNS", "LAST", "DIR", "CTX"];
 const RIGHT: [bool; 6] = [false, false, true, true, false, true];
 const SPACING: &str = "  ";
 
-/// All that `tam ps` prints, line by line: its tables that have rows, a blank
-/// line between them, tasks and chats in the order given.
-pub fn text(tasks: Vec<Task>, chats: Vec<Chat>, shells: &[ShellInfo], clock: Clock) -> Vec<String> {
+pub async fn ps(project: Option<&str>, json: bool) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let only = crate::project::asked(&mut client, project).await?;
+    // Fresh worktree health from the daemon.
+    let mut infos = client.reconcile().await?;
+    let mut chats = client.list_chats().await?;
+    let mut shells = client.list_shells().await?;
+    let agents = client.list_agents().await.unwrap_or_default();
+    let mut projects = client.list_projects().await?;
+    if let Some(only) = &only {
+        projects.retain(|p| p.id == only.id);
+        let inside = |project: &Option<String>| project.as_ref() == Some(&only.id);
+        infos.retain(|t| inside(&t.project));
+        chats.retain(|c| inside(&c.project));
+        shells.retain(|s| match &s.member {
+            Some(member) => infos.iter().any(|t| t.member(member).is_some()),
+            None => inside(&s.project),
+        });
+    }
+
+    let tasks = infos.iter().cloned();
+    let mut tasks: Vec<Task> = tasks.map(|t| Task::from_info(t, &agents)).collect();
+    tasks.sort_by_key(|t| (t.status().sort_priority(), t.name.clone()));
+    // Most urgent first, else in creation order.
+    let with_agents = chats.iter().cloned().map(|c| Chat::new(c, &agents));
+    let mut with_agents: Vec<Chat> = with_agents.collect();
+    with_agents.sort_by_key(|c| c.status().sort_priority());
+    let mut listing = Listing::new(projects, tasks, with_agents, shells.clone());
+    if json {
+        let projects = &listing.projects;
+        return script::ps(&mut client, infos, chats, shells, &agents, projects).await;
+    }
+    if only.is_some() {
+        if let Some(project) = listing.projects.pop() {
+            println!("{}", heading(&project));
+            println!();
+            listing = Listing::inside(project);
+        }
+    }
+    for line in text(listing, Clock::system()) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn heading(project: &Project) -> String {
+    let info = &project.info;
+    let chat = project.chats.iter().find(|c| c.info.id == info.supervisor);
+    let chat = chat.map_or(info.supervisor.clone(), |c| describe(&c.info));
+    format!("Project '{}', supervised by chat {chat}", info.name)
+}
+
+/// `listing` as `tam ps` prints it, line by line: its tables that have rows,
+/// a blank line between them, each in the order given.
+pub fn text(listing: Listing, clock: Clock) -> Vec<String> {
+    let Listing {
+        projects,
+        tasks,
+        chats,
+        shells,
+    } = listing;
+    let (asleep_projects, projects): (Vec<Project>, Vec<Project>) =
+        projects.into_iter().partition(|p| p.info.snooze.is_some());
     let (asleep, tasks): (Vec<Task>, Vec<Task>) =
         tasks.into_iter().partition(|t| t.snooze.is_some());
     let (asleep_chats, chats): (Vec<Chat>, Vec<Chat>) =
         chats.into_iter().partition(|c| c.info.snooze.is_some());
-    let listed = if tasks.is_empty() && !asleep.is_empty() {
+    let elsewhere = !(asleep.is_empty() && projects.is_empty() && asleep_projects.is_empty());
+    let listed = if tasks.is_empty() && elsewhere {
         Vec::new()
     } else {
-        lines(&tasks, shells)
+        lines(&tasks, &shells)
     };
     [
+        project_lines(&projects),
         chat_lines(&chats),
-        shell_lines(shells),
+        shell_lines(&shells),
         listed,
-        snoozed_lines(&asleep_chats, &asleep, shells, clock),
+        snoozed_lines(&asleep_projects, &asleep_chats, &asleep, &shells, clock),
     ]
     .into_iter()
     .filter(|table| !table.is_empty())
@@ -105,8 +174,10 @@ fn task_rows(task: &Task, third: String, shells: &[ShellInfo]) -> Vec<[String; 6
 const SNOOZED_HEADER: [&str; 6] = ["STATUS", "SNOOZED", "WAKES", "LAST", "DIR", "CTX"];
 const SNOOZED_RIGHT: [bool; 6] = [false, false, false, true, false, true];
 
-/// The snoozed chats, named by their ids, and tasks; nothing without any.
+/// The table of the snoozed projects, chats (with their ids: how to name
+/// one) and tasks; nothing without any.
 fn snoozed_lines(
+    projects: &[Project],
     chats: &[Chat],
     tasks: &[Task],
     shells: &[ShellInfo],
@@ -116,6 +187,16 @@ fn snoozed_lines(
         snooze.map_or_else(String::new, |s| when::wakes(&s, clock))
     };
     let mut rows = vec![SNOOZED_HEADER.map(String::from)];
+    for project in projects {
+        rows.push([
+            project.status().indicator().into(),
+            format!("{} (project)", project.info.name),
+            wakes(project.info.snooze.as_deref().copied()),
+            format_age(project.last()),
+            String::new(),
+            String::new(),
+        ]);
+    }
     for chat in chats {
         let info = &chat.info;
         rows.push([
@@ -184,6 +265,26 @@ fn shell_lines(shells: &[ShellInfo]) -> Vec<String> {
     table(&rows, [false; 4])
 }
 
+const PROJECT_HEADER: [&str; 5] = ["STATUS", "PROJECT", "TASKS", "LAST", "SUPERVISOR"];
+const PROJECT_RIGHT: [bool; 5] = [false, false, true, true, false];
+
+fn project_lines(projects: &[Project]) -> Vec<String> {
+    if projects.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![PROJECT_HEADER.map(String::from)];
+    for project in projects {
+        rows.push([
+            project.status().indicator().into(),
+            project.info.name.clone(),
+            project.tasks.len().to_string(),
+            format_age(project.last()),
+            project.info.supervisor.clone(),
+        ]);
+    }
+    table(&rows, PROJECT_RIGHT)
+}
+
 /// The columns of the chats' table: a chat is shown by its label (its
 /// name, else Claude's title, else its id) and named by its id; CLOSES is
 /// when autoclean closes it.
@@ -217,7 +318,7 @@ fn chat_lines(chats: &[Chat]) -> Vec<String> {
 /// When autoclean closes the chat, from `now`: within how long, rounded
 /// up (`in 3d` from a turn just now), `due` once that time is past (it
 /// closes when its agent is done and nobody is attached), `kept`, or `-`
-/// when autoclean is off.
+/// when it never does for now ([`Closes::Off`]).
 fn closes(chat: &tam_proto::ChatInfo, now: u64) -> String {
     match Closes::of(chat, now) {
         Closes::Kept => "kept".into(),
@@ -310,6 +411,7 @@ mod tests {
             run_count: runs,
             last_activity: Some(crate::task::now() - 300),
             snooze: None,
+            project: None,
         };
         Task::from_info(info, agents)
     }
@@ -426,11 +528,13 @@ mod tests {
             shell("sh-0000main", None, 1, "/src/api"),
         ];
 
-        let lines = text(
+        let loose = |tasks, chats, shells: &[ShellInfo]| {
+            text(Listing::new(vec![], tasks, chats, shells.to_vec()), clock)
+        };
+        let lines = loose(
             vec![both.clone(), fix, later.clone()],
             vec![chat("c-1111beef", None, &[]), deploy.clone()],
             &shells,
-            clock,
         );
         let shown = lines.join("\n");
         let tables: Vec<Vec<&str>> = shown
@@ -476,17 +580,135 @@ mod tests {
         }
 
         // Nothing else: their table alone, without "No tasks.": there is one.
-        let lines = text(vec![later], vec![], &[], clock);
+        let lines = loose(vec![later], vec![], &[]);
         assert!(lines[0].starts_with("STATUS  SNOOZED"), "{lines:?}");
         assert_eq!(lines.len(), 2, "{lines:?}");
         // A chat snoozed is no task.
-        let lines = text(vec![], vec![deploy], &[], clock);
+        let lines = loose(vec![], vec![deploy], &[]);
         assert_eq!(
             (lines[0].as_str(), lines.len()),
             ("No tasks.", 4),
             "{lines:?}"
         );
-        assert_eq!(text(vec![], vec![], &[], clock), ["No tasks."]);
+        assert_eq!(loose(vec![], vec![], &[]), ["No tasks."]);
+    }
+
+    fn project(id: &str, name: &str, supervisor: &str) -> tam_proto::ProjectInfo {
+        tam_proto::ProjectInfo {
+            id: id.into(),
+            name: name.into(),
+            supervisor: supervisor.into(),
+            created_at: 0,
+            snooze: None,
+        }
+    }
+
+    #[test]
+    fn a_project_is_one_row_and_its_content_on_demand() {
+        let clock = Clock {
+            now: 1_000_000,
+            offset: |_| 0,
+        };
+        let agents = [
+            agent("m-form", AgentState::Error, Some(20)),
+            agent("m-late", AgentState::Question, None),
+            agent("c-0000lead", AgentState::Working, Some(7)),
+        ];
+        let inside = |mut task: Task| {
+            task.project = Some("p-1".into());
+            task
+        };
+        let form = task("form", vec![member("m-form", "api", "form")], 1, &agents);
+        // Snoozed in it: its status does not count.
+        let mut late = inside(task(
+            "late",
+            vec![member("m-late", "api", "late")],
+            1,
+            &agents,
+        ));
+        late.snooze = Some(tam_proto::Snooze { at: 0, until: None });
+        let page = task("page", vec![member("m-page", "web", "page")], 1, &[]);
+        let alone = task("alone", vec![member("m-alone", "web", "alone")], 1, &[]);
+        let mut chats = [
+            chat("c-0000note", Some("notes"), &[]),
+            chat("c-0000lead", None, &agents),
+            chat("c-0000solo", None, &[]),
+        ];
+        for chat in &mut chats[..2] {
+            chat.info.project = Some("p-1".into());
+        }
+        let mut logs = shell("sh-0000logs", None, 1, "/src/api");
+        logs.project = Some("p-1".into());
+        let shells = vec![
+            shell("sh-0000form", Some("m-form"), 1, "/w/api--form"),
+            logs,
+            shell("sh-0000free", None, 1, "/src/web"),
+        ];
+        let mut asleep = project("p-2", "search", "c-gone");
+        asleep.snooze = Some(Box::new(tam_proto::Snooze { at: 0, until: None }));
+        let all = || {
+            Listing::new(
+                vec![project("p-1", "checkout", "c-0000lead"), asleep.clone()],
+                vec![
+                    alone.clone(),
+                    inside(form.clone()),
+                    late.clone(),
+                    inside(page.clone()),
+                ],
+                chats.to_vec(),
+                shells.clone(),
+            )
+        };
+
+        let shown = text(all(), clock).join("\n");
+        let tables: Vec<Vec<&str>> = shown.split("\n\n").map(|t| t.lines().collect()).collect();
+        let [projects, chats, checkouts, tasks, snoozed] = &tables[..] else {
+            panic!("{shown}")
+        };
+        let words =
+            |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_string).collect() };
+        assert_eq!(
+            words(projects[0]),
+            ["STATUS", "PROJECT", "TASKS", "LAST", "SUPERVISOR"]
+        );
+        assert_eq!(
+            words(projects[1]),
+            ["✗", "error", "checkout", "3", "5m", "c-0000lead"]
+        );
+        assert_eq!(projects.len(), 2, "{shown}");
+        // What is in it is in no other table.
+        assert_eq!((chats.len(), checkouts.len(), tasks.len()), (2, 2, 2));
+        assert!(chats[1].contains("c-0000solo"), "{shown}");
+        assert!(checkouts[1].contains("sh-0000free"), "{shown}");
+        assert!(tasks[1].contains("alone"), "{shown}");
+        assert!(snoozed[1].contains("search (project)"), "{shown}");
+        assert!(snoozed[1].contains("no end"), "{shown}");
+
+        // Asked for: the tables of what is in it, its supervisor first.
+        let mut projects = all().projects;
+        let checkout = projects.swap_remove(0);
+        assert_eq!(
+            heading(&checkout),
+            "Project 'checkout', supervised by chat c-0000lead"
+        );
+        let own: Vec<&str> = checkout.own_shells().map(|s| &*s.id).collect();
+        assert_eq!(own, ["sh-0000logs"]);
+        let shown = text(Listing::inside(checkout), clock).join("\n");
+        let at = |needle: &str| shown.find(needle).unwrap_or_else(|| panic!("{shown}"));
+        assert!(at("c-0000lead") < at("c-0000note"), "{shown}");
+        assert!(at("sh-0000logs") < at("sh-0000form"), "{shown}");
+        assert!(
+            at("form") < at("page") && at("page") < at("late"),
+            "{shown}"
+        );
+        for other in ["alone", "solo", "free"] {
+            assert!(!shown.contains(other), "{shown}");
+        }
+
+        // Nothing but a project: no "No tasks.", it may have some.
+        let listing = Listing::new(vec![asleep.clone()], vec![], vec![], vec![]);
+        let shown = text(listing, clock);
+        assert!(shown[0].starts_with("STATUS  SNOOZED"), "{shown:?}");
     }
 
     #[test]
@@ -510,6 +732,7 @@ mod tests {
             command: None,
             cwd: None,
             last_output_at: 0,
+            project: None,
         }
     }
 
@@ -613,6 +836,7 @@ mod tests {
             last_prompt: None,
             closes_at: None,
             snooze: None,
+            project: None,
         };
         Chat::new(info, agents)
     }

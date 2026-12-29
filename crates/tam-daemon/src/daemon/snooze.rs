@@ -1,7 +1,8 @@
-//! Snoozes (#114): tasks and chats the user put out of the list for a time.
-//! The ledger keeps them (`Ledger::snooze`), clients see `TaskInfo::snooze`
-//! and `ChatInfo::snooze`. Here: the requests, and what ends a snooze. It is
-//! over when
+//! Snoozes (#114): tasks, chats and projects the user put out of the list for
+//! a time. The ledger keeps them (`Ledger::snooze`), clients see
+//! `TaskInfo::snooze`, `ChatInfo::snooze` and `ProjectInfo::snooze`. Here: the
+//! requests, and what ends a snooze. The agents of a project are those of its
+//! tasks and chats. A snooze is over when
 //! - its time is up (looked at every second, and at start before anything
 //!   else looks at the tasks and chats);
 //! - an agent of it needs the user for something new: a question or a
@@ -10,7 +11,8 @@
 //! - the user types a prompt, or an answer, to one of its agents (a `tam
 //!   msg` is none, nor is looking at it);
 //! - a worktree joins the task, or a task that is awake is merged into it
-//!   (the ledger does both, in the append that adds the members).
+//!   (the ledger does both, in the append that adds the members). Not a
+//!   project's: its own agents add to it while it sleeps.
 
 use std::sync::Arc;
 
@@ -67,16 +69,23 @@ pub(super) fn newly_needs(
 }
 
 impl DaemonState {
-    /// The task or chat agent `id` runs for.
-    fn agent_entry(&self, id: &str) -> Option<Entry> {
-        self.ledger
-            .entry_of(self.agents.get(id).and_then(Agent::owner)?)
+    /// The task or chat agent `id` runs for, then its project.
+    fn agent_entries(&self, id: &str) -> Vec<Entry> {
+        let owner = self.agents.get(id).and_then(Agent::owner);
+        let Some(entry) = owner.and_then(|owner| self.ledger.entry_of(owner)) else {
+            return Vec::new();
+        };
+        let project = self.ledger.entry_project(&entry);
+        let project = project.map(|id| Entry::Project(id.to_string()));
+        std::iter::once(entry).chain(project).collect()
     }
 
-    /// Whether what agent `id` runs for is snoozed.
+    /// Whether what agent `id` runs for is snoozed, by itself or with its
+    /// project.
     pub(super) fn is_snoozed(&self, id: &str) -> bool {
-        self.agent_entry(id)
-            .is_some_and(|entry| self.ledger.snoozed(&entry).is_some())
+        self.agent_entries(id)
+            .iter()
+            .any(|entry| self.ledger.snoozed(entry).is_some())
     }
 
     /// End the snooze of an entry, if it has one, telling clients. `why` is
@@ -85,10 +94,10 @@ impl DaemonState {
         match self.ledger.wake(entry) {
             Ok(Some(snooze)) => {
                 info!(entry = ?entry, why, "snooze over");
-                let (Entry::Task(name) | Entry::Chat(name)) = entry;
-                let kind = match entry {
-                    Entry::Task(_) => "task",
-                    Entry::Chat(_) => "chat",
+                let (kind, name) = match entry {
+                    Entry::Task(name) => ("task", name),
+                    Entry::Chat(id) => ("chat", id),
+                    Entry::Project(id) => ("project", id),
                 };
                 self.activity.record(
                     "snooze.end",
@@ -105,9 +114,9 @@ impl DaemonState {
         }
     }
 
-    /// [`DaemonState::wake`] what agent `id` runs for.
+    /// [`DaemonState::wake`] what agent `id` runs for, and its project.
     pub(super) fn wake_agent(&mut self, id: &str, why: &'static str) {
-        if let Some(entry) = self.agent_entry(id) {
+        for entry in self.agent_entries(id) {
             self.wake(&entry, why);
         }
     }
@@ -124,30 +133,53 @@ impl DaemonState {
         }
     }
 
-    fn entry_changed(&self, entry: &Entry) {
+    /// Tell clients of an entry's change.
+    pub(super) fn entry_changed(&self, entry: &Entry) {
         if let Some(event) = self.ledger.entry_updated(entry) {
             self.broadcast(event);
         }
+        if let Entry::Project(id) = entry {
+            self.project_chats_changed(id);
+        }
     }
 
-    /// The task or chat a snooze request names.
-    fn entry_named(&self, target: &str) -> Result<Entry, String> {
+    /// The task, project or chat a user named. A member names its task when it
+    /// is the only one; one of several is refused.
+    pub(super) fn entry_named(&self, target: &str) -> Result<Entry, String> {
         if self.ledger.task(target).is_some() {
             return Ok(Entry::Task(target.to_string()));
+        }
+        if let Ok(project) = self.ledger.resolve_project(target) {
+            return Ok(Entry::Project(project.id));
         }
         match self.ledger.resolve_recipient(None, target) {
             Ok(Owner::Chat(chat)) => Ok(Entry::Chat(chat.id)),
             Ok(Owner::Member(task, _)) if task.members.len() == 1 => Ok(Entry::Task(task.name)),
             Ok(Owner::Member(task, member)) => Err(format!(
-                "'{}' is one member of task '{}': a snooze is for the whole task",
+                "'{}' is one member of task '{}': name the whole task",
                 task.member_label(&member),
                 task.name
             )),
-            Err(_) if self.shells.contains_key(target) => Err(format!(
-                "'{target}' is a shell: a snooze is for a task or a chat"
-            )),
             Err(e) => Err(format!("{e:#}")),
         }
+    }
+
+    fn to_snooze(&self, target: &str) -> Result<Entry, String> {
+        if self.shells.contains_key(target) {
+            return Err(format!(
+                "'{target}' is a shell: a snooze is for a task, a chat or a project"
+            ));
+        }
+        let entry = self.entry_named(target)?;
+        if let Entry::Chat(id) = &entry {
+            if let Some(project) = self.ledger.supervised_by(id) {
+                return Err(format!(
+                    "this chat supervises project '{}': it sleeps with it",
+                    project.name
+                ));
+            }
+        }
+        Ok(entry)
     }
 
     fn entry_response(&self, entry: &Entry) -> Response {
@@ -157,11 +189,18 @@ impl DaemonState {
         match entry {
             Entry::Task(name) => self.ledger.task(name).map_or_else(gone, |task| {
                 let runs = self.ledger.runs(name);
-                Response::Task { task, runs }
+                Response::Task {
+                    task: Box::new(task),
+                    runs,
+                }
             }),
             Entry::Chat(id) => self.ledger.chat(id).map_or_else(gone, |chat| {
                 let (chat, runs) = (Box::new(chat), self.ledger.runs_of(id));
                 Response::Chat { chat, runs }
+            }),
+            Entry::Project(id) => self.ledger.project(id).map_or_else(gone, |project| {
+                let project = Box::new(project);
+                Response::Project { project }
             }),
         }
     }
@@ -173,7 +212,7 @@ pub(super) async fn handle_snooze(
     until: Option<u64>,
 ) -> Response {
     let mut state = state.lock().await;
-    let entry = match state.entry_named(target) {
+    let entry = match state.to_snooze(target) {
         Ok(entry) => entry,
         Err(message) => return Response::Error { message },
     };
@@ -201,7 +240,7 @@ pub(super) async fn handle_snooze(
 
 pub(super) async fn handle_wake(state: &Arc<Mutex<DaemonState>>, target: &str) -> Response {
     let mut state = state.lock().await;
-    match state.entry_named(target) {
+    match state.to_snooze(target) {
         Ok(entry) => {
             state.wake(&entry, "by_hand");
             state.entry_response(&entry)

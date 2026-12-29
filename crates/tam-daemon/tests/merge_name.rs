@@ -64,6 +64,8 @@ async fn a_merged_task_takes_another_name() {
         on: ShellPlace::Member(api.clone()),
         env: world.env.clone(),
         wrapper: vec![],
+        project: None,
+        from: None,
     };
     let shell = match conn.request(&shell).await {
         Response::Shell { shell } => shell.id,

@@ -131,6 +131,7 @@ async fn a_drop_refuses_to_lose_what_git_status_hides() {
             join: false,
             env: Default::default(),
             from: None,
+            project: None,
         };
         let resp = request(&sock, &create).await;
         assert!(matches!(resp, Response::Task { .. }), "{resp:?}");

@@ -11,10 +11,9 @@
 //! the ledger is read, never stored.
 //!
 //! On open the ledger is read, malformed lines are reported and set aside in
-//! `<ledger>.rejected`, and the file is compacted: events of dropped tasks and
-//! closed chats (and events naming no live task, member or chat) are removed,
-//! keeping only the history of the active tasks and open chats. State is never
-//! stored — it is folded from the events.
+//! `<ledger>.rejected`, and the file is compacted: only the events of the
+//! active tasks and their members, and of the open chats and projects, are
+//! kept. State is never stored — it is folded from the events.
 //!
 //! Ledgers written before tasks had members are migrated on open (see
 //! [`LegacyEvent`]): the old file is kept as `<ledger>.pre-members` and the
@@ -30,6 +29,8 @@
 //! sessions, messages), recorded with the same events, keyed by its id.
 //! Closing a chat forgets it, with its history. What Claude's files say of
 //! a chat's session (title, last prompt) is kept next to it, in memory only.
+//!
+//! Projects group tasks and chats around a goal: see [`projects`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -44,6 +45,11 @@ use tam_proto::{
     AgentResponse, ChatInfo, Event, MemberHealth, MemberInfo, MessageInfo, NewMember, ReportKind,
     RunInfo, Snooze, TaskInfo,
 };
+
+mod projects;
+
+use projects::ProjectRecord;
+pub use projects::{is_project_id, ProjectSettings, Supervisor};
 
 /// A single event recorded in the ledger.
 ///
@@ -244,6 +250,51 @@ pub enum LedgerEvent {
         chat: String,
         timestamp: u64,
     },
+    ProjectCreated {
+        /// Stable project id (`p-…`).
+        project: String,
+        settings: ProjectSettings,
+        timestamp: u64,
+    },
+    /// Its settings as they are from then on. Only the latest is kept.
+    ProjectChanged {
+        project: String,
+        settings: ProjectSettings,
+        timestamp: u64,
+    },
+    /// As `TaskSnoozed`, for a project: all that is in it.
+    ProjectSnoozed {
+        project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        timestamp: u64,
+    },
+    ProjectWoken {
+        project: String,
+        timestamp: u64,
+    },
+    /// The project was closed: forgotten, its tasks and chats on their own
+    /// again.
+    ProjectClosed {
+        project: String,
+        timestamp: u64,
+    },
+    /// The task is part of that project, out of the one before; `None`: of
+    /// none. Only the latest is kept, and none once it is out.
+    TaskInProject {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        timestamp: u64,
+    },
+    /// As `TaskInProject`, for a chat, but the latest is kept once it is out
+    /// too: its autoclean clock starts again then.
+    ChatInProject {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        timestamp: u64,
+    },
 }
 
 /// Ledger lines written before tasks had members (tam <= 0.3.6): a task had
@@ -316,6 +367,8 @@ struct TaskRecord {
     /// Task-level events, kept for compaction, tagged with their order.
     events: Vec<(usize, LedgerEvent)>,
     snooze: Option<Snooze>,
+    /// The project it is part of (its id).
+    project: Option<String>,
 }
 
 /// An active member folded from its events.
@@ -374,6 +427,11 @@ struct ChatRecord {
     /// When it last woke from a snooze: its autoclean clock starts again
     /// then too.
     woken_at: Option<u64>,
+    /// The project it is part of (its id), which it may supervise.
+    project: Option<String>,
+    /// When it last joined or left a project, or no longer supervised it: its
+    /// autoclean clock starts again then too.
+    placed_at: Option<u64>,
     /// Order of its `ChatCreated`: chats are listed in creation order.
     order: usize,
     history: History,
@@ -394,12 +452,13 @@ struct MessageRecord {
     seq: usize,
 }
 
-/// Active tasks and members, and open chats.
+/// Active tasks and members, open chats and projects.
 #[derive(Debug, Default)]
 struct State {
     tasks: BTreeMap<String, TaskRecord>,
     members: HashMap<String, MemberRecord>,
     chats: HashMap<String, ChatRecord>,
+    projects: HashMap<String, ProjectRecord>,
     /// What reconciliation last observed of the members' worktrees, by member
     /// id. In memory only.
     observed: HashMap<String, Observed>,
@@ -695,6 +754,9 @@ impl Ledger {
         if self.resolve_chat(target).is_ok() {
             bail!("'{}' is a chat, not a task member", target);
         }
+        if self.resolve_project(target).is_ok() {
+            bail!("'{}' is a project, not a task member", target);
+        }
         bail!("task '{}' not found", target)
     }
 
@@ -713,16 +775,17 @@ impl Ledger {
 
     /// Record a new task with its members, which the user started.
     pub fn create_task(&mut self, name: &str, members: &[NewMember]) -> Result<TaskInfo> {
-        self.create_task_by(name, members, None)
+        self.create_task_by(name, members, None, None)
     }
 
     /// Record a new task with its members, started by the agent of member
-    /// (or chat) `by`.
+    /// (or chat) `by`, part of `project` (its id) from the start.
     pub fn create_task_by(
         &mut self,
         name: &str,
         members: &[NewMember],
         by: Option<&str>,
+        project: Option<&str>,
     ) -> Result<TaskInfo> {
         if name.trim().is_empty() {
             bail!("task name cannot be empty");
@@ -739,6 +802,14 @@ impl Ledger {
             timestamp,
         }];
         events.extend(self.member_events(name, members, by, timestamp)?);
+        if let Some(project) = project {
+            self.require_project(project)?;
+            events.push(LedgerEvent::TaskInProject {
+                task: name.into(),
+                project: Some(project.into()),
+                timestamp,
+            });
+        }
         self.append_all(events)?;
         Ok(self.task(name).expect("task just created"))
     }
@@ -769,7 +840,7 @@ impl Ledger {
             let Some(repo) = m.repo_root.file_name() else {
                 bail!("invalid repository root {}", m.repo_root.display());
             };
-            let id = new_member_id(|id| {
+            let id = new_id("m", |id| {
                 self.state.members.contains_key(id) || ids.iter().any(|i| i == id)
             });
             ids.push(id.clone());
@@ -999,7 +1070,7 @@ impl Ledger {
         report: Option<ReportKind>,
     ) -> Result<MessageInfo> {
         self.require_owner(to)?;
-        let id = new_message_id(|id| self.message_record(id).is_some());
+        let id = new_id("msg", |id| self.message_record(id).is_some());
         self.append(LedgerEvent::MessageSent {
             id: id.clone(),
             from: from.map(str::to_string),
@@ -1170,6 +1241,7 @@ impl State {
                         members: Vec::new(),
                         events: vec![(seq, event)],
                         snooze: None,
+                        project: None,
                     },
                 );
             }
@@ -1373,6 +1445,8 @@ impl State {
                     unkept_at: None,
                     snooze: None,
                     woken_at: None,
+                    project: None,
+                    placed_at: None,
                     order: seq,
                     history: History::default(),
                 };
@@ -1468,6 +1542,13 @@ impl State {
                     .retain(|(_, e)| !matches!(e, LedgerEvent::ChatSnoozed { .. }));
                 record.history.replace(seq, event);
             }
+            LedgerEvent::ProjectCreated { .. }
+            | LedgerEvent::ProjectChanged { .. }
+            | LedgerEvent::ProjectSnoozed { .. }
+            | LedgerEvent::ProjectWoken { .. }
+            | LedgerEvent::ProjectClosed { .. }
+            | LedgerEvent::TaskInProject { .. }
+            | LedgerEvent::ChatInProject { .. } => self.apply_project(seq, event),
         }
     }
 
@@ -1533,21 +1614,28 @@ impl State {
             title: claude.title,
             last_prompt: claude.last_prompt,
             snooze: chat.snooze.map(Box::new),
+            project: chat.project.clone(),
         }
     }
 
-    /// When autoclean closes the chat: `chat_limit` after its latest turn,
-    /// un-keep, wake-up or creation (also for one made from an existing
-    /// session: its clock starts in tam). `None` when it is kept or snoozed,
-    /// or autoclean off.
+    /// When autoclean closes the chat (`None`: it does not). The clock of one
+    /// made from an existing session starts at its creation in tam, however old
+    /// the session is.
     fn closes_at(&self, chat: &ChatRecord) -> Option<u64> {
-        let limit = self
-            .chat_limit
-            .filter(|_| !chat.keep && chat.snooze.is_none())?;
-        let since = [chat.last_turn_at, chat.unkept_at, chat.woken_at]
-            .into_iter()
-            .flatten()
-            .fold(chat.created_at, u64::max);
+        let project = chat.project.as_ref().and_then(|p| self.projects.get(p));
+        let asleep = chat.snooze.is_some() || project.is_some_and(|p| p.snooze.is_some());
+        let stays = chat.keep || asleep || self.supervised_by(&chat.id).is_some();
+        let limit = self.chat_limit.filter(|_| !stays)?;
+        let since = [
+            chat.last_turn_at,
+            chat.unkept_at,
+            chat.woken_at,
+            chat.placed_at,
+            project.and_then(|p| p.woken_at),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(chat.created_at, u64::max);
         Some(since.saturating_add(limit))
     }
 
@@ -1595,23 +1683,23 @@ impl State {
             run_count,
             last_activity: Some(last_activity),
             snooze: task.snooze.map(Box::new),
+            project: task.project.clone(),
         }
     }
 
-    /// Number of events kept by the active tasks, members and chats.
     fn kept(&self) -> usize {
-        self.tasks.values().map(|t| t.events.len()).sum::<usize>()
-            + self.histories().map(|(_, h)| h.events.len()).sum::<usize>()
+        self.events().len()
     }
 
-    /// Events of the active tasks, members and chats, in their original
-    /// order.
+    /// Events of the active tasks, members, chats and projects, in their
+    /// original order.
     fn events(&self) -> Vec<&(usize, LedgerEvent)> {
         let mut events: Vec<&(usize, LedgerEvent)> = self
             .tasks
             .values()
             .flat_map(|t| t.events.iter())
             .chain(self.histories().flat_map(|(_, h)| h.events.iter()))
+            .chain(self.projects.values().flat_map(|p| p.events.iter()))
             .collect();
         events.sort_by_key(|(seq, _)| *seq);
         events
@@ -1874,6 +1962,16 @@ impl Ledger {
         }
     }
 
+    /// [`Ledger::resolve_chat`], else the chat that supervises the project
+    /// `target` names.
+    pub fn chat_or_supervisor(&self, target: &str) -> Result<ChatInfo> {
+        self.resolve_chat(target).or_else(|not_found| {
+            let project = self.resolve_project(target).ok();
+            let supervisor = project.and_then(|p| self.chat(&p.supervisor));
+            supervisor.ok_or(not_found)
+        })
+    }
+
     /// Id of the chat named `name`.
     fn chat_named(&self, name: &str) -> Option<String> {
         self.state
@@ -1884,9 +1982,10 @@ impl Ledger {
     }
 
     /// The recipient of a message from member (or chat) `caller`: what
-    /// [`Ledger::resolve_from`] takes, else a chat's id or name. A target
-    /// naming a task (or `<task>/…` of one) is never a chat's: no name that
-    /// named something changes meaning.
+    /// [`Ledger::resolve_from`] takes, else a chat's id or name, else a
+    /// project's: the chat that supervises it. A target naming a task (or
+    /// `<task>/…` of one) is never a chat's: no name that named something
+    /// changes meaning.
     pub fn resolve_recipient(&self, caller: Option<&str>, target: &str) -> Result<Owner> {
         let found = self.resolve_from(caller, target);
         let names_task = self.task(target).is_some()
@@ -1898,13 +1997,16 @@ impl Ledger {
         match found {
             Ok((task, member)) => Ok(Owner::Member(task, member)),
             Err(e) if names_task => Err(e),
-            Err(e) => self.resolve_chat(target).map(Owner::Chat).map_err(|_| {
-                if in_task || self.member(target).is_some() {
-                    e
-                } else {
-                    anyhow::anyhow!("task or chat '{}' not found", target)
-                }
-            }),
+            Err(e) => self
+                .chat_or_supervisor(target)
+                .map(Owner::Chat)
+                .map_err(|_| {
+                    if in_task || self.member(target).is_some() {
+                        e
+                    } else {
+                        anyhow::anyhow!("task or chat '{}' not found", target)
+                    }
+                }),
         }
     }
 
@@ -1919,6 +2021,41 @@ impl Ledger {
         name: Option<&str>,
         session: Option<&str>,
     ) -> Result<ChatInfo> {
+        self.create_chat_in(None, dir, provider, name, session)
+    }
+
+    /// [`Ledger::create_chat`], part of `project` (its id) from the start.
+    pub fn create_chat_in(
+        &mut self,
+        project: Option<&str>,
+        dir: &Path,
+        provider: &str,
+        name: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<ChatInfo> {
+        let (id, created) = self.new_chat(dir, provider, name, session)?;
+        let mut events = vec![created];
+        if let Some(project) = project {
+            self.require_project(project)?;
+            events.push(LedgerEvent::ChatInProject {
+                chat: id.clone(),
+                project: Some(project.into()),
+                timestamp: now(),
+            });
+        }
+        self.append_all(events)?;
+        Ok(self.chat(&id).expect("chat just created"))
+    }
+
+    /// The id of a new chat, and the event that creates it (see
+    /// [`Ledger::create_chat`]).
+    fn new_chat(
+        &self,
+        dir: &Path,
+        provider: &str,
+        name: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<(String, LedgerEvent)> {
         let name = name.map(|n| self.check_chat_name(None, n)).transpose()?;
         if let Some(session) = session {
             if session.trim().is_empty() {
@@ -1936,16 +2073,16 @@ impl Ledger {
                 );
             }
         }
-        let id = new_chat_id(|id| self.state.chats.contains_key(id));
-        self.append(LedgerEvent::ChatCreated {
+        let id = new_id("c", |id| self.state.chats.contains_key(id));
+        let created = LedgerEvent::ChatCreated {
             chat: id.clone(),
             dir: dir.to_path_buf(),
             name,
             session: session.map(str::to_string),
             provider: provider.to_string(),
             timestamp: now(),
-        })?;
-        Ok(self.chat(&id).expect("chat just created"))
+        };
+        Ok((id, created))
     }
 
     /// Name a chat (`None`: unnamed). Returns whether its name changed.
@@ -1999,9 +2136,17 @@ impl Ledger {
     }
 
     /// Forget a chat, ending its open run first. Its messages to others
-    /// stay with them; those to it go with it.
+    /// stay with them; those to it go with it. Refused for one that supervises
+    /// a project.
     pub fn close_chat(&mut self, id: &str) -> Result<()> {
-        self.require_chat(id)?;
+        let chat = self.require_chat(id)?;
+        if let Some(project) = self.supervised_by(id) {
+            bail!(
+                "chat '{}' supervises project '{}'",
+                chat.label(),
+                project.name
+            );
+        }
         self.run_ended(id, -1)?;
         self.append(LedgerEvent::ChatClosed {
             chat: id.into(),
@@ -2033,7 +2178,8 @@ impl Ledger {
     }
 
     /// `name` as a chat's name (`chat`'s, when renaming): trimmed, unique
-    /// among chats, and not one that reads as another chat's id.
+    /// among chats, and not one that reads as another chat's id, or that names
+    /// a task, or a project `chat` does not supervise.
     fn check_chat_name(&self, chat: Option<&str>, name: &str) -> Result<String> {
         let name = name.trim();
         if name.is_empty() {
@@ -2061,19 +2207,24 @@ impl Ledger {
         if let Some(other) = self.chat_named(name).filter(|o| Some(o.as_str()) != chat) {
             bail!("chat {} is named '{}' already", other, name);
         }
+        // A project's name reaches its supervisor, which may have the same.
+        let project = self.resolve_project(name).ok();
+        if project.is_some_and(|p| Some(p.supervisor.as_str()) != chat) {
+            bail!("'{}' names a project: give the chat another name", name);
+        }
         Ok(name.to_string())
     }
 }
 
-/// What the list shows, and a snooze covers: a task (its name), or a chat
-/// (its id).
+/// What the list shows, and a snooze covers: a task (its name), a chat (its
+/// id), or a project (its id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     Task(String),
     Chat(String),
+    Project(String),
 }
 
-/// Snoozes: tasks and chats out of the list for a time (`tam snooze`).
 impl Ledger {
     /// The task of a member, or the chat, with this id.
     pub fn entry_of(&self, id: &str) -> Option<Entry> {
@@ -2083,11 +2234,12 @@ impl Ledger {
         }
     }
 
-    /// The entry's snooze; `None` when it is awake (or gone).
+    /// The entry's own snooze, not its project's; `None` also when it is gone.
     pub fn snoozed(&self, entry: &Entry) -> Option<Snooze> {
         match entry {
             Entry::Task(name) => self.state.tasks.get(name)?.snooze,
             Entry::Chat(id) => self.state.chats.get(id)?.snooze,
+            Entry::Project(id) => self.state.projects.get(id)?.snooze,
         }
     }
 
@@ -2112,6 +2264,14 @@ impl Ledger {
                     timestamp,
                 }
             }
+            Entry::Project(id) => {
+                self.require_project(id)?;
+                LedgerEvent::ProjectSnoozed {
+                    project: id.clone(),
+                    until,
+                    timestamp,
+                }
+            }
         };
         self.append(event)
     }
@@ -2132,23 +2292,33 @@ impl Ledger {
                 chat: id.clone(),
                 timestamp,
             },
+            Entry::Project(id) => LedgerEvent::ProjectWoken {
+                project: id.clone(),
+                timestamp,
+            },
         })?;
         Ok(Some(snooze))
     }
 
     /// The entries whose snooze ends by `now`.
     pub fn snoozes_over(&self, now: u64) -> Vec<Entry> {
-        let over = |snooze: Option<Snooze>| snooze?.until.filter(|at| *at <= now);
-        let tasks = self.state.tasks.values();
-        let chats = self.state.chats.values();
+        let over = |snooze: &Option<Snooze>| {
+            let until = snooze.and_then(|s| s.until);
+            until.is_some_and(|at| at <= now)
+        };
+        let State {
+            tasks,
+            chats,
+            projects,
+            ..
+        } = &self.state;
+        let tasks = tasks.iter().filter(|(_, t)| over(&t.snooze));
+        let chats = chats.iter().filter(|(_, c)| over(&c.snooze));
+        let projects = projects.iter().filter(|(_, p)| over(&p.snooze));
         tasks
-            .filter(|t| over(t.snooze).is_some())
-            .map(|t| Entry::Task(t.name.clone()))
-            .chain(
-                chats
-                    .filter(|c| over(c.snooze).is_some())
-                    .map(|c| Entry::Chat(c.id.clone())),
-            )
+            .map(|(name, _)| Entry::Task(name.clone()))
+            .chain(chats.map(|(id, _)| Entry::Chat(id.clone())))
+            .chain(projects.map(|(id, _)| Entry::Project(id.clone())))
             .collect()
     }
 
@@ -2157,6 +2327,9 @@ impl Ledger {
         match entry {
             Entry::Task(name) => self.task(name).map(|task| Event::TaskUpdated { task }),
             Entry::Chat(id) => self.chat(id).map(|chat| Event::ChatUpdated { chat }),
+            Entry::Project(id) => self
+                .project(id)
+                .map(|project| Event::ProjectUpdated { project }),
         }
     }
 }
@@ -2202,6 +2375,8 @@ impl Ledger {
     /// task by task, in join order), then forget the `from` tasks. With
     /// `name`, the merged task has that name from then on: a free one, or
     /// that of one of these tasks. Returns the merged task.
+    ///
+    /// The merged task is where `into` is: in its project, or in none.
     ///
     /// Briefs (#25): `into` keeps its brief; a `from` task's reference goes
     /// with its `TaskDropped` (the daemon keeps it as a file in the merged
@@ -2281,9 +2456,9 @@ impl Ledger {
         })
     }
 
-    /// Move a member out of its task into a new task `name`. Refused for a
-    /// task's only member: that task would be left empty. Returns the new
-    /// task.
+    /// Move a member out of its task into a new task `name`, in the same
+    /// project. Refused for a task's only member: that task would be left
+    /// empty. Returns the new task.
     pub fn split_member(&mut self, member: &str, name: &str) -> Result<TaskInfo> {
         let task = self.require_member(member)?;
         if name.trim().is_empty() {
@@ -2296,7 +2471,7 @@ impl Ledger {
             bail!("'{}' is the only member of task '{}'", member, task);
         }
         let timestamp = now();
-        self.append_all(vec![
+        let mut events = vec![
             LedgerEvent::TaskCreated {
                 name: name.into(),
                 timestamp,
@@ -2306,7 +2481,16 @@ impl Ledger {
                 task: name.into(),
                 timestamp,
             },
-        ])?;
+        ];
+        let project = self.entry_project(&Entry::Task(task));
+        if let Some(project) = project.map(str::to_string) {
+            events.push(LedgerEvent::TaskInProject {
+                task: name.into(),
+                project: Some(project),
+                timestamp,
+            });
+        }
+        self.append_all(events)?;
         Ok(self.task(name).expect("task just created"))
     }
 }
@@ -2328,6 +2512,7 @@ impl State {
                 LedgerEvent::TaskCreated { name: task, .. }
                 | LedgerEvent::WorktreeDeleted { task, .. }
                 | LedgerEvent::BriefSet { task, .. }
+                | LedgerEvent::TaskInProject { task, .. }
                 | LedgerEvent::TaskSnoozed { task, .. } => *task = name.to_string(),
                 _ => {}
             }
@@ -2411,40 +2596,26 @@ fn member_names(members: &[&MemberRecord]) -> Vec<String> {
     names
 }
 
-/// A fresh member id (`m-` and 8 hex digits) for which `taken` is false.
-fn new_member_id(taken: impl Fn(&str) -> bool) -> String {
+/// A fresh id (`<kind>-` and 8 hex digits: `m-` a member's, `c-` a chat's,
+/// `p-` a project's, `msg-` a message's) for which `taken` is false.
+fn new_id(kind: &str, taken: impl Fn(&str) -> bool) -> String {
     loop {
-        let id = format!("m-{:08x}", random_u32());
+        let id = format!("{kind}-{:08x}", random_u32());
         if !taken(&id) {
             return id;
         }
     }
 }
 
-/// A fresh chat id (`c-` and 8 hex digits) for which `taken` is false.
-fn new_chat_id(taken: impl Fn(&str) -> bool) -> String {
-    loop {
-        let id = format!("c-{:08x}", random_u32());
-        if !taken(&id) {
-            return id;
-        }
-    }
+fn has_id_shape(s: &str, kind: &str) -> bool {
+    s.strip_prefix(kind)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Whether `s` has the shape of a chat id.
 pub fn is_chat_id(s: &str) -> bool {
-    s.strip_prefix("c-")
-        .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// A fresh message id (`msg-` and 8 hex digits) for which `taken` is false.
-fn new_message_id(taken: impl Fn(&str) -> bool) -> String {
-    loop {
-        let id = format!("msg-{:08x}", random_u32());
-        if !taken(&id) {
-            return id;
-        }
-    }
+    has_id_shape(s, "c")
 }
 
 pub(crate) fn random_u32() -> u32 {
@@ -2505,7 +2676,7 @@ impl Migration {
                     self.borrowed.insert(name);
                     return replaced.into_iter().collect();
                 }
-                let member = new_member_id(|id| {
+                let member = new_id("m", |id| {
                     state.members.contains_key(id) || self.members.values().any(|m| m == id)
                 });
                 self.members.insert(name.clone(), member.clone());
@@ -4045,7 +4216,7 @@ mod tests {
         assert_eq!((ledger.starter(&own), ledger.started(&own)), (None, vec![]));
 
         let feat = [new_member("app", "feat", "/w/app--feat")];
-        let feat = ledger.create_task_by("feat", &feat, Some(&chat.id));
+        let feat = ledger.create_task_by("feat", &feat, Some(&chat.id), None);
         let app = feat.unwrap().members[0].id.clone();
         let web = [new_member("web", "feat", "/w/web--feat")];
         let web = ledger.add_members_by("feat", &web, Some(&app)).unwrap();

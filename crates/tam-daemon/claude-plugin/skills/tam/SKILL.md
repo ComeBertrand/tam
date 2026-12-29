@@ -75,6 +75,22 @@ bare repository name between its agents (`tam peers` prints the names that work)
 `tam attach`, `tam run` and `tam msg` need `<name>/<repo>` for one member of a task with
 several.
 
+### A goal of several tasks: a project
+
+When the user asks for a project, or a goal needs several tasks that they want to follow
+as one, keep them together:
+
+```bash
+tam project new <name>                  # with $TAM_AGENT_ID set, from a chat: this chat supervises it
+tam project new <name> -r <repo> -d -p "<prompt>"   # a new chat on <repo> does
+tam project add <name> <task> ...       # tasks, chats and shells that are there already
+tam ps <name>                           # what is in it, with its status
+```
+
+What this chat starts from then on joins the project by itself, and so does what those
+agents start. `tam new <task> --project <name>` puts a task in one from anywhere else.
+Closing a project (`tam project close`) removes nothing, and is the user's to do.
+
 ### Adding a repository later
 
 ```bash
@@ -192,7 +208,7 @@ started itself. Permissions and plans are never answered this way.
 
 ### Putting a task aside
 
-When the user wants a task out of the way for a time, not stopped:
+When the user wants a task (or a whole project) out of the way for a time, not stopped:
 `tam snooze <name> <when>` (`3h`, `tomorrow`, `monday 14:00`; nothing: no end). Its
 agents keep running, and it comes back by itself when one of them needs the user, or with
 `tam wake <name>`.

@@ -337,6 +337,8 @@ async fn on_the_timer_once_at_the_prompt(dir: &Path) {
             dir: api.clone(),
             name: Some("deploy".into()),
             session: None,
+            project: None,
+            from: None,
         })
         .await;
     let id = chat.id.clone();

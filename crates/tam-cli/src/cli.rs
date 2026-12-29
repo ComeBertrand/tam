@@ -29,6 +29,122 @@ pub enum SkillCommand {
 }
 
 #[derive(Subcommand)]
+pub enum ProjectCommand {
+    /// List the projects (the default)
+    List {
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Make a project, with the chat that supervises it
+    ///
+    /// Run by a chat's agent, that chat supervises it. Else a new chat does,
+    /// on a repository's main checkout: its agent is started, then attached;
+    /// or the one --chat names, which may be part of another project but
+    /// supervise none.
+    New {
+        /// Its name: unique among projects, and no task's nor other chat's
+        name: String,
+
+        /// The repository of the new chat: a path to it, or its name as `tam
+        /// ls` shows it (default: the current one)
+        #[arg(short, long, value_name = "REPO")]
+        repo: Option<String>,
+
+        /// Have this open chat supervise it: its id or name
+        #[arg(long, conflicts_with_all = ["repo", "prompt"])]
+        chat: Option<String>,
+
+        /// Start the new chat's agent on this prompt
+        #[arg(short, long, value_name = "TEXT")]
+        prompt: Option<String>,
+
+        /// Don't attach to the agent (never attaches without a terminal)
+        #[arg(short, long)]
+        detach: bool,
+
+        /// Print the project as JSON instead of attaching (see README,
+        /// Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a project: the chat that supervises it, and what is in it by
+    /// name (tam ps PROJECT says how it goes)
+    Show {
+        /// Its name or id (default: the project of the agent tam started,
+        /// else of the task whose worktree is the current directory)
+        name: Option<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Put tasks, chats and shells in a project
+    ///
+    /// Each is in one project at most: it leaves the one it was in. A shell
+    /// in a task's worktree goes with its task. An agent does so for the
+    /// project it supervises, with what is in no other.
+    Add {
+        /// The project's name or id
+        name: String,
+
+        /// A task's name, a chat's id or name, or a shell's id
+        #[arg(value_name = "ENTRY", required = true)]
+        entries: Vec<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Take tasks, chats and shells out of their project
+    Remove {
+        /// A task's name, a chat's id or name, or a shell's id
+        #[arg(value_name = "ENTRY", required = true)]
+        entries: Vec<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Change a project
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
+    Set {
+        /// The project's name or id
+        project: String,
+
+        /// Give it another name
+        #[arg(long, group = "change")]
+        name: Option<String>,
+
+        /// Have another chat supervise it: its id or name (it joins the
+        /// project; the one that did stays in it)
+        #[arg(long, value_name = "CHAT", group = "change")]
+        supervisor: Option<String>,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Close a project: what is in it stays, on its own
+    ///
+    /// No task, chat or shell is closed and no agent stops.
+    Close {
+        /// The project's name or id
+        name: String,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum AskCommand {
     /// List the questions agents wait on, the oldest first
     List {
@@ -121,6 +237,11 @@ pub enum Commands {
         /// brief.md in the task's directory, see tam brief)
         #[arg(long, value_name = "REF", conflicts_with = "join")]
         brief: Option<String>,
+
+        /// Make the task part of this project: its name or id (default: the
+        /// project of the agent that runs this, if any)
+        #[arg(long, conflicts_with = "join")]
+        project: Option<String>,
     },
 
     /// Start an agent in a task (or a chat), resuming its current session
@@ -239,11 +360,37 @@ pub enum Commands {
         name: String,
     },
 
-    /// List chats, shells and tasks, the tasks with computed status
+    /// List projects, chats, shells and tasks, with computed status
+    ///
+    /// A project has one row, with the most urgent status of what is in it:
+    /// tam ps PROJECT lists that.
     Ps {
-        /// Output as JSON
+        /// List what is in this project alone: its name or id
+        project: Option<String>,
+
+        /// Output as JSON (what is in projects listed with the rest)
         #[arg(long)]
         json: bool,
+    },
+
+    /// Projects: several tasks for one goal, and a chat that supervises them
+    ///
+    /// A project has a name, a chat that supervises it, and the tasks, chats
+    /// and shells that are part of it: in the lists it is one row. What the
+    /// agents of a project start is part of it, and so is what --project
+    /// names (tam new, tam chat, tam shell). tam msg, attach, run and the
+    /// others that take a chat take a project's name for the chat that
+    /// supervises it; tam snooze takes the whole project. Without a command,
+    /// lists the projects. Exit status: 0 done, 1 refused, 3 no such project,
+    /// task, chat or shell, 5 daemon unreachable.
+    #[command(args_conflicts_with_subcommands = true)]
+    Project {
+        /// Output the list as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+
+        #[command(subcommand)]
+        command: Option<ProjectCommand>,
     },
 
     /// Discover repositories and worktrees
@@ -568,6 +715,11 @@ pub enum Commands {
         #[arg(long, value_name = "ID")]
         session: Option<String>,
 
+        /// Make the chat part of this project: its name or id (default: the
+        /// project of the agent that runs this, if any)
+        #[arg(long)]
+        project: Option<String>,
+
         /// Keep the chat: never closed for want of turns
         #[arg(long)]
         keep: bool,
@@ -633,16 +785,16 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Put a task or a chat out of the list for a time
+    /// Put a task, a chat or a project out of the list for a time
     ///
     /// The dashboard folds it away and no notification is sent about it;
     /// its agents keep running. It comes back at WHEN; before that when an
     /// agent of it asks something new, fails or crashes, or when you type
-    /// a prompt to one; and with tam wake. Exit status: 0 snoozed, 1
-    /// refused, 2 no such time, 3 no such task or chat, 5 daemon
-    /// unreachable.
+    /// a prompt to one; and with tam wake. A project goes as a whole. Exit
+    /// status: 0 snoozed, 1 refused, 2 no such time, 3 no such task, chat or
+    /// project, 5 daemon unreachable.
     Snooze {
-        /// Task name, or a chat's id or name
+        /// Task name, a project's name or id, or a chat's id or name
         name: String,
 
         /// When it comes back: 30m or 3h (from now); tomorrow, monday, 3d,
@@ -655,9 +807,9 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Bring a snoozed task or chat back to the list
+    /// Bring a snoozed task, chat or project back to the list
     Wake {
-        /// Task name, or a chat's id or name
+        /// Task name, a project's name or id, or a chat's id or name
         name: String,
 
         /// Output as JSON (see README, Scripting)
@@ -715,6 +867,12 @@ pub enum Commands {
         /// to any directory in it), or its name as tam ls shows it
         #[arg(short, long, value_name = "REPO")]
         repo: Option<String>,
+
+        /// Make the shell part of this project: its name or id (default: the
+        /// chat's, on a chat's checkout, else the project of the agent that
+        /// runs this, if any; one in a task's worktree is where its task is)
+        #[arg(long)]
+        project: Option<String>,
 
         /// Don't attach: print its id (never attaches without a terminal)
         #[arg(short, long)]

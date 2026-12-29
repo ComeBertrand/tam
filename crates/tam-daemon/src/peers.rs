@@ -391,6 +391,7 @@ mod tests {
             run_count: 0,
             last_activity: None,
             snooze: None,
+            project: None,
         }
     }
 
@@ -515,7 +516,9 @@ mod tests {
                 dir: format!("/w/api--fix-{i}").into(),
             };
             let name = format!("fix-{i}");
-            let task = ledger.create_task_by(&name, &[new], Some(&id)).unwrap();
+            let task = ledger
+                .create_task_by(&name, &[new], Some(&id), None)
+                .unwrap();
             ids.push(task.members[0].id.clone());
         }
         let note = session_note(&ledger, &id, &[]).unwrap();
@@ -539,7 +542,9 @@ mod tests {
             branch: "sub".into(),
             dir: "/w/api--sub".into(),
         };
-        ledger.create_task_by("sub", &[new], Some(&ids[0])).unwrap();
+        ledger
+            .create_task_by("sub", &[new], Some(&ids[0]), None)
+            .unwrap();
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
         let sub = "worktree /w/api--sub\ntam tells you how they go";
         assert!(note.contains(sub) && note.ends_with(REPORTS), "{note}");
@@ -564,6 +569,7 @@ mod tests {
             title: None,
             last_prompt: None,
             snooze: None,
+            project: None,
         }
     }
 

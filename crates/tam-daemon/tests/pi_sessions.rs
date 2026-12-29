@@ -314,6 +314,8 @@ async fn pi_sessions_are_found_where_pi_keeps_them_and_resumed_by_file() {
             name: None,
             session: Some(mine.into()),
             provider: Some("pi".into()),
+            project: None,
+            from: None,
         })
         .await;
     assert_eq!(chat.title.as_deref(), Some("why is lib slow?"));
@@ -331,6 +333,8 @@ async fn pi_sessions_are_found_where_pi_keeps_them_and_resumed_by_file() {
             name: None,
             session: Some("11111111-2222-3333-4444-555555555555".into()),
             provider: Some("pi".into()),
+            project: None,
+            from: None,
         })
         .await
     {
@@ -356,6 +360,8 @@ async fn pi_sessions_are_found_where_pi_keeps_them_and_resumed_by_file() {
             name: None,
             session: Some("11111111-2222-3333-4444-555555555555".into()),
             provider: Some("pi".into()),
+            project: None,
+            from: None,
         })
         .await;
     assert_eq!(

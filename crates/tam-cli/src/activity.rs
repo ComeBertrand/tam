@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity};
 
-use crate::cli::{AskCommand, Commands, SkillCommand};
+use crate::cli::{AskCommand, Commands, ProjectCommand, SkillCommand};
 use crate::script;
 
 /// This process's log, once [`start`] ran (else off).
@@ -191,6 +191,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             repo,
             join,
             brief,
+            project,
         } => (
             "new",
             json!({
@@ -203,6 +204,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                 "repos": repo,
                 "join": join,
                 "brief": brief.is_some(),
+                "project": project,
             }),
         ),
         Commands::Run {
@@ -244,7 +246,60 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             SkillCommand::Install { replace } => ("skill install", json!({ "replace": replace })),
         },
         Commands::Repair { name } => ("repair", json!({ "target": name })),
-        Commands::Ps { json } => ("ps", json!({ "json": json })),
+        Commands::Ps { project, json } => ("ps", json!({ "project": project, "json": json })),
+        Commands::Project { json, command } => match command {
+            None | Some(ProjectCommand::List { .. }) => ("project list", json!({ "json": json })),
+            Some(ProjectCommand::New {
+                name,
+                repo,
+                chat,
+                prompt,
+                detach,
+                json,
+            }) => (
+                "project new",
+                json!({
+                    "project": name,
+                    "repo": repo,
+                    "chat": chat,
+                    "prompt_len": len(prompt),
+                    "detach": detach,
+                    "json": json,
+                }),
+            ),
+            Some(ProjectCommand::Show { name, json }) => {
+                ("project show", json!({ "project": name, "json": json }))
+            }
+            Some(ProjectCommand::Add {
+                name,
+                entries,
+                json,
+            }) => (
+                "project add",
+                json!({ "project": name, "entries": entries, "json": json }),
+            ),
+            Some(ProjectCommand::Remove { entries, json }) => (
+                "project remove",
+                json!({ "entries": entries, "json": json }),
+            ),
+            Some(ProjectCommand::Set {
+                project,
+                name,
+                supervisor,
+                json,
+            }) => (
+                "project set",
+                json!({
+                    "project": project,
+                    "name": name,
+                    "supervisor": supervisor,
+                    "json": json,
+                }),
+            ),
+            Some(ProjectCommand::Close { name, json }) => {
+                ("project close", json!({ "project": name, "json": json }))
+            }
+        },
         Commands::Ls {
             path,
             json,
@@ -350,6 +405,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             repo,
             name,
             session,
+            project,
             keep,
             prompt,
             detach,
@@ -360,6 +416,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                 "repo": repo,
                 "name": name,
                 "session": session.is_some(),
+                "project": project,
                 "keep": keep,
                 "prompt_len": len(prompt),
                 "detach": detach,
@@ -393,11 +450,18 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
         Commands::Shell {
             target,
             repo,
+            project,
             detach,
             json,
         } => (
             "shell",
-            json!({ "target": target, "repo": repo, "detach": detach, "json": json }),
+            json!({
+                "target": target,
+                "repo": repo,
+                "project": project,
+                "detach": detach,
+                "json": json,
+            }),
         ),
     };
     let mut fields = match fields {
@@ -431,6 +495,16 @@ fn waits(command: &Commands) -> bool {
         Commands::Run { detach, json, .. }
         | Commands::Chat { detach, json, .. }
         | Commands::Shell { detach, json, .. } => script::attaching(*detach || *json),
+        Commands::Project {
+            command:
+                Some(ProjectCommand::New {
+                    chat: None,
+                    detach,
+                    json,
+                    ..
+                }),
+            ..
+        } => script::attaching(*detach || *json),
         _ => false,
     }
 }

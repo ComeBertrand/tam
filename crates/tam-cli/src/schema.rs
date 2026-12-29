@@ -1,10 +1,10 @@
 //! The JSON documents tam prints for agents and scripts: `--json` of `ps`,
 //! `new`, `run`, `wait`, `result`, `merge`, `split`, of the chat commands
-//! (`chat`, `close`, `rename`, `keep`), of `snooze`, `wake`, `ask` and
-//! `shell`, version [`SCHEMA_VERSION`]. Built from the daemon's types but
-//! kept apart from them, so that the wire protocol can change without
-//! changing them. Documented in `docs/scripting.md`: a change here is a
-//! change there.
+//! (`chat`, `close`, `rename`, `keep`), of `project`, `snooze`, `wake`, `ask`,
+//! `shell` and `output`, version [`SCHEMA_VERSION`]. Built from the daemon's
+//! types but kept apart from them, so that the wire protocol can change
+//! without changing them. Documented in `docs/scripting.md`: a change here is
+//! a change there.
 //!
 //! Every key is always present, `null` when it has no value.
 
@@ -13,12 +13,13 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tam_proto::{
     AgentError, AgentInfo, AskQuestion, Background, ChatInfo, DeniedTool, MemberHealth, MemberInfo,
-    MemberOutcome, Pending, RunInfo, ShellInfo, Snooze, TaskInfo,
+    MemberOutcome, Pending, Placed, RunInfo, ShellInfo, Snooze, TaskInfo,
 };
 
 use crate::ask::Asking;
 use crate::chat::Chat;
 use crate::client::{Listed, Target};
+use crate::project::Project;
 use crate::task::{Member, Task};
 
 /// Version of the documents. Raised when one changes incompatibly (a key
@@ -44,22 +45,26 @@ pub struct Failure {
 
 /// `tam ps --json`: the tasks, most urgent first; the chats, most urgent
 /// first, then in creation order; the shells, in the order they were
-/// opened.
+/// opened; the projects, in creation order. What is in a project is listed
+/// with the rest, `project` saying which.
 #[derive(Serialize)]
 pub struct Ps {
     pub schema_version: u32,
     pub tasks: Vec<PsTask>,
     pub chats: Vec<PsChat>,
     pub shells: Vec<PsShell>,
+    pub projects: Vec<PsProject>,
 }
 
-/// What a document is about: a task (`"task": NAME`), or a chat (`"chat":
-/// ID`, where a task's document has `task`).
+/// What a document is about: a task (`"task": NAME`), a chat (`"chat":
+/// ID`, where a task's document has `task`), or a project (`"project":
+/// NAME`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Subject {
     Task(String),
     Chat(String),
+    Project(String),
 }
 
 impl Subject {
@@ -213,6 +218,8 @@ pub struct PsTask {
     pub created_at: u64,
     /// Out of the list for a time (`tam snooze`); `null` when awake.
     pub snooze: Option<SnoozeView>,
+    /// The name of the project it is part of; `null`: none.
+    pub project: Option<String>,
     pub members: Vec<PsMember>,
 }
 
@@ -234,12 +241,11 @@ impl From<&Snooze> for SnoozeView {
     }
 }
 
-/// `tam snooze --json` and `tam wake --json`: the task or chat, and its
-/// snooze now.
+/// `tam snooze --json` and `tam wake --json`: the task, chat or project, and
+/// its snooze now.
 #[derive(Serialize)]
 pub struct SnoozeDoc {
     pub schema_version: u32,
-    /// `task`, or `chat` for a chat.
     #[serde(flatten)]
     pub of: Subject,
     /// `null` when awake.
@@ -253,6 +259,7 @@ impl SnoozeDoc {
             of: match entry {
                 Listed::Task(task) => Subject::Task(task.name.clone()),
                 Listed::Chat(chat) => Subject::Chat(chat.id.clone()),
+                Listed::Project(project) => Subject::Project(project.name.clone()),
             },
             snooze: entry.snooze().as_ref().map(SnoozeView::from),
         }
@@ -449,23 +456,34 @@ pub struct Outcome {
 }
 
 impl Ps {
-    /// The tasks and chats with their runs, the open shells, and the
-    /// running agents.
     pub fn new(
         tasks: Vec<(TaskInfo, Vec<RunInfo>)>,
         chats: Vec<(ChatInfo, Vec<RunInfo>)>,
         shells: Vec<ShellInfo>,
         agents: &[AgentInfo],
+        projects: &[Project],
     ) -> Self {
+        let named = |id: Option<&str>| {
+            let project = projects.iter().find(|p| Some(&*p.info.id) == id)?;
+            Some(project.info.name.clone())
+        };
         let task_of = |member: &str| {
             tasks
                 .iter()
                 .find(|(t, _)| t.member(member).is_some())
-                .map(|(t, _)| t.name.clone())
+                .map(|(t, _)| t)
         };
         let shells: Vec<PsShell> = shells
             .iter()
-            .map(|shell| PsShell::new(shell, shell.member.as_deref().and_then(task_of)))
+            .map(|shell| {
+                let task = shell.member.as_deref().and_then(task_of);
+                // A shell in a worktree has no project of its own: its task's.
+                let project = match task {
+                    Some(task) => named(task.project.as_deref()),
+                    None => named(shell.project.as_deref()),
+                };
+                PsShell::new(shell, task.map(|t| t.name.clone()), project)
+            })
             .collect();
         let mut tasks: Vec<(u8, PsTask)> = tasks
             .into_iter()
@@ -482,6 +500,7 @@ impl Ps {
                     last_activity: task.last_activity,
                     created_at,
                     snooze: task.snooze.as_ref().map(SnoozeView::from),
+                    project: named(task.project.as_deref()),
                     members: task
                         .members
                         .iter()
@@ -503,9 +522,10 @@ impl Ps {
             tasks: tasks.into_iter().map(|(_, t)| t).collect(),
             chats: chats
                 .iter()
-                .map(|(chat, runs)| PsChat::new(chat, runs))
+                .map(|(chat, runs)| PsChat::new(chat, runs, named(chat.info.project.as_deref())))
                 .collect(),
             shells,
+            projects: projects.iter().map(PsProject::new).collect(),
         }
     }
 }
@@ -740,10 +760,13 @@ pub struct PsChat {
     pub keep: bool,
     /// Unix timestamp (seconds) from which autoclean closes it (once its
     /// agent is not running, or done and at the prompt with nobody attached);
-    /// `null` when kept or snoozed, or autoclean is off.
+    /// `null` when kept, snoozed (or its project is), or supervising a project,
+    /// or autoclean is off.
     pub closes_at: Option<u64>,
     /// Out of the list for a time (`tam snooze`); `null` when awake.
     pub snooze: Option<SnoozeView>,
+    /// The name of the project it is part of; `null`: none.
+    pub project: Option<String>,
     pub created_at: u64,
     /// Unix timestamp (seconds) of the latest prompt the user gave its
     /// agent.
@@ -767,7 +790,7 @@ pub struct PsChat {
 }
 
 impl PsChat {
-    fn new(chat: &Chat, runs: &[RunInfo]) -> Self {
+    fn new(chat: &Chat, runs: &[RunInfo], project: Option<String>) -> Self {
         let info = &chat.info;
         let agent = chat.agent.as_ref();
         let detail = agent.map(|a| a.detail.as_ref());
@@ -784,6 +807,7 @@ impl PsChat {
             keep: info.keep,
             closes_at: info.closes_at,
             snooze: info.snooze.as_deref().map(SnoozeView::from),
+            project,
             created_at: info.created_at,
             last_turn_at: info.last_turn_at,
             run_count: info.run_count,
@@ -869,6 +893,9 @@ pub struct PsShell {
     pub task: Option<String>,
     /// That member's id; `null` on a main checkout.
     pub member: Option<String>,
+    /// The name of the project it is part of (in a worktree, its task's);
+    /// `null`: none.
+    pub project: Option<String>,
     /// `null` in a directory in no repository.
     pub repo: Option<String>,
     /// Where it runs: the member's worktree, or the main checkout.
@@ -886,13 +913,14 @@ pub struct PsShell {
 }
 
 impl PsShell {
-    fn new(shell: &ShellInfo, task: Option<String>) -> Self {
+    fn new(shell: &ShellInfo, task: Option<String>, project: Option<String>) -> Self {
         Self {
             id: shell.id.clone(),
             name: shell.label(),
             number: shell.number,
             task,
             member: shell.member.clone(),
+            project,
             repo: shell.repo.clone(),
             dir: shell.dir.clone(),
             pid: shell.pid,
@@ -900,6 +928,119 @@ impl PsShell {
             opened_at: shell.opened_at,
             command: shell.command.clone(),
             cwd: shell.cwd.clone(),
+        }
+    }
+}
+
+/// A project in `tam ps --json` and `tam project --json` (#116): a goal, with
+/// the chat that supervises it and what is part of it.
+#[derive(Serialize)]
+pub struct PsProject {
+    /// `p-` and 8 hex digits: how to name the project to tam, whatever its
+    /// name.
+    pub id: String,
+    pub name: String,
+    /// The most urgent status of what is in it, but what is snoozed.
+    pub status: String,
+    /// The id of the chat that supervises it.
+    pub supervisor: String,
+    /// The names of its tasks.
+    pub tasks: Vec<String>,
+    /// The ids of its chats, the supervisor's first.
+    pub chats: Vec<String>,
+    /// The ids of its shells, but those in its tasks' worktrees.
+    pub shells: Vec<String>,
+    /// Unix timestamp (seconds) of the latest activity of its tasks and prompt
+    /// to its chats; a chat never prompted counts by its creation.
+    pub last_activity: Option<u64>,
+    pub created_at: u64,
+    /// Out of the list for a time (`tam snooze`); `null` when awake.
+    pub snooze: Option<SnoozeView>,
+}
+
+impl PsProject {
+    fn new(project: &Project) -> Self {
+        let info = &project.info;
+        Self {
+            id: info.id.clone(),
+            name: info.name.clone(),
+            status: project.status().to_string(),
+            supervisor: info.supervisor.clone(),
+            tasks: project.tasks.iter().map(|t| t.name.clone()).collect(),
+            chats: project.chats.iter().map(|c| c.info.id.clone()).collect(),
+            shells: project.own_shells().map(|s| s.id.clone()).collect(),
+            last_activity: project.last(),
+            created_at: info.created_at,
+            snooze: info.snooze.as_deref().map(SnoozeView::from),
+        }
+    }
+}
+
+/// `tam project list --json`: the projects, in creation order.
+#[derive(Serialize)]
+pub struct Projects {
+    pub schema_version: u32,
+    pub projects: Vec<PsProject>,
+}
+
+impl Projects {
+    pub fn new(projects: &[Project]) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            projects: projects.iter().map(PsProject::new).collect(),
+        }
+    }
+}
+
+/// `tam project new`, `show`, `set` and `close --json`: the project as it is
+/// now (as it was, for `close`).
+#[derive(Serialize)]
+pub struct ProjectDoc {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub project: PsProject,
+    /// Whether it is still open (`false` after `close`).
+    pub open: bool,
+}
+
+impl ProjectDoc {
+    pub fn new(project: &Project, open: bool) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            project: PsProject::new(project),
+            open,
+        }
+    }
+}
+
+/// `tam project add --json` and `tam project remove --json`: what moved.
+#[derive(Serialize)]
+pub struct PlacedDoc {
+    pub schema_version: u32,
+    /// The name of the project they are part of now; `null`: none.
+    pub project: Option<String>,
+    /// Those that were not there already.
+    pub moved: Vec<PlacedView>,
+}
+
+#[derive(Serialize)]
+pub struct PlacedView {
+    /// How tam shows it: a task's name, a chat's or a shell's label.
+    pub label: String,
+    /// The name of the project it was part of; `null`: none.
+    pub from: Option<String>,
+}
+
+impl PlacedDoc {
+    pub fn new(project: Option<&str>, moved: &[Placed]) -> Self {
+        let view = |placed: &Placed| PlacedView {
+            label: placed.label.clone(),
+            from: placed.was.clone(),
+        };
+        Self {
+            schema_version: SCHEMA_VERSION,
+            project: project.map(str::to_string),
+            moved: moved.iter().map(view).collect(),
         }
     }
 }

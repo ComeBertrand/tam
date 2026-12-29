@@ -9,8 +9,9 @@ architecture patterns); decisions and what is left are in the GitHub issues.
 User documentation: `README.md` is for a first-time user only (what tam is,
 install, quick start, the dashboard's main keys, concepts, a command table,
 links); keep it short. The reference is `docs/`, one page per topic
-(`tasks`, `dashboard`, `chats`, `shells`, `collaboration`, `scripting`,
-`configuration`, `claude-code`, `pi`, indexed by `docs/README.md`): a feature's
+(`tasks`, `dashboard`, `projects`, `chats`, `shells`, `collaboration`,
+`scripting`, `configuration`, `claude-code`, `pi`, indexed by
+`docs/README.md`): a feature's
 documentation goes there, and the README at most links to it. The `--help`
 strings' "see README, Scripting" lands on the README's short Scripting
 section, which links to `docs/scripting.md`. Screenshots, recordings and the
@@ -1485,6 +1486,43 @@ adopt). `tam-cli` depends on all three.
   selection goes to the entry now in its place (`take_snoozed`), not along
   with it. `App::reveal` unfolds them for an entry that must show (a shell
   opened there, the one selected when the filter is emptied).
+- **Projects (#116)** — a goal: a name, the chat that supervises it, and the
+  tasks, chats and shells that are part of it (`ProjectInfo { id, name,
+  supervisor, created_at, snooze }`; `project`, its id, on `TaskInfo`,
+  `ChatInfo` and `ShellInfo`). Protocol 9. In the ledger
+  (`ledger/projects.rs`, a child module as `daemon/projects.rs` is):
+  `ProjectCreated`, `ProjectChanged` (both with all of `ProjectSettings`, so
+  compaction keeps the latest), `ProjectClosed`, `ProjectSnoozed`/
+  `ProjectWoken`, and where a task or a chat is: `TaskInProject`,
+  `ChatInProject` (the latest kept; `None` for none). A shell's is with the
+  shell, in memory (`Shell::project`; `None` for one in a worktree: it is where
+  its task is). The id (`p-xxxxxxxx`) never changes: everything on the wire and
+  on disk is by it, the name is what is shown and typed (unique, no `/` nor
+  `:`: #117 writes `MACHINE:NAME`; never a task's, another chat's or an id;
+  kept when a task made later takes it).
+  What joins by itself (`DaemonState::project_for`): what an agent of the
+  project creates (`from` of `CreateMembers`, `AdoptWorktree`, `CreateChat`,
+  `OpenShell`), what is asked for with `project` (`--project`; the dashboard's
+  open one), a shell on a chat's checkout from `tam shell CHAT`. An agent of a
+  project makes nothing in another, nor joins a worktree to a task there. A merge
+  keeps the target's project, a split the source's. The supervisor cannot be closed,
+  taken out or snoozed by itself, and autoclean leaves it
+  (`Ledger::supervised_by`); a chat's autoclean clock starts again when it
+  joins or leaves a project or no longer supervises one (`placed_at`). Closing
+  forgets the project alone. What agents may do: `daemon/projects.rs`'s head;
+  a guard as `tam ask`'s, on `from`. A project is an `Entry` like a task and a
+  chat, so a snooze is `daemon/snooze.rs`'s: asleep, so are all its agents
+  (`is_snoozed`), and any of them wakes it; not what joins it, which its own
+  agents add meanwhile.
+  A project's name reaches its supervisor after every other name
+  (`Ledger::resolve_recipient`): `tam msg`, `attach`, `run`… CLI
+  (`project.rs`): `tam project [list] | new | show | add | remove | set |
+  close`, resolved by the client (`Client::find_project`: an id, then a name);
+  `new` is from a chat's agent (its own chat), `--chat`, else a new chat whose
+  agent is started, undone with the project when it cannot be. `Listing` puts
+  what the daemon lists with its projects: `ps::ps` prints a row per project
+  and the rest, `tam ps PROJECT` its content alone; `ps --json` keeps
+  everything, with `project` (its name) on each entry and `projects`.
 - **Merge and split in the dashboard (#122)** — `tui/moves.rs`. `space` marks
   the selected task (`App::marked`: names, in marking order; `mark`), or says
   marks are for tasks; `esc` in the list (so the leave key too) takes them all
@@ -1827,6 +1865,15 @@ cargo test
   selection as one leaves or comes back, git left alone, `reveal`), `log.rs`
   (the time typed counted, never named). The CLI's
   tests of #114 share `tests/common` too: the real `tam`, one test per file.
+- Projects: `ledger/projects.rs` (folding and compaction, a chat made with its
+  project in one write, close, the supervisor and its clock, a snooze, merge
+  and split, names, a lost line), the daemon's `tests/projects.rs` (`World`:
+  made, filled and closed with its events; what an agent may change; snoozed
+  as a whole), `tam-proto` (requests, events and replies told apart); the
+  CLI's `project.rs` (what it prints, the commands parsed), `ps.rs` (a row,
+  its content on demand) and `tests/projects.rs` (the real `tam`, as the user
+  and as agents: every command, `--project`, `ps` and its JSON, names taken
+  for something else, exit statuses, an agent that cannot start).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines

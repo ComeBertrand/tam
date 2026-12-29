@@ -155,6 +155,8 @@ fn create(dir: &Path, name: Option<&str>) -> Request {
         dir: dir.to_path_buf(),
         name: name.map(str::to_string),
         session: None,
+        project: None,
+        from: None,
     }
 }
 

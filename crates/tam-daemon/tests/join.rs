@@ -52,6 +52,7 @@ async fn the_agents_of_a_task_are_told_who_joined() {
         dir: world.root.join("w").join(name),
         name: None,
         join: Some("feat".into()),
+        from: None,
     };
     let task = conn.task(&adopt("by-hand")).await;
     for id in [&first.id, &joined.id] {

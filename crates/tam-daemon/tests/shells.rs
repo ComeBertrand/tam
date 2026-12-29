@@ -219,6 +219,17 @@ fn create(root: &Path, name: &str, repos: &[&Path]) -> Request {
     }
 }
 
+/// Wait until the daemon has seen the viewers of the one shell hang up.
+async fn nobody_views(conn: &mut Conn) {
+    for _ in 0..250 {
+        if conn.shells().await[0].viewers == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still viewed");
+}
+
 /// `shell` is the one open, as it was then, but for when it last printed
 /// something: it may have been drawing its prompt.
 async fn assert_only(conn: &mut Conn, shell: &ShellInfo) {
@@ -761,6 +772,7 @@ async fn a_shells_terminal_takes_screen_keys_attach_and_resize() {
         .await;
     assert_eq!(conn.shells().await[0].viewers, 1);
     drop(watcher);
+    nobody_views(&mut conn).await;
 
     // Attached: the replay, then output and input both ways, at its size.
     let (reader, mut writer) = UnixStream::connect(&sock).await.unwrap().into_split();
@@ -888,13 +900,7 @@ async fn a_shells_terminal_answers_where_the_cursor_is_unless_a_terminal_is_atta
 
     // Detached: the daemon's again.
     drop((reader, writer));
-    for _ in 0..250 {
-        if conn.shells().await[0].viewers == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(conn.shells().await[0].viewers, 0);
+    nobody_views(&mut conn).await;
     assert_eq!(
         run_in(&mut conn, &id, ask, &root.join("again")).await,
         "7;12"

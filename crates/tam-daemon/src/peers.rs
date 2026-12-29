@@ -12,11 +12,11 @@
 //! started itself (`tam new`). What changes by the second (what the peers'
 //! agents are doing) and changes in between are for `tam peers`.
 //!
-//! Except merges and splits, which change an agent's task or most of its
-//! peers at once: the agents of the members involved are told at their next
+//! Except when a member joins, or tasks merge or split, which changes who an
+//! agent works with: the agents of the members involved are told at their next
 //! prompt or tool call (`change_note`), with the note as it is then.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tam_proto::{ChatInfo, MemberInfo, TaskBrief, TaskInfo};
 
@@ -25,6 +25,25 @@ use crate::ledger::{Ledger, Owner};
 /// How many peers the note lists at most, and how many members the agent
 /// started; `tam peers` and `tam ps` list them all.
 const MAX_LISTED: usize = 8;
+
+/// How the members of a task share its work, and when one writes to another
+/// without being asked to.
+const WORKING_TOGETHER: &str =
+    "Each member does its own worktree's part of the task: leave the others' to them. Message a \
+     peer before you change something its part depends on (an API, a schema, a shared name), when \
+     you are blocked on its part, and when something it waits on is done; ask it about its side \
+     before asking the user. It does not see this session: say in the message what it refers to.";
+
+/// Where to read what the user runs next to a member's agent (#122).
+const MEMBER_SHELLS: &str =
+    "\nThe user may run commands in shells of their own in this worktree: tam output prints the \
+     end of what the latest one shows, tam output <id> another's, one in a peer's worktree \
+     too. tam peers lists them.";
+
+/// The same for a chat's agent.
+const CHAT_SHELLS: &str =
+    "The user may run commands in shells of their own on this checkout: tam output prints the \
+     end of what the latest one shows, tam output <id> another's (tam ps lists them).";
 
 /// What an agent counts on when it hands work to another (`daemon/reports.rs`).
 const REPORTS: &str = "tam tells you how they go in messages that wake you (the last message of \
@@ -55,6 +74,7 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
     let mut out = note(&task, &member, &peers);
     out.push_str(&access_note(&peers, readable));
     out.push_str(&brief_note(&brief, &member));
+    out.push_str(MEMBER_SHELLS);
     if let Some(starter) = ledger.starter(id) {
         out.push_str(&starter_note(&starter, &ledger.address_of(id, &starter)));
     }
@@ -91,7 +111,7 @@ fn chat_note(chat: &ChatInfo) -> String {
     format!(
         "[tam] This session is the agent of {}, on the main checkout of repository {}. The \
          tasks you start with tam new, each a worktree of its own with its own agent, know that \
-         you started them. {REPORTS}",
+         you started them. {REPORTS}\n{CHAT_SHELLS}",
         chat_name(chat),
         chat.repo
     )
@@ -196,13 +216,13 @@ fn note(task: &TaskInfo, member: &MemberInfo, peers: &[(String, &MemberInfo)]) -
     out.push_str(&format!(
         "\nTo message one: tam msg {example} \"<text>\" (add --wait to wait for its reply). \
          Members can join or leave later: tam peers lists the current ones and what their \
-         agents are doing."
+         agents are doing.\n{WORKING_TOGETHER}"
     ));
     out
 }
 
-/// What the agent of member `id` is told after merges or splits changed
-/// its task or peers: what changed (`changes`, oldest first), then its note
+/// What the agent of member `id` is told after joins, merges or splits
+/// changed its task or peers: what changed (`changes`, oldest first), then its note
 /// as the ledger is now (`readable`: as `session_note` takes it). `None`
 /// for an unknown member.
 pub fn change_note(
@@ -224,27 +244,106 @@ pub fn answered_by(by: &str) -> String {
     format!("[tam] This answer is from the agent of {by}, which started you, not from the user.")
 }
 
-/// What a member of task `into` is told when tasks `from` are merged into
-/// it.
-pub fn merged_in(into: &str, from: &[String]) -> String {
-    match from {
-        [one] => {
-            format!("[tam] Task {one} was merged into this task ({into}): its members joined it.")
-        }
-        several => format!(
-            "[tam] Tasks {} were merged into this task ({into}): their members joined it.",
-            several.join(", ")
-        ),
+/// What a member of `task` is told when `new` members join it (`tam new
+/// --join`, `tam adopt --join`), each with the name to give `tam msg` from
+/// there. It cannot read their worktrees yet: what an agent may read is set
+/// when it starts.
+pub fn joined(task: &str, new: &[(String, &MemberInfo)]) -> String {
+    let mut out = format!("[tam] New in this task ({task}):");
+    for (address, member) in new {
+        out.push_str(&member_line(address, member));
     }
+    let Some((example, _)) = new.first() else {
+        return out;
+    };
+    let its = if new.len() == 1 {
+        "its worktree"
+    } else {
+        "their worktrees"
+    };
+    out.push_str(&format!(
+        "\nTo message {}: tam msg {example} \"<text>\". You can read {its} once your agent is \
+         started again, not before.",
+        if new.len() == 1 { "it" } else { "one" }
+    ));
+    out
 }
 
-/// What a member of task `from` is told when `from` is merged into task
-/// `into`: it was `before`, it is `now`.
-pub fn merged_away(from: &str, into: &str, before: &str, now: &str) -> String {
-    format!(
-        "[tam] Task {from} was merged into task {into}: this member, {before} until now, is \
-         {now}. Names through task {from} no longer resolve; member ids still do."
-    )
+/// A merge of tasks `from` into task `into`, which is then named `name`
+/// (`into` when it keeps its own), as the agents of the members involved are
+/// told of it.
+pub struct Merge<'a> {
+    pub into: &'a str,
+    pub from: &'a [String],
+    pub name: &'a str,
+}
+
+impl Merge<'_> {
+    /// To a member of `into`: its label was `before`, it is `now`.
+    pub fn here(&self, before: &str, now: &str) -> String {
+        let Merge { into, from, name } = self;
+        let (tasks, were) = match from {
+            [one] => (format!("Task {one}"), "was"),
+            several => (format!("Tasks {}", several.join(", ")), "were"),
+        };
+        if name == into {
+            return format!(
+                "[tam] {tasks} {were} merged into this task ({into}): {} members joined it.",
+                match from.len() {
+                    1 => "its",
+                    _ => "their",
+                }
+            );
+        }
+        format!(
+            "[tam] {tasks} {were} merged into this task, which is now named {name} ({into} until \
+             now): this member, {before} until now, is now {now}. {} The task's directory (brief, \
+             scratch) moved with its name, as below: do not write under its old path.",
+            self.names()
+        )
+    }
+
+    /// To a member of `origin`, one of `from`. `kept`: where what that task's
+    /// directory held is now.
+    pub fn away(&self, origin: &str, before: &str, now: &str, kept: Option<&Path>) -> String {
+        let Merge { into, name, .. } = self;
+        let mut out = match name == into {
+            true => format!("[tam] Task {origin} was merged into task {into}"),
+            false => format!("[tam] Tasks {origin} and {into} were merged into one, {name}"),
+        };
+        out.push_str(&format!(
+            ": this member, {before} until now, is {now}. {}",
+            self.names()
+        ));
+        if let Some(kept) = kept {
+            let old_path = match origin == *name {
+                true => "its old path is the merged task's directory, as below",
+                false => "do not write under its old path",
+            };
+            out.push_str(&format!(
+                " What the directory of {origin} held (brief, scratch) is now in {}: {old_path}.",
+                kept.display()
+            ));
+        }
+        out
+    }
+
+    /// Which names no longer lead to a member.
+    fn names(&self) -> String {
+        let all = self.from.iter().map(String::as_str);
+        let gone: Vec<&str> = all
+            .chain([self.into])
+            .filter(|task| *task != self.name)
+            .collect();
+        format!(
+            "Names through {} {} no longer resolve; member ids still do.",
+            match gone.len() {
+                1 => "task",
+                _ => "tasks",
+            },
+            gone.join(", ")
+        )
+    }
 }
 
 /// What a member (`before`) is told when it is split out of task `from`
@@ -307,7 +406,12 @@ mod tests {
              - web (m-2): repo frontend, branch feat, worktree /w/frontend--feat\n\
              To message one: tam msg web \"<text>\" (add --wait to wait for its reply). Members \
              can join or leave later: tam peers lists the current ones and what their agents \
-             are doing."
+             are doing.\n\
+             Each member does its own worktree's part of the task: leave the others' to them. \
+             Message a peer before you change something its part depends on (an API, a schema, a \
+             shared name), when you are blocked on its part, and when something it waits on is \
+             done; ask it about its side before asking the user. It does not see this session: \
+             say in the message what it refers to."
         );
     }
 
@@ -317,6 +421,8 @@ mod tests {
         let note = note(&task(vec![api.clone()]), &api, &[]);
         assert!(note.starts_with("[tam] This session is the agent of task feat (member m-1), its only member for now."), "{note}");
         assert!(note.contains("tam peers"), "{note}");
+        // Nobody to share the work with yet.
+        assert!(!note.contains(WORKING_TOGETHER), "{note}");
     }
 
     #[test]
@@ -390,7 +496,9 @@ mod tests {
              its own agent, know that you started them. tam tells you how they go in messages \
              that wake you (the last message of each turn they end, a turn that fails, a question \
              for the user, an agent that ends before its work is done): end your turn rather than \
-             poll them. tam diff <name> --turn shows what one changed in its last turn."
+             poll them. tam diff <name> --turn shows what one changed in its last turn.\n\
+             The user may run commands in shells of their own on this checkout: tam output prints \
+             the end of what the latest one shows, tam output <id> another's (tam ps lists them)."
         );
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -398,7 +506,7 @@ mod tests {
         let src = std::path::Path::new("/src/api");
         let id = ledger.create_chat(src, "claude", None, None).unwrap().id;
         let bare = session_note(&ledger, &id, &[]).unwrap();
-        assert!(bare.ends_with(REPORTS), "{bare}");
+        assert!(bare.ends_with(CHAT_SHELLS), "{bare}");
         let mut ids = Vec::new();
         for i in 0..10 {
             let new = tam_proto::NewMember {
@@ -421,6 +529,7 @@ mod tests {
         let end = "\n- and 2 more (tam ps lists every task)";
         assert!(list.ends_with(end), "{list}");
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        assert!(note.contains(MEMBER_SHELLS), "{note}");
         let starter = format!("started by the agent of chat {id}. Each");
         assert!(note.contains(&starter), "{note}");
         assert!(!note.contains(REPORTS), "{note}");
@@ -478,23 +587,78 @@ mod tests {
     }
 
     #[test]
-    fn merges_and_splits_say_what_changed() {
+    fn a_member_that_joins_is_announced() {
+        let docs = member("m-3", "docs", "docs");
+        let web = member("m-2", "web", "frontend");
         assert_eq!(
-            merged_in("feat", &["ui".into()]),
+            joined("feat", &[("docs".into(), &docs)]),
+            "[tam] New in this task (feat):\n\
+             - docs (m-3): repo docs, branch feat, worktree /w/docs--feat\n\
+             To message it: tam msg docs \"<text>\". You can read its worktree once your agent \
+             is started again, not before."
+        );
+        let both = joined("feat", &[("docs".into(), &docs), ("feat/web".into(), &web)]);
+        assert!(both.contains("\n- feat/web (m-2): repo frontend"), "{both}");
+        assert!(both.contains("To message one: tam msg docs"), "{both}");
+        assert!(both.contains("You can read their worktrees once"), "{both}");
+    }
+
+    #[test]
+    fn merges_and_splits_say_what_changed() {
+        let (one, two) = (["ui".to_string()], ["ui".to_string(), "docs".to_string()]);
+        let merge = |from, name| Merge {
+            into: "feat",
+            from,
+            name,
+        };
+        assert_eq!(
+            merge(&one, "feat").here("feat", "feat/api"),
             "[tam] Task ui was merged into this task (feat): its members joined it."
         );
         assert_eq!(
-            merged_in("feat", &["ui".into(), "docs".into()]),
+            merge(&two, "feat").here("feat", "feat/api"),
             "[tam] Tasks ui, docs were merged into this task (feat): their members joined it."
         );
-        let away = merged_away("ui", "feat", "ui", "feat/web");
+        assert_eq!(
+            merge(&two, "feat").away("ui", "ui", "feat/web", None),
+            "[tam] Task ui was merged into task feat: this member, ui until now, is feat/web. \
+             Names through tasks ui, docs no longer resolve; member ids still do."
+        );
+        let kept = Path::new("/d/tasks/feat/scratch/from-ui");
+        let away = merge(&one, "feat").away("ui", "ui", "feat/web", Some(kept));
         assert!(
-            away.starts_with(
-                "[tam] Task ui was merged into task feat: this member, ui until now, is feat/web."
+            away.ends_with(
+                "Names through task ui no longer resolve; member ids still do. What the \
+                 directory of ui held (brief, scratch) is now in /d/tasks/feat/scratch/from-ui: \
+                 do not write under its old path."
             ),
             "{away}"
         );
-        assert!(away.contains("member ids still do"), "{away}");
+
+        // Under another name, a merged task's too.
+        assert_eq!(
+            merge(&one, "all").here("feat", "all/api"),
+            "[tam] Task ui was merged into this task, which is now named all (feat until now): \
+             this member, feat until now, is now all/api. Names through tasks ui, feat no longer \
+             resolve; member ids still do. The task's directory (brief, scratch) moved with its \
+             name, as below: do not write under its old path."
+        );
+        assert_eq!(
+            merge(&one, "ui").away("ui", "ui", "ui/web", None),
+            "[tam] Tasks ui and feat were merged into one, ui: this member, ui until now, is \
+             ui/web. Names through task feat no longer resolve; member ids still do."
+        );
+        // Its old path is where it is to write now.
+        let kept = Path::new("/d/tasks/ui/scratch/from-ui");
+        let away = merge(&one, "ui").away("ui", "ui", "ui/web", Some(kept));
+        assert!(
+            away.ends_with(
+                "What the directory of ui held (brief, scratch) is now in \
+                 /d/tasks/ui/scratch/from-ui: its old path is the merged task's directory, as \
+                 below."
+            ),
+            "{away}"
+        );
         let split = split_away("feat/web", "feat", "web");
         assert!(
             split.contains("split out of task feat into a task of its own: web."),

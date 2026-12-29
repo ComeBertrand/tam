@@ -139,14 +139,20 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-async fn hook(sock: &Path, agent: &str, event: &str, payload: Value) {
+/// Play a hook of an agent; returns the text the daemon answers for its model,
+/// if any.
+async fn hook(sock: &Path, agent: &str, event: &str, payload: Value) -> Option<String> {
     let request = Request::HookEvent {
         agent_id: agent.into(),
         event: event.into(),
         payload: Some(payload),
         env: Default::default(),
     };
-    assert!(matches!(send(sock, &request).await, Response::Ok));
+    match send(sock, &request).await {
+        Response::Ok => None,
+        Response::HookContext { context } => Some(context),
+        other => panic!("{event}: {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -408,13 +414,15 @@ async fn a_task_driven_without_a_terminal() {
     );
     let adopt = ["adopt", web_feat.to_str().unwrap(), "--join", "feat"];
     ok(&output(tam(root, &repo, &adopt)).await);
-    hook(
+    let told = hook(
         &sock,
         &member,
         "UserPromptSubmit",
         serde_json::json!({"session_id": "s2", "prompt": "again"}),
     )
     .await;
+    let told = told.expect("who joined its task");
+    assert!(told.contains("New in this task (feat):\n- web ("), "{told}");
     hook(
         &sock,
         &member,

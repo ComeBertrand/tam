@@ -20,6 +20,7 @@ use super::app::{
 use super::editor::Editor;
 use super::input::TextInput;
 use super::keys::LeaveKey;
+use super::moves::{self, Move};
 use super::peek::{Peek, ScreenView};
 use super::{answer, fuzzy, snooze, table, theme, triage};
 
@@ -99,6 +100,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         | Mode::PickSession(_)
         | Mode::Snooze(_)
         | Mode::Answer(_) => {}
+        Mode::Move(dialog) => moves::render(frame, app, dialog),
         Mode::Help => render_help_popup(frame, app),
         Mode::ConfirmCloseChat { label, .. } => render_close_chat_popup(frame, label),
         Mode::ConfirmCloseShell { label, .. } => render_close_shell_popup(frame, label),
@@ -321,6 +323,15 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
             Mode::Snooze(_) => vec![
                 Span::styled(" enter", Style::new().bold()),
                 Span::raw(":snooze  "),
+                Span::styled("esc", Style::new().bold()),
+                Span::raw(":cancel"),
+            ],
+            Mode::Move(ref dialog) => vec![
+                Span::styled(" enter", Style::new().bold()),
+                Span::raw(match dialog.what {
+                    Move::Merge { .. } => ":merge  ",
+                    Move::Split { .. } => ":split  ",
+                }),
                 Span::styled("esc", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
@@ -579,6 +590,23 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
             Some(_) => hints.push(("z", "wake".into(), 1)),
             None => hints.push(("z", "snooze".into(), 3)),
         }
+    }
+    // `M` merges the marked tasks into the selected one, which does not count
+    // when marked too.
+    let others = app.marked.iter();
+    let others = others.filter(|m| selected.is_none_or(|t| t.name != **m));
+    if let (Some(_), n @ 1.., true) = (selected, others.count(), free('M')) {
+        hints.push(("M", format!("merge {n} marked here"), 0));
+    }
+    if !app.marked.is_empty() {
+        hints.push(("esc", "no marks".into(), 1));
+    }
+    // Rarely used: `space` and `S` are the first to go when it is narrow.
+    if selected.is_some() && free(' ') {
+        hints.push(("space", "mark".into(), 6));
+    }
+    if selected.is_some_and(|t| t.members.len() > 1) && free('S') {
+        hints.push(("S", "split".into(), 6));
     }
     hints.push(("t", "new task".into(), 2));
     if free('c') {
@@ -1271,6 +1299,10 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
                 entry("/", "filter (fuzzy)"),
                 entry("gg/G", "first / last task"),
                 entry("tab", "by repo / attention"),
+                match app.key_taken(' ') {
+                    None => entry("space", "mark (esc: no marks)"),
+                    Some(_) => entry("(space)", "mark: taken"),
+                },
                 entry("click", "select (wheel: move)"),
             ],
         ),
@@ -1408,6 +1440,15 @@ fn item_help(app: &App) -> Vec<(String, String)> {
         yielding('z', "snooze a task or chat / wake"),
         yielding('N', "name a chat or shell"),
     ];
+    // One line, as `t/c`: the help fits 24 rows.
+    match (app.key_taken('M'), app.key_taken('S')) {
+        (None, None) => keys.push(entry("M/S", "merge the marked / split")),
+        _ => keys.extend([
+            yielding('M', "merge marked tasks into it"),
+            yielding('S', "split a member off its task"),
+        ]),
+    }
+
     match app.key_taken('c') {
         None => keys.push(entry("t/c", "new task / chat")),
         Some(_) => keys.extend([entry("t", "new task"), entry("(c)", "new chat: taken")]),
@@ -1881,6 +1922,7 @@ pub fn shorten_home(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::tui::answer::{AnswerDialog, Step};
+    use crate::tui::moves::MoveDialog;
     use crate::tui::snooze::SnoozeDialog;
     use tam_proto::{AgentError, Ask, AskKind, AskOption, AskQuestion, DeniedTool, Pending};
 
@@ -4012,6 +4054,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 
@@ -4029,6 +4072,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 
@@ -4502,6 +4546,142 @@ mod tests {
         assert!(!s.contains("(!)"), "{s}");
     }
 
+    // -- Merge and split ---------------------------------------------------
+
+    #[test]
+    fn marked_tasks_stand_out_and_merge_into_the_selected_one() {
+        let mut app = dashboard();
+        app.marked = vec!["spike-cache".into(), "nav".into()];
+        select(&mut app, "unit-pricing");
+        let row_of = |app: &mut App, name: &str| {
+            let s = screen(app, 180, 40);
+            s.lines().find(|l| l.contains(name)).unwrap().to_string()
+        };
+        assert!(row_of(&mut app, "spike-cache").contains("✓ spike-cache"));
+        assert!(!row_of(&mut app, "old-banner").contains("✓"));
+        let footer = |app: &mut App| {
+            let s = screen(app, 180, 40);
+            s.lines().last().unwrap().to_string()
+        };
+        let hints = footer(&mut app);
+        assert!(
+            hints.contains("M:merge 2 marked here  esc:no marks"),
+            "{hints}"
+        );
+        // From a marked one, the others; alone, there is nothing to merge.
+        select(&mut app, "nav");
+        assert!(footer(&mut app).contains("M:merge 1 marked here"));
+        app.marked.remove(0);
+        let hints = footer(&mut app);
+        assert!(
+            !hints.contains("M:merge") && hints.contains("esc:no marks"),
+            "{hints}"
+        );
+
+        // Its row in another colour, where the palette has one for it.
+        let _theme = theme::in_theme(&theme::DARK);
+        select(&mut app, "unit-pricing");
+        let backend = ratatui::backend::TestBackend::new(180, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let marked: Vec<u16> = (0..40)
+            .filter(|&y| Some(buf[(20, y)].bg) == theme::DARK.marked.bg)
+            .collect();
+        assert_eq!(marked.len(), 1);
+        let row: String = (0..90).map(|x| buf[(x, marked[0])].symbol()).collect();
+        assert!(row.contains("✓ nav"), "{row}");
+
+        // Its keys taken by custom commands: theirs, in the help too.
+        app.commands = [" ", "M", "S"]
+            .map(|key| crate::config::CustomCommand {
+                name: "mine".into(),
+                key: key.into(),
+                command: "true".into(),
+            })
+            .into();
+        app.marked = vec!["spike-cache".into()];
+        assert!(!footer(&mut app).contains("merge 1"));
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 120, 50);
+        for taken in [
+            "(space)   mark: taken",
+            "(M)       merge marked tasks into it: taken",
+            "(S)       split a member off its task: taken",
+        ] {
+            assert!(s.contains(taken), "{s}");
+        }
+    }
+
+    /// The merge or split dialog shows a refusal, of a line or two, where its
+    /// hint was: it neither moves nor grows.
+    fn stays_put(app: &mut App) {
+        let box_rows = |s: &str| -> Vec<usize> {
+            let edge = |l: &str| l.contains('╭') || l.contains('╰');
+            let rows = s.lines().enumerate().filter(|(_, l)| edge(l));
+            rows.map(|(row, _)| row).collect()
+        };
+        let before = box_rows(&screen(app, 120, 40));
+        let short = "Task 'nav' already exists".to_string();
+        let long = format!("{short}, {}", "and more to say of it ".repeat(4).trim());
+        for why in [short, long] {
+            let Mode::Move(dialog) = &mut app.mode else {
+                unreachable!()
+            };
+            dialog.refused = Some(why.clone());
+            let s = screen(app, 120, 40);
+            assert!(s.contains("Task 'nav' already exists"), "{s}");
+            assert_eq!(box_rows(&s), before, "{why}: {s}");
+        }
+    }
+
+    #[test]
+    fn merge_and_split_dialogs_say_what_becomes_of_what() {
+        let mut app = dashboard();
+        app.mode = Mode::Move(MoveDialog {
+            what: Move::Merge {
+                into: "unit-pricing".into(),
+                from: vec!["nav".into(), "spike-cache".into()],
+            },
+            name: TextInput::from("unit-pricing"),
+            refused: None,
+        });
+        let s = screen(&mut app, 120, 40);
+        show("merge", &s);
+        for text in [
+            " Merge Tasks ",
+            "These 3 tasks become one:",
+            "  unit-pricing  backend + frontend",
+            "  nav           frontend",
+            "  spike-cache   backend",
+            "Name: unit-pricing",
+            "Worktrees and branches keep their names",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        let footer = s.lines().last().unwrap();
+        assert!(footer.contains("enter:merge  esc:cancel"), "{footer}");
+
+        stays_put(&mut app);
+
+        app.mode = Mode::Move(MoveDialog {
+            what: Move::Split {
+                member: "m-5".into(),
+                label: "unit-pricing/frontend".into(),
+            },
+            name: TextInput::from("unit-pricing"),
+            refused: None,
+        });
+        let s = screen(&mut app, 120, 40);
+        show("split", &s);
+        assert!(
+            s.contains("Split unit-pricing/frontend off into a task of its own."),
+            "{s}"
+        );
+        stays_put(&mut app);
+        assert!(s.lines().last().unwrap().contains("enter:split"), "{s}");
+    }
+
     // -- Help, filter, prompts -------------------------------------------
 
     #[test]
@@ -4936,6 +5116,22 @@ mod tests {
                     }],
                 )),
                 Mode::Snooze(SnoozeDialog::new("feat".into(), "a label to cut".repeat(9))),
+                Mode::Move(MoveDialog {
+                    what: Move::Merge {
+                        into: "unit-pricing".into(),
+                        from: vec!["a name to cut".repeat(9); 20],
+                    },
+                    name: TextInput::from("unit-pricing"),
+                    refused: Some("a refusal that takes several lines ".repeat(20)),
+                }),
+                Mode::Move(MoveDialog {
+                    what: Move::Split {
+                        member: "m-5".into(),
+                        label: "unit-pricing/frontend".repeat(6),
+                    },
+                    name: TextInput::from("unit-pricing"),
+                    refused: None,
+                }),
                 Mode::ConfirmCloseChat {
                     id: "c-1".into(),
                     label: "a chat".into(),

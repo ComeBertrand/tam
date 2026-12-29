@@ -13,6 +13,22 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+pub enum SkillCommand {
+    /// Install the skill for the sessions tam does not start, or update it
+    ///
+    /// In Claude Code's directory ($CLAUDE_CONFIG_DIR, else ~/.claude), as a
+    /// plugin among its skills: skills/tam. Run it again after an upgrade of
+    /// tam. A skill you made there, or changed, is left alone, unless
+    /// --replace.
+    Install {
+        /// Put tam's in place of a skill made or changed by hand, which is
+        /// kept next to Claude Code's skills
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum AskCommand {
     /// List the questions agents wait on, the oldest first
     List {
@@ -63,8 +79,10 @@ pub enum Commands {
     /// before it are removed again. With several repositories, the agent of
     /// the first one is attached; name the others as NAME/<repo>.
     New {
-        /// Task name, also the name of its branch
-        name: String,
+        /// Task name, also the name of its branch (with --join, an agent can
+        /// leave it out: its own task)
+        #[arg(required_unless_present = "join")]
+        name: Option<String>,
 
         /// Branch from a specific ref (default: the repository's default branch,
         /// origin's when the local one is only behind it)
@@ -93,7 +111,8 @@ pub enum Commands {
         #[arg(short, long = "repo", value_name = "REPO")]
         repo: Vec<String>,
 
-        /// Add the worktrees to the existing task NAME instead
+        /// Add the worktrees to the existing task NAME instead (the agents
+        /// already in it are told who joined)
         #[arg(long)]
         join: bool,
 
@@ -250,6 +269,14 @@ pub enum Commands {
         /// Finder command (overrides config finder, e.g. fzf, "dmenu -l 20")
         #[arg(short = 'F', long)]
         finder: Option<String>,
+    },
+
+    /// The Claude Code skill that delegates work to agents with tam
+    ///
+    /// The Claude agents tam starts have it already.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
     },
 
     /// Remove the agent hooks older versions of tam installed globally
@@ -485,12 +512,16 @@ pub enum Commands {
     /// their next prompt or tool call. Exit status: 0 merged, 1 refused, 3 no
     /// such task, 5 daemon unreachable.
     Merge {
-        /// The task that stays, with its name
+        /// The task that stays, with its name unless --name
         into: String,
 
         /// The tasks merged into it
         #[arg(required = true)]
         from: Vec<String>,
+
+        /// Name the merged task: a new name, or that of one of the tasks
+        #[arg(long)]
+        name: Option<String>,
 
         /// Output as JSON (see README, Scripting)
         #[arg(long)]
@@ -628,6 +659,37 @@ pub enum Commands {
     Wake {
         /// Task name, or a chat's id or name
         name: String,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print the end of what a shell shows: its last lines
+    ///
+    /// Without SHELL, from the shells of the worktree (or the main checkout)
+    /// you are in, the one that printed something last; from an agent, those
+    /// of its own worktree. An agent can read the shells of its task's
+    /// worktrees (tam peers lists them), a chat's agent those on its main
+    /// checkout.
+    Output {
+        /// A shell's id (tam ps lists them)
+        #[arg(value_name = "SHELL")]
+        target: Option<String>,
+
+        /// How many lines
+        #[arg(
+            short = 'n',
+            long,
+            value_name = "LINES",
+            default_value_t = 100,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        lines: u32,
+
+        /// Every line kept (the last 1,000 or so) instead
+        #[arg(long, conflicts_with = "lines")]
+        all: bool,
 
         /// Output as JSON (see README, Scripting)
         #[arg(long)]

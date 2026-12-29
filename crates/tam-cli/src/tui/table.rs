@@ -160,13 +160,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     _ => line,
                 })
             })),
-            _ => TableRow::new(cols.iter().zip(cells).map(|(&col, line)| {
-                Cell::from(match col {
-                    Col::Task => ellipsize(line, task_width),
-                    Col::Note => ellipsize(line, note_width),
-                    _ => line,
+            _ => {
+                let row_cells = cols.iter().zip(cells).map(|(&col, line)| {
+                    Cell::from(match col {
+                        Col::Task => ellipsize(line, task_width),
+                        Col::Note => ellipsize(line, note_width),
+                        _ => line,
+                    })
+                });
+                let marked = matches!(row, Row::Task(task) if app.marked.contains(&task.name));
+                TableRow::new(row_cells).style(match marked {
+                    true => t.marked,
+                    false => Style::new(),
                 })
-            })),
+            }
         })
         .collect();
 
@@ -391,6 +398,16 @@ fn until(snooze: Option<&Snooze>) -> Option<Span<'static>> {
 /// theirs. A snoozed one's name is dimmed, then comes the time it wakes, if
 /// it has one.
 fn task_cell(col: Col, task: &Task, app: &App, now: u64) -> Line<'static> {
+    let mut line = own_task_cell(col, task, app, now);
+    // Marked with `space`: said without colours too.
+    if col == Col::Task && app.marked.contains(&task.name) {
+        let mark = Span::styled("✓ ", Style::new().fg(theme::get().accent).bold());
+        line.spans.insert(0, mark);
+    }
+    line
+}
+
+fn own_task_cell(col: Col, task: &Task, app: &App, now: u64) -> Line<'static> {
     if col == Col::Task && task.snooze.is_some() {
         let dim = Style::new().fg(theme::get().muted);
         let mut line = name_line(&task.name, app.filter.value(), dim);

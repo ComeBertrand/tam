@@ -141,6 +141,7 @@ async fn its_starter_answers() {
     let merge = Request::MergeTasks {
         into: "fix".into(),
         from: vec!["docs".into()],
+        name: None,
     };
     let merged = conn.request(&merge).await;
     assert!(matches!(merged, Response::Moved { .. }), "{merged:?}");

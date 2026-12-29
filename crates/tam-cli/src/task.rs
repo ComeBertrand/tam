@@ -173,8 +173,9 @@ impl Task {
     }
 
     /// Take the daemon's latest view of the task, keeping the running agents
-    /// of the members it still has.
-    pub fn update_info(&mut self, info: TaskInfo) {
+    /// of the members it still has. `moved`: those of members it has from
+    /// another task.
+    pub fn update_info(&mut self, info: TaskInfo, moved: &[AgentInfo]) {
         let mut old = std::mem::take(&mut self.members);
         self.members = info
             .members
@@ -185,7 +186,7 @@ impl Task {
                     member.info = m;
                     member
                 }
-                None => Member::new(m, &[]),
+                None => Member::new(m, moved),
             })
             .collect();
         self.run_count = info.run_count;
@@ -429,7 +430,7 @@ mod tests {
         info.members[0].health = Some(MemberHealth::Gone {
             cannot_repair: None,
         });
-        task.update_info(info);
+        task.update_info(info, &[]);
         assert_eq!(task.run_count, 4);
         assert_eq!(task.members.len(), 2);
         assert!(task.member("m-1").unwrap().agent_info.is_some());

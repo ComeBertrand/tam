@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity};
 
-use crate::cli::{AskCommand, Commands};
+use crate::cli::{AskCommand, Commands, SkillCommand};
 use crate::script;
 
 /// This process's log, once [`start`] ran (else off).
@@ -100,6 +100,13 @@ fn on_signals() {
                 std::process::exit(128 + number);
             }
         });
+    }
+}
+
+/// Add to what the line of the command running will say.
+pub fn note(key: &str, value: impl Into<Value>) {
+    if let Some(running) = RUNNING.lock().ok().as_mut().and_then(|r| r.as_mut()) {
+        running.fields.insert(key.into(), value.into());
     }
 }
 
@@ -233,6 +240,9 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             ("adopt", json!({ "path": path, "task": name, "join": join }))
         }
         Commands::Approve { repo } => ("approve", json!({ "repo": repo })),
+        Commands::Skill { command } => match command {
+            SkillCommand::Install { replace } => ("skill install", json!({ "replace": replace })),
+        },
         Commands::Repair { name } => ("repair", json!({ "target": name })),
         Commands::Ps { json } => ("ps", json!({ "json": json })),
         Commands::Ls {
@@ -323,9 +333,15 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                 "from": from,
             }),
         ),
-        Commands::Merge { into, from, json } => {
-            ("merge", json!({ "into": into, "from": from, "json": json }))
-        }
+        Commands::Merge {
+            into,
+            from,
+            name,
+            json,
+        } => (
+            "merge",
+            json!({ "into": into, "from": from, "name": name, "json": json }),
+        ),
         Commands::Split { member, name, json } => (
             "split",
             json!({ "member": member, "task": name, "json": json }),
@@ -365,6 +381,15 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             json!({ "name": name, "when": when.join(" "), "json": json }),
         ),
         Commands::Wake { name, json } => ("wake", json!({ "name": name, "json": json })),
+        Commands::Output {
+            target,
+            lines,
+            all,
+            json,
+        } => (
+            "output",
+            json!({ "target": target, "n": (!all).then_some(lines), "all": all, "json": json }),
+        ),
         Commands::Shell {
             target,
             repo,

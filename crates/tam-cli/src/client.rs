@@ -715,16 +715,28 @@ pub struct Moved {
     /// Members whose running agents are told at their next prompt or tool
     /// call.
     pub notified: Vec<String>,
+    /// The name the merged task had, when it was given another.
+    pub renamed_from: Option<String>,
 }
 
 impl Client {
-    /// Merge tasks `from` into task `into` (see `Request::MergeTasks`).
-    pub async fn merge_tasks(&mut self, into: &str, from: &[String]) -> Result<Moved> {
+    /// Merge tasks `from` into task `into`, renamed `name` if given (see
+    /// `Request::MergeTasks`).
+    pub async fn merge_tasks(
+        &mut self,
+        into: &str,
+        from: &[String],
+        name: Option<&str>,
+    ) -> Result<Moved> {
         let request = Request::MergeTasks {
             into: into.into(),
             from: from.to_vec(),
+            name: name.map(str::to_string),
         };
-        moved("MergeTasks", self.send(request).await?)
+        let mut moved = moved("MergeTasks", self.send(request).await?)?;
+        let renamed = moved.tasks.first().is_some_and(|t| t.name != into);
+        moved.renamed_from = renamed.then(|| into.to_string());
+        Ok(moved)
     }
 
     /// Split member `member` (a member id, `<task>/<member>`) out of its
@@ -750,6 +762,7 @@ fn moved(request: &str, response: Response) -> Result<Moved> {
             moved,
             previous,
             notified,
+            renamed_from: None,
         }),
         other => Err(unexpected(request, other)),
     }
@@ -914,6 +927,20 @@ impl Client {
         match self.send(Request::ListShells).await? {
             Response::Shells { shells } => Ok(shells),
             other => Err(unexpected("ListShells", other)),
+        }
+    }
+
+    /// The text of a shell's terminal: its history, then its screen, wrapped
+    /// lines joined. An agent reads those where it works only.
+    pub async fn shell_text(&mut self, id: &str) -> Result<String> {
+        let request = Request::Scrollback {
+            id: id.into(),
+            formatted: false,
+            from: self.from.clone(),
+        };
+        match self.send(request).await? {
+            Response::Scrollback { data, .. } => Ok(data),
+            other => Err(unexpected("Scrollback", other)),
         }
     }
 

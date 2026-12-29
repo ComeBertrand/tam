@@ -300,6 +300,28 @@ adopt). `tam-cli` depends on all three.
   outlives the agent's turns: over at its next tool or `SubagentStop` (a no),
   or, stopped (no hook says so), at the prompt that names it (its
   `<task-notification>`), else the first `Stop` that no longer lists it.
+- **The tam skill (#122)** — `tam-daemon/claude-plugin/`: a Claude Code plugin
+  named `tam` (`.claude-plugin/plugin.json`, `skills/tam/SKILL.md`), in the
+  daemon's crate since each crate is published alone, embedded by `skill.rs`.
+  The manifest in the repository has no version: `skill::files` gives it the
+  binary's. `skill::written` writes it to `agents/claude-<hash>/` next to the
+  ledger (`skill::agents_dir`; named after what it holds, as pi's extension),
+  only what is missing or different, before the state lock (`Prepared::new`);
+  `ClaudeProvider` passes `--plugin-dir` after `--settings` (one value: the
+  prompt stays the prompt), for members and chats. A failure is logged and the
+  agent starts without. Not for pi, nor a test's plain program. `tam skill
+  install [--replace]` (`tam-cli/src/skill.rs`, `skill::install`; no daemon) is
+  for the sessions tam does not start: the same files in `<claude
+  dir>/skills/tam`, a skills-directory plugin, with a stamp (`.tam-installed`:
+  the digest of what was written), so that it updates its own copy and refuses
+  one that is not as it left it (edited, added to, a link, made by hand);
+  `--replace` moves that one to `<claude dir>/tam-skill-replaced`. Claude takes
+  the plugin of `--plugin-dir` over the installed one of its name. The skill is
+  public and generic: it says what a session needs to delegate, not what the
+  start note says already, and has no way around something tam lacks (fix tam).
+  A command or flag it names must exist: a test walks `clap`'s commands. **A
+  change to a command it names, or a new one agents should use, changes
+  `SKILL.md` too.**
 - **pi** — the same daemon, one provider down. pi has no hooks: tam writes
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
@@ -509,7 +531,8 @@ adopt). `tam-cli` depends on all three.
   (startup, resume, `/clear`, compaction): the daemon replies
   `HookContext` to that `HookEvent` with `peers::session_note` (task, own
   name and id, each peer's address, id, repo, branch and worktree, how to
-  reach them), and `tam hook-notify` prints it as `additionalContext`
+  reach them; with peers, how to share the work and when to message one
+  unasked: `WORKING_TOGETHER`, #122), and `tam hook-notify` prints it as `additionalContext`
   (nothing else ever goes to its stdout). The note is a snapshot that says
   so; what changes by the second (what peers' agents are doing) and later
   membership changes are for `tam peers [--all] [--json]` (`peers.rs` in
@@ -900,7 +923,9 @@ adopt). `tam-cli` depends on all three.
   (any directory in the repository), else a project name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree
   directories come from `worktree::target_dir` (`<root>/<repo>--<name>`);
-  `.tam.toml` init runs after the task is recorded. With several members `tam
+  `.tam.toml` init runs after the task is recorded. NAME may be left out with
+  `--join` from a member's agent (`join.rs`: `check`, a usage error from anywhere
+  else, on what clap parsed; `task_name`, the daemon's word on `$TAM_AGENT_ID`). With several members `tam
   new` starts one agent each (`-p`: the same prompt) and, when attaching
   (`script::attaching`), attaches to the first (`start_members`); else
   `script::start_detached` gets the new members only (`--json`: no text from
@@ -1006,7 +1031,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x` and `z` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x`, `z`, `space`, `M` and `S` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it but the agents' hooks and
   inbox, run before it), the key runs the
@@ -1098,7 +1123,7 @@ adopt). `tam-cli` depends on all three.
   `warn`'s), never typing's `accent`, nor `warn` where the palette has
   another. Tests draw in another theme on their own thread only
   (`theme::in_theme`: tests run side by side). Backgrounds only on the
-  header and footer bars, the selected row, chips and dialogs: never
+  header and footer bars, the selected row, marked ones, chips and dialogs: never
   behind the agent's screen (`peek.rs` keeps the agent's colours). Dialogs draw over a dimmed dashboard
   (`ui::render`, not the footer: it has their keys). A working agent's mark
   is a spinner (`App::spin`, `None` in tests; the loop ticks every 120 ms
@@ -1182,16 +1207,23 @@ adopt). `tam-cli` depends on all three.
   module only, expand a typed brief and give `tam new` its start prompt
   unless `-p`; a typed path that exists is made absolute. Every member gets
   the same start prompt: its own part comes from the note (its repo, its
-  peers) and the brief, or `tam msg`. Merging tasks (#27): the target keeps
-  its brief; the sources' references go with them, their directories stay
-  in `tasks/` (see Merge and split). Still open: moving a source's
-  directory to the target's `scratch/from-<source>/`, a differing reference
-  written there and reported, nothing deleted.
-- **Merge and split** — `MergeTasks { into, from }` (`tam merge INTO FROM...`)
+  peers) and the brief, or `tam msg`. Merging tasks (`brief::merged`, #122):
+  the target keeps its brief; the directory of each source goes, whole, to the
+  target's `scratch/from-<source>/` (without its marker; its reference, if it
+  had one, as `reference.txt`; one that holds only what tam put there is
+  removed), then the target's own follows the merged task's name. A drop keeps
+  the `brief.md`s written in there too (`retire`, at any depth: `from-*` in
+  `from-*`). A directory without a marker was made by hand before the task first
+  needed it: the task's.
+- **Merge and split** — `MergeTasks { into, from, name }` (`tam merge INTO FROM...
+  [--name NAME]`; `name` is #122's, protocol 8)
   and `SplitMember { member, name }` (`tam split TASK/MEMBER [NAME]`, by default
   named after the member's branch) move members between tasks: one ledger
   append (`Ledger::merge_tasks`: a `MemberMoved` per member of each `from` task,
-  then its `TaskDropped`; `Ledger::split_member`: `TaskCreated`, `MemberMoved`),
+  then its `TaskDropped`, then `TaskRenamed` for another name than INTO's: a new
+  one, or a `from` task's, free by then; `State::rename_task` rewrites the kept
+  events, so compaction writes the new name only and no rename;
+  `Ledger::split_member`: `TaskCreated`, `MemberMoved`),
   no git, agents keep running. A moved member joins last: no member already in
   the task is renamed. Compaction must fold a member whose first task is gone:
   `State::move_member` rewrites its kept `MemberAdded` to name its current task,
@@ -1201,23 +1233,32 @@ adopt). `tam-cli` depends on all three.
   sort first at equal order). The handlers (end of `daemon.rs`) refuse an
   unknown task, a task in `dropping` (at once, then again under the worktree
   lock, taken so that a creation or drop under way ends first), a task's only
-  member, a taken or empty name. Events: the source's `TaskDropped` (split: its
-  `TaskUpdated`), the target's `TaskUpdated` (`TaskCreated`), then `AgentUpdated`
-  for each moved running agent (clients rebuild a member new to a task without
-  its agent). Reply `Moved` (tasks, moved ids, labels before, members told; JSON
+  member, a taken or empty name. Events: the target's `TaskUpdated` (split, or a new name:
+  `TaskCreated`), `AgentUpdated` for each moved running agent (under another name,
+  for all), then the `TaskDropped` of each name that is gone (split: the source's
+  `TaskUpdated`): to clients a name is the task. In that order, so that the
+  dashboard finds a member where it went before its old task goes
+  (`App::take_moved`: it leaves the other task and takes its agent along), and
+  the selection, the pane and the keyboard follow the member shown
+  (`App::follow`).
+  Reply `Moved` (tasks, moved ids, labels before, members told; JSON
   `schema::Moved`). Running Claude agents of the members involved are told
   without being woken: `DaemonState::peer_changes` keeps what changed
-  (`peers::merged_in`, `merged_away`, `split_away`, `split_off`), and their next
+  (`peers::Merge`: `here`, `away`; `split_away`, `split_off`), and their next
   `UserPromptSubmit` or `PostToolUse` (not a subagent's: payload `agent_id`) gets
   `HookContext` with it and `peers::session_note` (`peers::change_note`); a
-  `SessionStart` or the agent's exit forgets it. Names through a merged task stop resolving; member ids do not. Briefs
+  `SessionStart` or the agent's exit forgets it. A member that joins
+  (`CreateMembers { join }`, `AdoptWorktree { join }`) is told of the same way to
+  the agents of the members before it (#122: `note_joined`, `peers::joined`). Names through a merged task stop resolving; member ids do not. Briefs
   (#25): the target keeps its brief, a source's `BriefSet` goes with its task,
-  and a task split off starts with the local brief. The sources' directories
-  stay in `tasks/` (a later task of that name moves one aside: `brief::ensure`).
-  The target's or new task's directory is made at once (`ensure_moved_dirs`):
-  the note names it. A moved Claude agent keeps what its spawn granted (task
-  directory, readable worktrees: `Agent::readable`, which `change_note` passes
-  on, so the note says which peers it can read) until its next start. A drop
+  and a task split off starts with the local brief. The directories move at once
+  (`merge_task_dirs`: see Brief and task directory), the new task's is made
+  (`ensure_moved_dirs`): the note names it, and where a source's went. A Claude
+  agent keeps what its spawn granted (task directory, readable worktrees:
+  `Agent::readable`, which `change_note` passes on, so the note says which peers
+  it can read) until its next start: known limit, it asks before it uses the
+  directory of the task it moved to, or its own task's under another name (a
+  link left at the old path would not help: Claude resolves it). A drop
   of one member checks under its claim that the member is still in the task it
   claimed.
 - **Chats (#63, tracking #70)** — an agent session on a repository's main
@@ -1440,6 +1481,24 @@ adopt). `tam-cli` depends on all three.
   selection goes to the entry now in its place (`take_snoozed`), not along
   with it. `App::reveal` unfolds them for an entry that must show (a shell
   opened there, the one selected when the filter is emptied).
+- **Merge and split in the dashboard (#122)** — `tui/moves.rs`. `space` marks
+  the selected task (`App::marked`: names, in marking order; `mark`), or says
+  marks are for tasks; `esc` in the list (so the leave key too) takes them all
+  off, `remove_task` and `set_tasks` those of tasks gone. A marked row has `✓`
+  before its name and the theme's `marked` style (`table::render`: the task's
+  own row only). `M` (`ask_merge`: the marked ones but the selected task, into
+  it) and `S` (`ask_split`: `App::focused_member`) open `Mode::Move`
+  (`MoveDialog { what: Move::Merge | Split, name, refused }`), the name
+  prefilled with the task's the key was pressed on (the owner's choice: a split
+  has to change it), or say in the status line why not: nothing marked, an
+  only member, a task in `App::setting_up`. `enter` refuses an empty name or
+  another task's there (`handle_key`), else `Action::Move` (`run`); what the
+  daemon refuses is said in the dialog too, which stays open. Done, the marks
+  go (a merge) and the task it made is selected: `App::await_task` waits for
+  the list to have it with those members (`take_arrived`, at each task event;
+  no longer once the user moves the selection),
+  since the reply may come before the events, while a task merged away still
+  has the name. In the log: `merge`, `split`, as actions and modes.
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
   owns, in a task member's worktree, a repository's main checkout or any
   directory (`tam-daemon/src/shell.rs`, handlers at the end of
@@ -1537,6 +1596,17 @@ adopt). `tam-cli` depends on all three.
   checkout). `tam drop` counts the shells of the members it drops
   (`ListShells` first) and says so: before `Drop anyway?`, and `Dropped
   task 'x' and closed its 2 shells`.
+- **Shells read by agents (#122)** — `tam output [SHELL] [-n N | --all]`
+  (`shell::output`): the end of `Scrollback { formatted: false }`. Without an id,
+  `shells_here`: the calling agent's member's (a chat's: its checkout's), else
+  those of the worktree or main checkout at the cwd, the one with the latest
+  `ShellInfo::last_output_at` (milliseconds, from its `Pty`, as of the reply: no
+  event is sent for it). `Scrollback.from` (`Client::from`) makes it an agent's:
+  `DaemonState::refuse_reading` gives it shells alone, those of its task's members,
+  or a chat's checkout's; the dashboard sends none. A guard, like `tam ask`'s. The
+  start notes name the command (`peers::MEMBER_SHELLS`, `CHAT_SHELLS`), `tam
+  peers` lists the shells (`shell::listed`, `ps`'s wording). The log's `cli` line
+  gets counts only (`activity::note`).
 
 - **Activity log** — what tam did, when, how long it took, to read
   afterwards (`docs/activity-log.md` documents every `kind`). JSONL, a
@@ -1685,6 +1755,10 @@ cargo test
 - Who started a member: `ledger.rs` (kept across compaction, a split, its
   starter gone), `peers.rs` (the notes), the daemon's and the CLI's
   `starter.rs` (`tam new` from a chat's agent and from a member's).
+- A member that joins (#122): `peers.rs`, the daemon's `tests/join.rs` (`World`: at
+  the next tool call or prompt, not a subagent's, forgotten at a `SessionStart`;
+  adopted too), the CLI's `new_task.rs` (an `sh` agent joining its own task
+  without a name; refused without one elsewhere).
 - Reports to the starter: `daemon/reports.rs` (what they say), `ledger.rs` (one
   taken back, what is owed), the daemon's `reports.rs` (`World`, fake
   `claude`s: a turn told once it is over and its background work too, the
@@ -1726,6 +1800,15 @@ cargo test
   from the current directory, exit statuses, refusals, SIGINT and SIGHUP while
   git runs). The pager on a
   terminal: by hand.
+- Merge under a name, merge and split in the dashboard (#122): `ledger.rs`
+  (the name across compaction, one taken, one of the tasks merged),
+  `brief.rs` (what goes to `from-<task>`, what a drop keeps, a brief written by
+  hand first), the daemon's `merge_name.rs` (`World`: the reply, the
+  events in order, the snooze, agent, session, brief and shells that follow,
+  the note, a restart), the CLI's `merge_split.rs`; `tui/moves.rs` (marks, both
+  dialogs, their refusals, the selection before and after the events, a member
+  typed into followed through a merge or a split, keys taken), `ui.rs` (a marked row, its hints, the dialogs, every mode). The
+  dashboard against a live daemon: by hand in the sandbox.
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,
@@ -1880,6 +1963,11 @@ cargo test
   `not_found`); `attach` taking it; `rename` naming it (text, `--json`,
   `ps`) and taking the name back; `stop` by id, then not found; the
   wrapper run in the worktree; `tam drop` saying it closed two.
+- Shells read by agents: the daemon's `shells.rs`
+  (`an_agent_reads_the_shells_where_it_works`: which, for a member, a chat, an
+  unknown id and the user; an agent's terminal refused), the CLI's
+  `shell_output.rs` (by id, `-n`, `--all`, `--json`, without an id from an agent, a
+  worktree and a chat, refusals, `tam peers`, the log's counts).
 - Activity log: `activity.rs` unit tests (a line's header, files per
   day, dates, prune, settings, requests saying lengths never text,
   `ConnStats`); the daemon's `tests/activity.rs` (a daemon logging to its
@@ -1898,6 +1986,14 @@ cargo test
   settings and the ledger's path follow `$XDG_CONFIG_HOME`/`$XDG_DATA_HOME`, else `~/.config` and
   `~/.local/share`, an empty or relative value ignored, a config in
   `~/Library/Application Support` never read (it tells on macOS CI only).
+- The tam skill: `skill.rs` (written once, again when changed; installed,
+  updated, refused, replaced, a link), `provider.rs` (`--plugin-dir`, without
+  it when it cannot be written), the daemon's `brief.rs` and `chat_claude.rs`
+  (what a fake `claude` gets), the CLI's `skill.rs` (every `tam` command and
+  flag `SKILL.md` names, against `clap`) and `tests/skill_install.rs`. That
+  Claude Code loads it, given or installed: by hand, with a temporary
+  `CLAUDE_CONFIG_DIR` (`claude plugin validate DIR`, `claude [--plugin-dir DIR]
+  plugin list`).
 - `agent_env.rs`, in both crates: the daemon's runs an agent found only on
   the `PATH` sent with `RunAgent` and looks for a sentinel variable (name and
   value) in replies, events, errors and every file next to the ledger,

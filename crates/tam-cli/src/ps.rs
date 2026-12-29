@@ -140,19 +140,14 @@ fn snoozed_lines(
 /// tree drawn so far): `└─ Shell #2 (sh-…)`, its id being how to name it.
 /// No status, time or context: a shell has none.
 fn shell_rows(shells: &[ShellInfo], member: &Member, indent: &str) -> Vec<[String; 6]> {
-    let mut mine: Vec<&ShellInfo> = shells
-        .iter()
-        .filter(|s| s.member.as_deref() == Some(member.id()))
-        .collect();
-    mine.sort_by_key(|s| s.number);
+    let mine = crate::shell::of_member(shells, member.id());
     let last = mine.len().saturating_sub(1);
     mine.iter()
         .enumerate()
         .map(|(i, shell)| {
             let tree = if i == last { "└─" } else { "├─" };
             let mut row: [String; 6] = Default::default();
-            let doing = crate::shell::doing(shell).map_or_else(String::new, |d| format!(" · {d}"));
-            row[1] = format!("{indent}{tree} {} ({}){doing}", shell.label(), shell.id);
+            row[1] = format!("{indent}{tree} {}", crate::shell::listed(shell));
             row
         })
         .collect()
@@ -514,6 +509,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 

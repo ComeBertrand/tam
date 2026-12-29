@@ -206,8 +206,19 @@ async fn a_task_brief_from_creation_to_drop() {
     assert!(matches!(resp, Response::Spawned { .. }), "{resp:?}");
     let args = read_when_written(&args_file).await;
     let args: Vec<&str> = args.lines().collect();
-    assert_eq!(args.len(), 3, "{args:?}");
-    assert_eq!((args[0], args[2]), ("--settings", "go"));
+    assert_eq!(args.len(), 5, "{args:?}");
+    assert_eq!(
+        (args[0], args[2], args[4]),
+        ("--settings", "--plugin-dir", "go")
+    );
+    // tam's skill, next to the ledger.
+    let plugin = Path::new(args[3]);
+    assert!(
+        plugin.starts_with(root.join("data").join("agents")),
+        "{args:?}"
+    );
+    let skill = std::fs::read_to_string(plugin.join("skills/tam/SKILL.md")).unwrap();
+    assert_eq!(skill, tam_daemon::skill::SKILL);
     let settings: Value = serde_json::from_str(args[1]).unwrap();
     assert_eq!(
         settings["permissions"]["additionalDirectories"],

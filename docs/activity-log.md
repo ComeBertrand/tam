@@ -6,7 +6,7 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 
 | `kind` | Written by | When, and what it says |
 |---|---|---|
-| `cli` | a command | when it ends: `cmd` and its targets and flags, `exit`, `error_kind` and `error` if it failed, `signal` if interrupted (Ctrl-C, its terminal closed), `terminal` (run by hand or by a script), `agent` (the member or chat whose agent ran it, if one did) |
+| `cli` | a command | when it ends: `cmd` and its targets and flags, `exit`, `error_kind` and `error` if it failed, `signal` if interrupted (Ctrl-C, its terminal closed), `terminal` (run by hand or by a script), `agent` (the member or chat whose agent ran it, if one did). `tam output` has how many `lines` it printed and their length (`len`), not what they said |
 | `cli.usage` | a command | a command line tam refused: the command typed, clap's `error_kind` |
 | `daemon.autostart` | a command, the dashboard | it had to start the daemon: how long until it answered |
 | `tui.start`, `tui.stop` | the dashboard | its size and theme; at the end how long it ran, inputs, actions, frames |

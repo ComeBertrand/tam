@@ -175,11 +175,13 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     let into_itself = Request::MergeTasks {
         into: "back".into(),
         from: vec!["back".into()],
+        name: None,
     };
     assert!(conn.refused(into_itself).await.contains("itself"));
     let unknown = Request::MergeTasks {
         into: "back".into(),
         from: vec!["nope".into()],
+        name: None,
     };
     assert!(conn.refused(unknown).await.contains("'nope' not found"));
     let only = Request::SplitMember {
@@ -189,9 +191,12 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     assert!(conn.refused(only).await.contains("only member"));
 
     // Merge: front's member joins back, front is gone; agents keep running.
+    let dirs = root.join("tasks");
+    std::fs::write(dirs.join("front/brief.md"), "POST /items\n").unwrap();
     let merge = Request::MergeTasks {
         into: "back".into(),
         from: vec!["front".into(), "docs".into()],
+        name: None,
     };
     let (tasks, moved, previous, notified) = match conn.request(&merge).await {
         Response::Moved {
@@ -209,40 +214,38 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     assert_eq!(previous[&front], "front");
     assert_eq!(notified, [back.clone(), front.clone()]);
 
-    // Clients drop the merged tasks, update the one that stays, then learn
-    // where the moved members' agents are (in no given order).
-    let moved_to_back = |e: &Event, member: &str| matches!(e, Event::AgentUpdated { id, info } if id == member && info.task.as_deref() == Some("back"));
-    let mut got = Vec::new();
-    while ![&front, &docs]
+    // Clients update the task that stays, learn where the moved members' agents
+    // are (in no given order), then drop the merged tasks.
+    let mut got = events
+        .events_until(|e| matches!(e, Event::TaskDropped { name } if name == "docs"))
+        .await;
+    got.retain(|e| match e {
+        Event::TaskUpdated { task } => task.name == "back" && task.members.len() == 3,
+        Event::AgentUpdated { info, .. } => info.task.as_deref() == Some("back"),
+        Event::TaskDropped { .. } => true,
+        _ => false,
+    });
+    let told: Vec<&str> = got
         .iter()
-        .all(|m| got.iter().any(|e| moved_to_back(e, m)))
-    {
-        let more = events
-            .events_until(|e| moved_to_back(e, &front) || moved_to_back(e, &docs))
-            .await;
-        got.extend(more);
-    }
-    let dropped: Vec<&str> = got
-        .iter()
-        .filter_map(|e| match e {
-            Event::TaskDropped { name } => Some(name.as_str()),
-            _ => None,
+        .map(|e| match e {
+            Event::TaskUpdated { task } => task.name.as_str(),
+            Event::AgentUpdated { .. } => "agent",
+            Event::TaskDropped { name } => name.as_str(),
+            _ => unreachable!(),
         })
         .collect();
-    assert_eq!(dropped, ["front", "docs"]);
-    let updated = got
-        .iter()
-        .position(|e| matches!(e, Event::TaskUpdated { task } if task.name == "back" && task.members.len() == 3))
-        .expect("back updated");
-    let agent = got
-        .iter()
-        .position(|e| moved_to_back(e, &front) || moved_to_back(e, &docs))
-        .expect("the agents updated");
-    assert!(updated < agent, "{got:?}");
-    // The directories of the tasks merged away stay where they are.
-    let dirs = root.join("tasks");
-    assert!(dirs.join("front").join("brief.md").is_file());
-    assert!(dirs.join("docs").join("brief.md").is_file());
+    let order = told.iter().skip_while(|t| **t != "back");
+    let order: Vec<&str> = order.copied().collect();
+    assert_eq!(order[..3], ["back", "agent", "agent"], "{got:?}");
+    assert_eq!(order[order.len() - 2..], ["front", "docs"], "{got:?}");
+    // What front wrote is with back's notes now; docs wrote nothing.
+    let kept = dirs.join("back/scratch/from-front");
+    assert_eq!(
+        std::fs::read_to_string(kept.join("brief.md")).unwrap(),
+        "POST /items\n"
+    );
+    assert!(!dirs.join("front").exists() && !dirs.join("docs").exists());
+    assert!(!dirs.join("back/scratch/from-docs").exists());
 
     // Not at a notification, nor a subagent's tool call: at the next
     // prompt or tool call of the session, once.
@@ -333,6 +336,7 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     conn.request(&Request::MergeTasks {
         into: "back".into(),
         from: vec!["front".into()],
+        name: None,
     })
     .await;
     let other = root.join("other");

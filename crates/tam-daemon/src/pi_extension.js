@@ -459,8 +459,8 @@ export default function (pi) {
 		// Every run starts here: a prompt (typed, from the command line, a
 		// message delivered while idle), or another extension's message
 		// (`pi.sendMessage(..., { triggerTurn: true })`), which is no user
-		// turn. A prompt's answer may carry what changed since a merge or
-		// split.
+		// turn. A prompt's answer may carry what changed in its task (a member
+		// joined, a merge, a split).
 		prompted = event.messageType === "user";
 		const change = prompted
 			? await report("UserPromptSubmit", { ...session(ctx), prompt: event.prompt ?? "" })
@@ -538,7 +538,8 @@ export default function (pi) {
 			});
 		}
 		const context = await report("PostToolUse", { ...session(ctx), ...tool, ...usage(ctx) });
-		// After a merge or split: what changed, read at the next step.
+		// What changed in its task (a member joined, a merge, a split), if
+		// anything: read at the next step.
 		inject(context);
 	});
 

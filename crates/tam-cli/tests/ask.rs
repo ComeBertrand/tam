@@ -107,9 +107,13 @@ async fn questions_are_listed_read_and_answered() {
          several separated by commas, or your own words)\n"
     );
     assert_eq!(read, asked);
+    let (_, doc) = env.json(&["ask", "read", &ask, "--json"]).await;
+    // The daemon says "now" until it notes the state, within a second.
+    let since = |doc: &serde_json::Value| doc["since"].as_u64().unwrap();
+    assert!(since(&doc) - since(&listed) <= 2, "{listed} {doc}");
     let expected = json!({
         "schema_version": 1,
-        "ask": ask, "task": "fix", "id": fix, "label": "fix", "by": chat, "since": listed["since"],
+        "ask": ask, "task": "fix", "id": fix, "label": "fix", "by": chat, "since": doc["since"],
         "questions": [
             { "question": "Which database?", "header": "DB", "multi_select": false, "options": [
                 { "label": "Postgres", "description": "what prod has" },
@@ -119,7 +123,6 @@ async fn questions_are_listed_read_and_answered() {
                 { "label": "test", "description": null } ] },
         ],
     });
-    let (_, doc) = env.json(&["ask", "read", &ask, "--json"]).await;
     assert_eq!(doc, expected);
     let sent = env.ok(&["msg", "fix", "use the new API"]).await;
     let why = "the agent of 'fix' waits for the answer to a question (tam ask read fix)";

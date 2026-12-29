@@ -4,7 +4,6 @@
 //! `when.rs` takes it.
 
 use anyhow::Result;
-use clap::CommandFactory;
 
 use crate::cli::{Cli, Commands};
 use crate::client::{Client, Listed, Target};
@@ -18,10 +17,8 @@ use crate::when::{self, Clock};
 pub fn check(cli: Cli) -> Result<Cli, clap::Error> {
     if let Some(Commands::Snooze { when, .. }) = &cli.command {
         if let Err(message) = when::parse(&when.join(" "), Clock::system()) {
-            let mut command = Cli::command();
-            command.build();
-            let snooze = command.find_subcommand_mut("snooze").expect("a command");
-            return Err(snooze.error(clap::error::ErrorKind::ValueValidation, message));
+            let kind = clap::error::ErrorKind::ValueValidation;
+            return Err(script::usage_error("snooze", kind, message));
         }
     }
     Ok(cli)

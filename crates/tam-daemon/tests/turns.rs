@@ -212,6 +212,7 @@ async fn they_hold_nothing_back_and_go_with_the_member() {
     let merge = Request::MergeTasks {
         into: "more".into(),
         from: vec!["fix".into()],
+        name: None,
     };
     let resp = conn.request(&merge).await;
     assert!(matches!(resp, Response::Moved { .. }), "{resp:?}");

@@ -23,6 +23,7 @@ use super::editor::{self, Editor};
 use super::fuzzy::fuzzy;
 use super::input::TextInput;
 use super::keys::LeaveKey;
+use super::moves::MoveDialog;
 use super::peek::Peek;
 use super::seen::Looking;
 use super::snooze::SnoozeDialog;
@@ -45,6 +46,9 @@ pub enum Mode {
     PickSession(SessionPicker),
     /// Until when to snooze the selected task or chat.
     Snooze(SnoozeDialog),
+    /// Merge the marked tasks into the selected one, or split the focused
+    /// member off its task, under this name.
+    Move(MoveDialog),
     ConfirmDropTask {
         name: String,
         /// The focused member, when the task has others: it can be dropped
@@ -694,6 +698,13 @@ pub struct App {
     pub editor: Option<Editor>,
     /// See [`App::focused_member`].
     pub focus: Option<Focus>,
+    /// The tasks marked with `space`, by name, in the order they were: `M`
+    /// merges them. One that goes away loses its mark.
+    pub marked: Vec<String>,
+    /// The task a merge or split just made: its name and its members' ids.
+    /// Selected once the list has it with those members (see
+    /// [`App::await_task`]), unless the user moves the selection first.
+    arriving: Option<(String, Vec<String>)>,
     /// A first `g` was pressed: a second one goes to the first task.
     pub pending_g: bool,
     /// The selected task's runs and messages, while the pane is shown.
@@ -751,6 +762,8 @@ impl App {
             scroll_mode: ScrollMode::default(),
             editor: None,
             focus: None,
+            marked: Vec::new(),
+            arriving: None,
             pending_g: false,
             detail: None,
             branches: HashMap::new(),
@@ -804,6 +817,8 @@ impl App {
         let prev = self.pick();
         self.tasks = tasks;
         self.sort_tasks();
+        let tasks = &self.tasks;
+        self.marked.retain(|m| tasks.iter().any(|t| t.name == *m));
         self.reselect(prev);
     }
 
@@ -1125,6 +1140,7 @@ impl App {
     /// Select the visible entry at `index` (e.g. clicked), focusing
     /// `member` (of a task) when the pane shows one.
     pub fn select_at(&mut self, index: usize, member: Option<String>) {
+        self.arriving = None;
         if index >= self.visible_entries().len() {
             return;
         }
@@ -1151,6 +1167,7 @@ impl App {
     }
 
     pub fn select_next(&mut self) {
+        self.arriving = None;
         let count = self.visible_entries().len();
         if count > 0 {
             self.selected = (self.selected + 1).min(count - 1);
@@ -1158,14 +1175,17 @@ impl App {
     }
 
     pub fn select_prev(&mut self) {
+        self.arriving = None;
         self.selected = self.selected.saturating_sub(1);
     }
 
     pub fn select_first(&mut self) {
+        self.arriving = None;
         self.selected = 0;
     }
 
     pub fn select_last(&mut self) {
+        self.arriving = None;
         self.selected = self.visible_entries().len().saturating_sub(1);
     }
 
@@ -1211,35 +1231,103 @@ impl App {
         }
     }
 
-    /// Add a task, or replace the one with the same name.
-    pub fn upsert_task(&mut self, task: Task) {
+    /// A task the daemon made, or another version of one the list has.
+    pub fn upsert_task(&mut self, info: TaskInfo) {
         let prev = self.pick();
-        match self.tasks.iter_mut().find(|t| t.name == task.name) {
-            Some(existing) => *existing = task,
-            None => self.tasks.push(task),
+        let (agents, shown) = self.take_moved(&info);
+        match self.tasks.iter_mut().find(|t| t.name == info.name) {
+            Some(existing) => existing.update_info(info, &agents),
+            None => self.tasks.push(Task::from_info(info, &agents)),
         }
         self.sort_tasks();
         self.reselect(prev);
+        self.follow(shown);
+        self.take_arrived();
+    }
+
+    /// Take the members of `info` out of the other tasks of the list: a merge
+    /// or a split moved them, and a member is in one task. A task left with
+    /// none goes. Returns their agents, and the one of them the pane shows, if
+    /// any, in its task of now.
+    fn take_moved(&mut self, info: &TaskInfo) -> (Vec<AgentInfo>, Option<Focus>) {
+        let moves = |m: &Member| info.members.iter().any(|i| i.id == m.info.id);
+        let shown = self
+            .focused_member()
+            .filter(|(task, member)| task.name != info.name && moves(member))
+            .map(|(_, member)| Focus {
+                task: info.name.clone(),
+                member: member.info.id.clone(),
+            });
+        let mut agents = Vec::new();
+        let mut empty = Vec::new();
+        for task in self.tasks.iter_mut().filter(|t| t.name != info.name) {
+            let (moved, stay): (Vec<Member>, _) = task.members.drain(..).partition(|m| moves(m));
+            task.members = stay;
+            if !moved.is_empty() && task.members.is_empty() {
+                empty.push(task.name.clone());
+            }
+            agents.extend(moved.into_iter().filter_map(|m| m.agent_info));
+        }
+        self.tasks.retain(|t| !empty.contains(&t.name));
+        self.marked.retain(|m| !empty.contains(m));
+        (agents, shown)
+    }
+
+    /// Keep the selection, and so the pane and the keyboard, on a member that
+    /// moved to another task.
+    fn follow(&mut self, member: Option<Focus>) {
+        if let Some(focus) = member {
+            let pick = Pick::Task(focus.task.clone());
+            self.focus = Some(focus);
+            self.reveal(&pick);
+            self.select(&pick);
+        }
+    }
+
+    /// Select `task`, which a merge or split made, as soon as the list has it
+    /// with these members. The reply may come before the daemon's events:
+    /// until they do, the list may have an old task of that name.
+    pub fn await_task(&mut self, task: &TaskInfo) {
+        let members = task.members.iter().map(|m| m.id.clone()).collect();
+        self.arriving = Some((task.name.clone(), members));
+        self.take_arrived();
+    }
+
+    fn take_arrived(&mut self) {
+        let Some((name, members)) = &self.arriving else {
+            return;
+        };
+        let there = self.tasks.iter().any(|t| {
+            t.name == *name
+                && t.members
+                    .iter()
+                    .map(|m| m.id())
+                    .eq(members.iter().map(|m| &**m))
+        });
+        if there {
+            let pick = Pick::Task(name.clone());
+            self.arriving = None;
+            self.reveal(&pick);
+            self.select(&pick);
+        }
     }
 
     /// Apply the daemon's latest summary of a task.
     pub fn update_task_info(&mut self, info: TaskInfo) {
-        let prev = self.pick();
         if let Some(detail) = self.detail.as_mut() {
             if detail.of == Pick::Task(info.name.clone()) {
                 detail.stale = true;
             }
         }
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.name == info.name) {
-            task.update_info(info);
-            self.sort_tasks();
-            self.reselect(prev);
+        if self.tasks.iter().any(|t| t.name == info.name) {
+            self.upsert_task(info);
         }
     }
 
     pub fn remove_task(&mut self, name: &str) {
         let prev = self.pick();
         self.tasks.retain(|t| t.name != name);
+        self.marked.retain(|m| m != name);
         self.reselect(prev);
     }
 

@@ -15,6 +15,7 @@ pub mod pty;
 pub mod scope;
 pub mod sessions;
 pub mod shell;
+pub mod skill;
 pub mod terminal;
 pub mod turns;
 mod worktrees;

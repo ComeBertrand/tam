@@ -680,6 +680,8 @@ pub struct Moved {
     pub task: String,
     /// The tasks merged into it (gone now), or the task split from.
     pub from: Vec<String>,
+    /// The name the task had before, when the merge gave it another.
+    pub renamed_from: Option<String>,
     /// The merged task's members; the member split out, then those left in
     /// the task it came from.
     pub members: Vec<MovedMember>,
@@ -898,6 +900,48 @@ impl PsShell {
             opened_at: shell.opened_at,
             command: shell.command.clone(),
             cwd: shell.cwd.clone(),
+        }
+    }
+}
+
+/// `tam output --json`: the last lines of a shell.
+#[derive(Serialize)]
+pub struct OutputDoc {
+    pub schema_version: u32,
+    /// The shell's id.
+    pub shell: String,
+    /// The name it was given, else `Shell #3`.
+    pub name: String,
+    /// The task and the member (its id) whose worktree it runs in; `null` on
+    /// a main checkout.
+    pub task: Option<String>,
+    pub member: Option<String>,
+    /// `null` in a directory in no repository.
+    pub repo: Option<String>,
+    /// Where it opened.
+    pub dir: PathBuf,
+    /// What runs in its foreground; `null` at its prompt.
+    pub command: Option<String>,
+    pub text: String,
+    /// How many lines `text` has, and how many tam keeps of this shell.
+    pub lines: usize,
+    pub kept: usize,
+}
+
+impl OutputDoc {
+    pub fn new(shell: &ShellInfo, task: Option<String>, lines: &[&str], kept: usize) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            shell: shell.id.clone(),
+            name: shell.label(),
+            task,
+            member: shell.member.clone(),
+            repo: shell.repo.clone(),
+            dir: shell.dir.clone(),
+            command: shell.command.clone(),
+            text: lines.join("\n"),
+            lines: lines.len(),
+            kept,
         }
     }
 }

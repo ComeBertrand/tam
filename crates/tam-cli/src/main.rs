@@ -36,11 +36,13 @@ mod diff;
 mod drop_report;
 mod health;
 mod hook;
+mod join;
 mod moves;
 mod msg;
 mod peers;
 mod repos;
 mod shell;
+mod skill;
 mod snooze;
 mod task;
 mod tui;
@@ -57,7 +59,10 @@ use tam_proto::{MemberInfo, RunInfo, SessionChoice, TaskInfo};
 
 #[tokio::main]
 async fn main() {
-    let cli = match Cli::try_parse().and_then(snooze::check) {
+    let cli = match Cli::try_parse()
+        .and_then(snooze::check)
+        .and_then(join::check)
+    {
         Ok(cli) => cli,
         Err(e) => {
             activity::usage_error(e.kind());
@@ -126,6 +131,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let prompt = prompt.or_else(|| brief.as_ref().and_then(|b| b.prompt.clone()));
             let mut client = client::Client::connect().await?;
+            let name = join::task_name(&mut client, name).await?;
             // A task owns its worktrees: branch NAME of each repository.
             let (task, members) =
                 new_members(&mut client, &name, source.as_deref(), &repo, join, json).await?;
@@ -517,6 +523,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
+        Commands::Skill { command } => skill::run(command)?,
+
         Commands::Init { agent } => {
             config::remove_legacy_hooks(&agent)?;
         }
@@ -622,7 +630,12 @@ async fn run(cli: Cli) -> Result<()> {
             from,
         } => brief::brief(name, set, local, json, from).await?,
 
-        Commands::Merge { into, from, json } => moves::merge(&into, &from, json).await?,
+        Commands::Merge {
+            into,
+            from,
+            name,
+            json,
+        } => moves::merge(&into, &from, name.as_deref(), json).await?,
         Commands::Chat {
             repo,
             name,
@@ -652,6 +665,15 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Wake { name, json } => snooze::wake(&name, json).await?,
         Commands::Split { member, name, json } => {
             moves::split(&member, name.as_deref(), json).await?
+        }
+        Commands::Output {
+            target,
+            lines,
+            all,
+            json,
+        } => {
+            let lines = (!all).then_some(lines as usize);
+            shell::output(target.as_deref(), lines, json).await?
         }
         Commands::Shell {
             target,

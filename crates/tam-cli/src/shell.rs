@@ -42,6 +42,13 @@ pub fn doing(shell: &ShellInfo) -> Option<String> {
     Some(crate::shorten_home(&cwd.display().to_string()))
 }
 
+/// How a shell is listed below where it runs: `Shell #3 (sh-…) · cargo
+/// test`, with its id, which is how to name it.
+pub fn listed(shell: &ShellInfo) -> String {
+    let doing = doing(shell).map_or_else(String::new, |d| format!(" · {d}"));
+    format!("{} ({}){doing}", shell.label(), shell.id)
+}
+
 /// `Shell #3 of fix-api` (`logs of fix-api`, named).
 pub fn named(shell: &ShellInfo, place: &str) -> String {
     format!("{} of {place}", shell.label())
@@ -63,6 +70,16 @@ pub fn closes_with_it(n: usize) -> Option<String> {
         1 => Some("Its shell closes with it".into()),
         n => Some(format!("Its {n} shells close with it")),
     }
+}
+
+/// Those of `shells` that run in the worktree of member `id`, by number.
+pub fn of_member<'a>(shells: &'a [ShellInfo], id: &str) -> Vec<&'a ShellInfo> {
+    let mut of: Vec<&ShellInfo> = shells
+        .iter()
+        .filter(|s| s.member.as_deref() == Some(id))
+        .collect();
+    of.sort_by_key(|s| s.number);
+    of
 }
 
 /// How many of `shells` run in the worktrees of `members` (member ids).
@@ -234,6 +251,153 @@ fn checkout_here(cwd: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// `tam output [SHELL]` (#122): the last `lines` lines (`None`: all) of what
+/// a shell shows, for its user and for the agents that work where it runs.
+pub async fn output(target: Option<&str>, lines: Option<usize>, json: bool) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let shell = match target {
+        Some(target) => match client.resolve_target(target).await? {
+            Target::Shell(shell) => shell,
+            Target::Member(task, member) => {
+                return Err(not_a_shell(
+                    target,
+                    "a task member",
+                    &task.member_label(&member),
+                ))
+            }
+            Target::Chat(chat, _) => return Err(not_a_shell(target, "a chat", &chat.id)),
+        },
+        None => {
+            let mut here = shells_here(&mut client).await?;
+            let count = here.len();
+            // The latest; of several at once, the last one opened.
+            let latest = here
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, s)| (s.last_output_at, *i))
+                .map_or(0, |(i, _)| i);
+            let shell = here.swap_remove(latest);
+            if count > 1 {
+                eprintln!(
+                    "{} ({}), the latest of the {} open here:",
+                    describe(&mut client, &shell).await,
+                    shell.id,
+                    self::count(count)
+                );
+            }
+            shell
+        }
+    };
+    let text = client.shell_text(&shell.id).await?;
+    let (shown, kept) = last_lines(&text, lines);
+    crate::activity::note("lines", shown.len());
+    crate::activity::note(
+        "len",
+        shown.iter().map(|l| l.chars().count() + 1).sum::<usize>(),
+    );
+    if json {
+        let task = member_of(&mut client, &shell).await.map(|(task, _)| task);
+        return print_json(&schema::OutputDoc::new(&shell, task, &shown, kept));
+    }
+    if shown.len() < kept {
+        eprintln!(
+            "The last {} of {kept} lines (--all prints them all):",
+            shown.len()
+        );
+    }
+    for line in shown {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn not_a_shell(target: &str, what: &str, name: &str) -> anyhow::Error {
+    script::error(
+        ErrorKind::NotFound,
+        format!(
+            "'{target}' is {what}, not a shell: tam output takes a shell's id (tam ps lists \
+             them); tam result {name} prints its agent's last response"
+        ),
+    )
+}
+
+/// The last `max` lines of `text` (`None`: all) and how many it has, the
+/// blank ones at its end left out.
+fn last_lines(text: &str, max: Option<usize>) -> (Vec<&str>, usize) {
+    let mut lines: Vec<&str> = text.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let kept = lines.len();
+    let cut = max.map_or(0, |max| kept.saturating_sub(max));
+    (lines.split_off(cut), kept)
+}
+
+/// The shells `tam output` is about when none is named, in opening order:
+/// where the calling agent works, else where the current directory is, a
+/// task member's worktree or a main checkout. Never empty.
+async fn shells_here(client: &mut Client) -> Result<Vec<ShellInfo>> {
+    let (shells, place) = match shells_where_we_are(client).await? {
+        Some(found) => found,
+        None => {
+            return Err(script::error(
+                ErrorKind::NotFound,
+                "no task or repository in the current directory: name a shell by its id \
+                 (tam ps lists them)",
+            ))
+        }
+    };
+    if shells.is_empty() {
+        return Err(script::error(
+            ErrorKind::NotFound,
+            format!("no shell is open {place} (tam ps lists those open elsewhere)"),
+        ));
+    }
+    Ok(shells)
+}
+
+/// [`shells_here`], and where that is; `None` in no task nor repository.
+async fn shells_where_we_are(client: &mut Client) -> Result<Option<(Vec<ShellInfo>, String)>> {
+    let shells = client.list_shells().await?;
+    let cwd = std::fs::canonicalize(".")?;
+    let caller = match crate::client::caller() {
+        Some(agent) => client.resolve_target(&agent).await.ok(),
+        None => None,
+    };
+    let (member, checkout) = match caller {
+        Some(Target::Member(task, member)) => (Some((task, member)), None),
+        Some(Target::Chat(chat, _)) => (None, Some(chat.dir)),
+        Some(Target::Shell(_)) | None => match client.resolve_member(None, Some(&cwd)).await {
+            Ok((task, member, _)) => (Some((task, member)), None),
+            Err(e) if script::kind_of(&e) == ErrorKind::Daemon => return Err(e),
+            Err(_) => (None, checkout_here(&cwd).ok()),
+        },
+    };
+    if let Some((task, member)) = member {
+        let place = format!("in the worktree of '{}'", task.member_label(&member));
+        let shells = of_member(&shells, &member.id);
+        return Ok(Some((shells.into_iter().cloned().collect(), place)));
+    }
+    let Some(root) = checkout else {
+        return Ok(None);
+    };
+    // A shell opened in a subdirectory counts, one in another repository inside
+    // the checkout does not: git tells them apart.
+    let on_checkout = |shell: &&ShellInfo| {
+        shell.member.is_none()
+            && shell.repo.is_some()
+            && crate::repos::main_checkout(&shell.dir).is_ok_and(|r| r == root)
+    };
+    let place = format!(
+        "on the main checkout {}",
+        crate::shorten_home(&root.display().to_string())
+    );
+    Ok(Some((
+        shells.iter().filter(on_checkout).cloned().collect(),
+        place,
+    )))
+}
+
 /// `tam stop SHELL`: close it (hung up, and waited for). Nothing on disk
 /// changes.
 pub async fn close(client: &mut Client, shell: &ShellInfo) -> Result<()> {
@@ -276,6 +440,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 
@@ -291,6 +456,23 @@ mod tests {
             named(&on_checkout, &place(&on_checkout, None)),
             "Shell #1 of api"
         );
+    }
+
+    #[test]
+    fn the_last_lines_without_the_blank_ones_at_the_end() {
+        let text = "one\n\ntwo\nthree\n  \n\n";
+        assert_eq!(last_lines(text, None), (vec!["one", "", "two", "three"], 4));
+        assert_eq!(last_lines(text, Some(2)), (vec!["two", "three"], 4));
+        assert_eq!(last_lines(text, Some(9)).0.len(), 4);
+        assert_eq!(last_lines("\n \n", Some(9)), (vec![], 0));
+    }
+
+    #[test]
+    fn a_shell_is_listed_with_its_id_and_what_it_does() {
+        let mut shell = shell(None, 1);
+        assert_eq!(listed(&shell), "Shell #1 (sh-00000001)");
+        shell.command = Some("cargo test".into());
+        assert_eq!(listed(&shell), "Shell #1 (sh-00000001) · cargo test");
     }
 
     #[test]

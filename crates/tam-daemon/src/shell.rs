@@ -101,6 +101,8 @@ impl Shell {
             viewers: self.pty.viewers().load(Ordering::Relaxed),
             command: self.doing.command.clone(),
             cwd: self.doing.cwd.clone(),
+            last_output_at: crate::ledger::now_ms()
+                .saturating_sub(self.pty.silent_for().as_millis() as u64),
         }
     }
 

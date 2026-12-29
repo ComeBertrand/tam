@@ -94,8 +94,8 @@ struct DaemonState {
     reports: Reports,
     /// The members' turns kept for `tam diff --turn`.
     turns: Turns,
-    /// What changed in a member's task since its agent last heard (merge,
-    /// split), by member id: told at its next prompt or tool call.
+    /// What changed in a member's task since its agent last heard (a member
+    /// that joined, merge, split), by member id: told at its next prompt or tool call.
     peer_changes: HashMap<String, Vec<String>>,
     /// The answers other agents gave, by the agent that asked, until it is
     /// told whose they are.
@@ -1303,7 +1303,11 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 id
             ),
         },
-        Request::Scrollback { id, formatted } => handle_scrollback(state, &id, formatted).await,
+        Request::Scrollback {
+            id,
+            formatted,
+            from,
+        } => handle_scrollback(state, &id, formatted, from.as_deref()).await,
         Request::Resize { id, cols, rows } => handle_resize(state, &id, cols, rows).await,
         Request::HookEvent {
             agent_id,
@@ -1501,7 +1505,9 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::ListTurns { member } => turns::handle_list(state, &member).await,
         Request::GetBrief { task } => handle_get_brief(state, &task).await,
         Request::SetBrief { task, brief } => handle_set_brief(state, &task, brief).await,
-        Request::MergeTasks { into, from } => handle_merge_tasks(state, &into, &from).await,
+        Request::MergeTasks { into, from, name } => {
+            handle_merge_tasks(state, &into, &from, name.as_deref()).await
+        }
         Request::SplitMember { member, name } => {
             handle_split_member(state, &member, name.as_deref()).await
         }
@@ -1621,7 +1627,8 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
                 }
                 _ => dir.clone(),
             };
-            provider::Prepared::new(&provider, &dir, resume_session.as_deref())
+            let agents = crate::skill::agents_dir(state.lock().await.ledger.path());
+            provider::Prepared::new(&provider, &dir, resume_session.as_deref(), &agents)
         }
     };
     let mut state = state.lock().await;
@@ -1824,8 +1831,9 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
         SessionChoice::Current => current.filter(|_| agent.reports_sessions()),
     };
     // Outside the lock: it reads the provider's files (and writes pi's
-    // extension).
-    let prepared = provider::Prepared::new(&provider, &dir, resume_session.as_deref());
+    // extension, or tam's skill for Claude).
+    let agents = crate::skill::agents_dir(state.lock().await.ledger.path());
+    let prepared = provider::Prepared::new(&provider, &dir, resume_session.as_deref(), &agents);
     if let (SessionChoice::Current, Some(id)) = (&session, &resume_session) {
         if !prepared.session_exists(&dir, id) {
             let hint = if chat {
@@ -1910,8 +1918,16 @@ async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str, from: Option<&st
     }
 }
 
-async fn handle_scrollback(state: &Arc<Mutex<DaemonState>>, id: &str, formatted: bool) -> Response {
+async fn handle_scrollback(
+    state: &Arc<Mutex<DaemonState>>,
+    id: &str,
+    formatted: bool,
+    from: Option<&str>,
+) -> Response {
     let state = state.lock().await;
+    if let Some(message) = from.and_then(|from| state.refuse_reading(from, id)) {
+        return Response::Error { message };
+    }
     match state.pty(id) {
         Some(pty) if formatted => Response::Scrollback {
             data: pty.formatted(),
@@ -2769,6 +2785,7 @@ async fn handle_adopt_worktree(
     info!(task = %task.name, member = %id, dir = %member.dir.display(), "worktree adopted");
     if join.is_some() {
         state.broadcast(Event::TaskUpdated { task: task.clone() });
+        state.note_joined(&task, &[id]);
     } else {
         state.broadcast(Event::TaskCreated { task: task.clone() });
     }
@@ -2913,6 +2930,7 @@ async fn create_members(
     }
     if join {
         state.broadcast(Event::TaskUpdated { task: info.clone() });
+        state.note_joined(&info, &ids);
     } else {
         info!(task = %task, "task created");
         state.broadcast(Event::TaskCreated { task: info.clone() });
@@ -3568,17 +3586,49 @@ impl DaemonState {
 
     /// Remove the directory of a task just dropped (see `brief::retire`);
     /// what to tell the user.
-    fn retire_task_dir(&self, name: &str) -> Option<String> {
+    fn retire_task_dir(&self, name: &str) -> Vec<String> {
         match crate::brief::retire(&self.tasks_root(), name, crate::ledger::now()) {
-            Ok(Some(kept)) => Some(format!(
-                "the brief of task '{name}' is kept at {}",
-                kept.display()
-            )),
-            Ok(None) => None,
-            Err(e) => Some(format!(
+            Ok(kept) => kept
+                .iter()
+                .enumerate()
+                .map(|(i, kept)| {
+                    let which = match i {
+                        0 => format!("the brief of task '{name}'"),
+                        _ => format!("another brief of task '{name}'"),
+                    };
+                    format!("{which} is kept at {}", kept.display())
+                })
+                .collect(),
+            Err(e) => vec![format!(
                 "cannot remove the directory of task '{name}': {e:#}"
-            )),
+            )],
         }
+    }
+
+    /// Move the directories of merged tasks (see `brief::merged`): the notes
+    /// the agents get say where they are. Returns that of each task of `from`,
+    /// `None` when it held nothing or could not be moved (logged).
+    fn merge_task_dirs(
+        &self,
+        into: &TaskInfo,
+        from: &[(TaskInfo, Option<String>)],
+        task: &TaskInfo,
+    ) -> Vec<Option<PathBuf>> {
+        let reference = self.ledger.brief(&task.name);
+        let moved = crate::brief::merged(&self.tasks_root(), into, from, task, reference);
+        let moved = moved.unwrap_or_else(|e| {
+            warn!(task = %task.name, "cannot move the task's directory: {e:#}");
+            Vec::new()
+        });
+        let mut moved = moved.into_iter();
+        from.iter()
+            .map(|(from, _)| {
+                moved.next()?.unwrap_or_else(|e| {
+                    warn!(task = %from.name, into = %task.name, "cannot move its directory: {e:#}");
+                    None
+                })
+            })
+            .collect()
     }
 }
 
@@ -3691,7 +3741,7 @@ impl DaemonState {
     }
 
     /// Keep what changed for the running agents of members that have hooks
-    /// (Claude): `(member, change)`. Returns the members told.
+    /// (Claude, pi): `(member, change)`. Returns the members told.
     fn note_peer_changes(&mut self, changes: Vec<(String, String)>) -> Vec<String> {
         let mut told = Vec::new();
         for (member, change) in changes {
@@ -3710,6 +3760,24 @@ impl DaemonState {
             told.push(member);
         }
         told
+    }
+
+    /// Keep, for the agents of the members `task` had before, that `new`
+    /// ones (by id) joined it.
+    fn note_joined(&mut self, task: &TaskInfo, new: &[String]) {
+        let (joined, before): (Vec<_>, Vec<_>) =
+            task.members.iter().partition(|m| new.contains(&m.id));
+        let changes = before
+            .iter()
+            .map(|m| {
+                let joined: Vec<_> = joined
+                    .iter()
+                    .map(|new| (self.ledger.address(&m.id, task, new), *new))
+                    .collect();
+                (m.id.clone(), crate::peers::joined(&task.name, &joined))
+            })
+            .collect();
+        self.note_peer_changes(changes);
     }
 
     /// What agent `agent_id` is told at this hook of changes to its task:
@@ -3752,13 +3820,14 @@ impl DaemonState {
     }
 }
 
-/// Merge tasks `from` into task `into` (`Request::MergeTasks`): their
-/// members join it, they are gone. Refused while one of them is being
-/// dropped.
+/// Merge tasks `from` into task `into` (`Request::MergeTasks`), named
+/// `name` from then on if given: their members join it, they are gone.
+/// Refused while one of them is being dropped.
 async fn handle_merge_tasks(
     state: &Arc<Mutex<DaemonState>>,
     into: &str,
     from: &[String],
+    name: Option<&str>,
 ) -> Response {
     let error = |why: String| Response::Error {
         message: format!("cannot merge into '{into}': {why}"),
@@ -3789,30 +3858,56 @@ async fn handle_merge_tasks(
         })
         .collect();
     let moved: Vec<String> = origins.iter().map(|(id, _)| id.clone()).collect();
-    let task = match state.ledger.merge_tasks(into, from) {
+    // Read before the merge: `merge_task_dirs` finds the directories by the old
+    // names.
+    let target = state.ledger.task(into).expect("checked above");
+    let sources: Vec<(TaskInfo, Option<String>)> = from
+        .iter()
+        .filter_map(|t| Some((state.ledger.task(t)?, state.ledger.brief(t))))
+        .collect();
+    let task = match state.ledger.merge_tasks(into, from, name) {
         Ok(task) => task,
         Err(e) => return error(format!("{e:#}")),
     };
-    info!(task = %into, from = ?from, "tasks merged");
-    for name in from {
-        state.broadcast(Event::TaskDropped { name: name.clone() });
+    info!(task = %into, from = ?from, name = %task.name, "tasks merged");
+    // To clients a name is the task. The merged one first: they find there the
+    // members of the tasks that go, before those go.
+    if names.contains(&task.name.as_str()) {
+        state.broadcast(Event::TaskUpdated { task: task.clone() });
+    } else {
+        state.broadcast(Event::TaskCreated { task: task.clone() });
     }
-    state.broadcast(Event::TaskUpdated { task: task.clone() });
-    state.agents_moved(&moved);
-    state.ensure_moved_dirs(&[&task]);
+    if task.name == into {
+        state.agents_moved(&moved);
+    } else {
+        let all: Vec<String> = task.members.iter().map(|m| m.id.clone()).collect();
+        state.agents_moved(&all);
+    }
+    for name in names.iter().filter(|name| **name != task.name) {
+        state.broadcast(Event::TaskDropped {
+            name: name.to_string(),
+        });
+    }
+    let dirs = state.merge_task_dirs(&target, &sources, &task);
 
+    let merge = crate::peers::Merge {
+        into,
+        from,
+        name: &task.name,
+    };
     let changes = task
         .members
         .iter()
         .map(|m| {
+            let before = previous.get(&m.id).unwrap_or(&m.id);
+            let now = task.member_label(m);
             let change = match origins.iter().find(|(id, _)| *id == m.id) {
-                Some((_, origin)) => crate::peers::merged_away(
-                    origin,
-                    into,
-                    previous.get(&m.id).unwrap_or(&m.id),
-                    &task.member_label(m),
-                ),
-                None => crate::peers::merged_in(into, from),
+                Some((_, origin)) => {
+                    let kept = from.iter().position(|t| t == origin);
+                    let kept = kept.and_then(|i| dirs.get(i)?.as_deref());
+                    merge.away(origin, before, &now, kept)
+                }
+                None => merge.here(before, &now),
             };
             (m.id.clone(), change)
         })
@@ -3870,12 +3965,13 @@ async fn handle_split_member(
         .task(&task.name)
         .expect("the task keeps its other members");
     info!(task = %task.name, member = %member.id, into = %name, "member split");
-    state.broadcast(Event::TaskUpdated { task: rest.clone() });
+    // As for a merge: where the member is, then where it no longer is.
     state.broadcast(Event::TaskCreated {
         task: created.clone(),
     });
     let moved = vec![member.id.clone()];
     state.agents_moved(&moved);
+    state.broadcast(Event::TaskUpdated { task: rest.clone() });
     state.ensure_moved_dirs(&[&created]);
 
     let mut changes = vec![(
@@ -4761,6 +4857,47 @@ impl DaemonState {
             }
             None => (Place::Dir(dir.clone()), dir, None),
         })
+    }
+}
+
+impl DaemonState {
+    /// Why the agent `from` may not read terminal `id` (`tam output`, #122);
+    /// `None`: it may. It reads shells, never an agent's terminal: those in its
+    /// task's worktrees, or for a chat those on its main checkout. As for `tam
+    /// ask`, who calls is what `$TAM_AGENT_ID` says: an agent that unsets it
+    /// passes for the user.
+    fn refuse_reading(&self, from: &str, id: &str) -> Option<String> {
+        let Some(shell) = self.shells.get(id) else {
+            return Some(match self.agents.contains_key(id) {
+                true => format!("'{id}' is an agent, not a shell"),
+                false => not_found(id),
+            });
+        };
+        let reader = self.sender_member(Some(from));
+        match (reader.and_then(|r| self.ledger.owner(&r)), shell.place()) {
+            (Some(Owner::Member(task, _)), Place::Member(member))
+                if task.members.iter().any(|m| m.id == *member) =>
+            {
+                None
+            }
+            (Some(Owner::Chat(chat)), Place::Checkout(root))
+                if worktree::same_path(root, &chat.dir) =>
+            {
+                None
+            }
+            (Some(Owner::Member(..)), _) => Some(format!(
+                "shell {id} is not in a worktree of your task: an agent reads the shells of its \
+                 own and its peers' worktrees (tam peers lists them)"
+            )),
+            (Some(Owner::Chat(chat)), _) => Some(format!(
+                "shell {id} is not on the main checkout of {}: a chat's agent reads the shells \
+                 open there",
+                chat.repo
+            )),
+            (None, _) => Some(format!(
+                "agent '{from}' is no task member's nor chat's: it reads no shell"
+            )),
+        }
     }
 }
 

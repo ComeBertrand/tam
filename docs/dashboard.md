@@ -63,6 +63,9 @@ Shells (your `$SHELL`, run by the daemon) have rows too, named `Shell #1`, `Shel
 | `N` | Name the selected chat or shell |
 | `d` | Drop: then `y` keeps the branch, `b` deletes it; in a task with several members, `m` drops the focused member only, `M` with its branch. Work that would be lost is shown for a second confirmation. On a `gone` task, `r` recreates the worktree instead |
 | `z` | Snooze the task or chat, or wake it (see [Snoozing](#snoozing)) |
+| `space` | Mark the task, or take its mark off; `esc` takes them all off |
+| `M` | Merge the marked tasks into the selected one (see [Merging and splitting](#merging-and-splitting)) |
+| `S` | Split the member the pane shows off its task |
 | `/` | Filter (see [Filter and prompts](#filter-and-prompts)) |
 | `tab` | Switch between grouped by repository and attention first |
 | `?` | List every key, custom commands included |
@@ -117,6 +120,16 @@ On a chat: `enter` types into it, starting its agent first when none runs (in th
 `z` puts the selected task or chat out of the list for a time. It asks until when: 3 hours, tomorrow, Monday, no end, or a time you type as `tam snooze` takes it (`2d`, `friday 14:00`). It is back earlier when something new happens: [Snoozing](tasks.md#snoozing) says what does.
 
 What is snoozed is one row, the last of the list in either order: how many, and when the next one comes back. With the selection on it the pane lists them, and `enter` (or `→`, or a click) shows them below it, dimmed, the next to come back first; `enter` or `←` folds them away again. They are not in the header's counts, nor in "need you", and `a` does not go to them. Otherwise a snoozed task or chat is one like any other: `enter` types into its agent (a prompt you type wakes it), its shells are below it, and the filter finds it, folded away or not. `z` on it wakes it.
+
+## Merging and splitting
+
+Mark tasks with `space`: a marked one has a `✓` and its row another colour. Then `M` on another task merges the marked ones into it. A dialog lists the tasks that become one and asks for a name, that of the task you pressed `M` on unless you type another; `enter` merges, `esc` changes nothing and keeps the marks. The merged task is then selected.
+
+`S` splits the member the pane shows (`▸`) off a task with several. The dialog has the current task's name to start from, and since that task keeps it, you change it: `enter` on a name another task has says so, and the dialog stays.
+
+A merge or a split made elsewhere (`tam merge`, an agent) does not take you away from the member the pane shows: the selection, and the keyboard if you were typing, go with it to its new task.
+
+Worktrees, branches and running agents stay as they are: [Merging and splitting tasks](tasks.md#merging-and-splitting-tasks) says what changes. Neither works on a task still being set up.
 
 ## Filter and prompts
 

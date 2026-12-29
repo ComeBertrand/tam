@@ -178,6 +178,67 @@ async fn new_task_across_repositories() {
         .collect();
     assert_eq!(roots, [api.clone(), web, docs.clone()]);
 
+    // From an agent of the task, the name may be left out: a program that
+    // runs as api's agent adds a fourth repository. The user must name it,
+    // and so must a chat's agent, which is in no task.
+    let infra = repo(&src.join("infra"));
+    let api_id = task.members[0].id.clone();
+    let script = format!(
+        "'{}' new --join -r infra --no-start > '{}' 2>&1; sleep 3600",
+        env!("CARGO_BIN_EXE_tam"),
+        root.join("joined").display()
+    );
+    let path = std::env::var("PATH").unwrap();
+    let env: std::collections::BTreeMap<String, String> = [
+        ("PATH", path),
+        ("HOME", home.display().to_string()),
+        ("XDG_RUNTIME_DIR", root.join("rt").display().to_string()),
+        ("XDG_DATA_HOME", root.join("data").display().to_string()),
+        ("XDG_CONFIG_HOME", root.join("config").display().to_string()),
+    ]
+    .map(|(key, value)| (key.to_string(), value))
+    .into();
+    let run = Request::RunAgent {
+        member: api_id.clone(),
+        provider: Some("sh".into()),
+        session: tam_proto::SessionChoice::New,
+        args: vec!["-c".into(), script],
+        prompt: None,
+        env: tam_proto::AgentEnv(env),
+        wrapper: vec![],
+        from: None,
+    };
+    let resp = send(&mut stream, &run).await;
+    assert!(matches!(resp, Response::Running { .. }), "{resp:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while tasks(&mut stream).await[0].members.len() < 4 {
+        let said = std::fs::read_to_string(root.join("joined")).unwrap_or_default();
+        assert!(std::time::Instant::now() < deadline, "{said}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let joined = tasks(&mut stream).await[0].members[3].clone();
+    assert_eq!(joined.repo_root.as_deref(), Some(infra.as_path()));
+    assert_eq!((joined.branch.as_str(), joined.by), ("feat", Some(api_id)));
+    let stop = Request::Kill {
+        id: task.members[0].id.clone(),
+        from: None,
+    };
+    send(&mut stream, &stop).await;
+    for caller in [None, Some("c-0123abcd")] {
+        let mut new = tam(&root, &src, &["new", "--join", "-r", "infra", "--no-start"]);
+        if let Some(id) = caller {
+            new.env("TAM_AGENT_ID", id);
+        }
+        let out = output(new).await;
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("--join needs the NAME"), "{stderr}");
+    }
+    let out = output(tam(&root, &src, &["new", "-r", "infra"])).await;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let out = output(tam(&root, &src, &["drop", "feat/infra", "-b"])).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
     // An existing name needs --join; a task name alone is not a member.
     let out = output(tam(
         &root,

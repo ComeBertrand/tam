@@ -10,9 +10,12 @@
 //! The directory is made when it is first needed (an agent starts, the
 //! brief is asked for), so tasks recorded before briefs existed get one
 //! too. A marker holds the task's creation time: a directory an earlier
-//! task of the same name left is moved aside, never inherited. When the
-//! task is dropped, scratch goes with it; a brief its members wrote in is
-//! kept in `tasks/.dropped/`.
+//! task of the same name left is moved aside, never inherited; one without a
+//! marker, made by hand, is the task's. When tasks merge, the directory of each one merged away goes into the merged
+//! task's scratch (`from-<task>`), and the merged task's own follows its new
+//! name. When the task is dropped, scratch goes with it, but the briefs its
+//! members wrote in are kept in `tasks/.dropped/`: its own, and those of the
+//! tasks merged into it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,8 +31,18 @@ const BRIEF_FILE: &str = "brief.md";
 const MARKER: &str = ".task";
 /// Where dropped tasks' briefs (and directories left behind) are kept.
 const DROPPED: &str = ".dropped";
+/// What the directories of tasks merged away are called in the scratch
+/// directory of the task they went into, before their own name.
+const MERGED: &str = "from-";
+/// The file in that directory with the brief's reference, when the task merged
+/// away had one.
+const REFERENCE_FILE: &str = "reference.txt";
 /// First line of the comment the template opens with.
 const TEMPLATE_COMMENT: &str = "<!-- tam:";
+/// What the title of the template opens with, before the task's name.
+const TITLE: &str = "# Brief: ";
+/// The heading of what the members agree on.
+const SHARED: &str = "## Shared";
 
 /// The directory holding the tasks' directories: `tasks/` next to the
 /// ledger.
@@ -68,25 +81,15 @@ pub fn info(root: &Path, name: &str, reference: Option<String>) -> TaskBrief {
 
 /// Make sure `task`'s directory is there: its scratch directory, and the
 /// local brief (a template) while the brief has no reference. Never
-/// overwrites a brief. A directory an earlier task of the same name left
-/// is moved to `.dropped/` first.
+/// overwrites a brief. A directory that is not this task's is moved to
+/// `.dropped/` first.
 pub fn ensure(root: &Path, task: &TaskInfo, reference: Option<String>) -> Result<TaskBrief> {
     let brief = info(root, &task.name, reference);
     let dir = &brief.dir;
     let marker = dir.join(MARKER);
     let created = task.created_at.to_string();
-    if dir.exists() {
-        match fs::read_to_string(&marker) {
-            Ok(found) if found.trim() == created => {}
-            // Made by hand before the task first needed it: the task's.
-            Err(_) => write(&marker, &created)?,
-            Ok(_) => {
-                let aside = free_path(&root.join(DROPPED), &dir_name(dir), "")?;
-                fs::rename(dir, &aside).with_context(|| {
-                    format!("cannot move {} to {}", dir.display(), aside.display())
-                })?;
-            }
-        }
+    if dir.exists() && !belongs(dir, task)? {
+        set_aside(root, dir)?;
     }
     fs::create_dir_all(brief.scratch())
         .with_context(|| format!("cannot create {}", brief.scratch().display()))?;
@@ -101,15 +104,134 @@ pub fn ensure(root: &Path, task: &TaskInfo, reference: Option<String>) -> Result
     Ok(brief)
 }
 
+/// Whether `dir` is the directory of `task`, not one left by an earlier
+/// task of that name. Without a marker, it was made by hand before the task
+/// first needed it: the task's.
+fn belongs(dir: &Path, task: &TaskInfo) -> Result<bool> {
+    let marker = dir.join(MARKER);
+    match fs::read_to_string(&marker) {
+        Ok(at) => Ok(at.trim() == task.created_at.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", marker.display())),
+    }
+}
+
+/// Move a directory no task has to `.dropped/`.
+fn set_aside(root: &Path, dir: &Path) -> Result<()> {
+    let aside = free_path(&root.join(DROPPED), &dir_name(dir), "")?;
+    rename(dir, &aside)
+}
+
+/// Move the directories after tasks `from` were merged into `into`. `task` is
+/// the merged task, under the name it has now (perhaps one of `from`'s). The
+/// directory of `into` takes that name; what those of `from` held goes into
+/// its scratch, with the reference each had for a brief. Returns, per task of
+/// `from`, where that is (`None`: it held nothing), or why it could not be
+/// moved: it stays where it was, or in `.dropped/` when the merged task has
+/// its name.
+///
+/// Running agents get no access to the new paths: they keep the directories
+/// their start gave them.
+pub fn merged(
+    root: &Path,
+    into: &TaskInfo,
+    from: &[(TaskInfo, Option<String>)],
+    task: &TaskInfo,
+    reference: Option<String>,
+) -> Result<Vec<Result<Option<PathBuf>>>> {
+    ensure(root, into, reference.clone())?;
+    let old = task_dir(root, &into.name);
+    let dir = task_dir(root, &task.name);
+    let kept: Vec<Result<Option<PathBuf>>> = from
+        .iter()
+        .map(|(from, reference)| {
+            let name = absorb(root, &old, from, reference.as_deref())?;
+            Ok(name.map(|name| dir.join("scratch").join(name)))
+        })
+        .collect();
+    if dir != old {
+        // One directory under two names on a disk that ignores case.
+        let same = dir.canonicalize().ok() == old.canonicalize().ok();
+        if dir.exists() && !same {
+            set_aside(root, &dir)?;
+        }
+        rename(&old, &dir)?;
+    }
+    let brief = ensure(root, task, reference)?;
+    // A brief nobody wrote in is written again, with a heading for each member
+    // there is now.
+    if let Some(file) = brief.file() {
+        if fs::read_to_string(&file).is_ok_and(|c| !is_written(&c)) {
+            write(&file, &template(task))?;
+        }
+    }
+    Ok(kept)
+}
+
+/// Move the directory of task `from` into the scratch directory of `into`
+/// (a directory), with the reference that task had. Returns the name it has
+/// there; `None` when there was nothing in it to keep: it is removed.
+fn absorb(
+    root: &Path,
+    into: &Path,
+    from: &TaskInfo,
+    reference: Option<&str>,
+) -> Result<Option<String>> {
+    let dir = task_dir(root, &from.name);
+    let mine = dir.exists() && belongs(&dir, from)?;
+    let blank = !mine || is_blank(&dir);
+    let to = match blank && reference.is_none() {
+        true => None,
+        false => {
+            let stem = format!("{MERGED}{}", dir_name(&dir));
+            let to = free_path(&into.join("scratch"), &stem, "")?;
+            if blank {
+                fs::create_dir(&to).with_context(|| format!("cannot create {}", to.display()))?;
+            } else {
+                rename(&dir, &to)?;
+                let _ = fs::remove_file(to.join(MARKER));
+            }
+            if let Some(reference) = reference {
+                write(&to.join(REFERENCE_FILE), &format!("{reference}\n"))?;
+            }
+            Some(dir_name(&to))
+        }
+    };
+    if mine && blank {
+        fs::remove_dir_all(&dir).with_context(|| format!("cannot remove {}", dir.display()))?;
+    }
+    Ok(to)
+}
+
+/// Whether a task's directory holds only what tam put there: a brief nobody
+/// wrote in and an empty scratch directory. What cannot be read is not.
+fn is_blank(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        match entry.file_name().to_str() {
+            Some(MARKER) => true,
+            Some(BRIEF_FILE) => fs::read_to_string(path).is_ok_and(|c| !is_written(&c)),
+            Some("scratch") => fs::read_dir(path).is_ok_and(|mut e| e.next().is_none()),
+            _ => false,
+        }
+    })
+}
+
 /// The local brief as tam writes it: a heading per member, under which it
 /// writes, and one for what the members agree on.
 pub fn template(task: &TaskInfo) -> String {
     let mut out = format!(
-        "# Brief: {name}\n\n\
+        "{TITLE}{name}\n\n\
          {TEMPLATE_COMMENT} what the members of task {name} work from. Each member writes under\n\
          its own heading; what the members agree on (an API shape, a name) goes under\n\
          Shared. Transient notes go in scratch/, next to this file. -->\n\n\
-         ## Shared\n",
+         {SHARED}\n",
         name = task.name
     );
     for member in &task.members {
@@ -125,7 +247,7 @@ pub fn heading(name: &str, id: &str) -> String {
 }
 
 /// Whether a local brief holds more than tam's template: a line that is
-/// neither blank, nor a heading, nor the template's comment.
+/// neither blank, nor one of the template's headings, nor its comment.
 pub fn is_written(content: &str) -> bool {
     let mut in_comment = false;
     for line in content.lines().map(str::trim) {
@@ -133,37 +255,53 @@ pub fn is_written(content: &str) -> bool {
             in_comment = !line.ends_with("-->");
             continue;
         }
-        if !line.is_empty() && !line.starts_with('#') {
+        let member = line.starts_with("## ") && line.contains(" (m-") && line.ends_with(')');
+        if !line.is_empty() && !line.starts_with(TITLE) && line != SHARED && !member {
             return true;
         }
     }
     false
 }
 
-/// Remove the directory of a dropped task: scratch goes; the local brief
-/// is kept in `.dropped/` if its members wrote in it. Returns where.
-pub fn retire(root: &Path, name: &str, dropped_at: u64) -> Result<Option<PathBuf>> {
+/// Remove the directory of a dropped task: scratch goes; the local briefs
+/// its members wrote in are kept in `.dropped/`, its own and those of the
+/// tasks merged into it. Returns where.
+pub fn retire(root: &Path, name: &str, dropped_at: u64) -> Result<Vec<PathBuf>> {
     let dir = task_dir(root, name);
     if !dir.exists() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let file = dir.join(BRIEF_FILE);
-    let written = fs::read_to_string(&file).is_ok_and(|c| is_written(&c));
-    let kept = if written {
-        let stamp = date(dropped_at);
-        let kept = free_path(
-            &root.join(DROPPED),
-            &format!("{}-{stamp}", dir_name(&dir)),
-            ".md",
-        )?;
-        fs::rename(&file, &kept)
-            .with_context(|| format!("cannot move {} to {}", file.display(), kept.display()))?;
-        Some(kept)
-    } else {
-        None
-    };
+    let stamp = date(dropped_at);
+    let mut kept = Vec::new();
+    for (stem, file) in written_briefs(&dir, &dir_name(&dir)) {
+        let to = free_path(&root.join(DROPPED), &format!("{stem}-{stamp}"), ".md")?;
+        rename(&file, &to)?;
+        kept.push(to);
+    }
     fs::remove_dir_all(&dir).with_context(|| format!("cannot remove {}", dir.display()))?;
     Ok(kept)
+}
+
+/// The briefs written in below a task's directory, each with the name to
+/// keep it under: the task's, `<stem>`, then `<stem>-from-<task>` for each
+/// task merged into it, and for those merged into that one before.
+fn written_briefs(dir: &Path, stem: &str) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let file = dir.join(BRIEF_FILE);
+    if fs::read_to_string(&file).is_ok_and(|c| is_written(&c)) {
+        found.push((stem.to_string(), file));
+    }
+    let mut merged: Vec<PathBuf> = fs::read_dir(dir.join("scratch"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| dir_name(path).starts_with(MERGED) && path.is_dir() && !path.is_symlink())
+        .collect();
+    merged.sort();
+    for dir in merged {
+        found.extend(written_briefs(&dir, &format!("{stem}-{}", dir_name(&dir))));
+    }
+    found
 }
 
 /// What the agent of member `id` may reach outside its worktree: the task's
@@ -186,6 +324,11 @@ fn dir_name(dir: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
+}
+
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to)
+        .with_context(|| format!("cannot move {} to {}", from.display(), to.display()))
 }
 
 fn write(path: &Path, content: &str) -> Result<()> {
@@ -272,6 +415,10 @@ mod tests {
         assert!(!is_written(&format!("{template}\n## docs (m-3)\n\n")));
         assert!(is_written(&format!("{template}POST /items -> 201\n")));
         assert!(is_written("no heading at all"));
+        // Headings of the members' own say something.
+        assert!(is_written(&format!(
+            "{template}### POST /items returns 201\n"
+        )));
         assert!(!is_written(""));
     }
 
@@ -324,7 +471,7 @@ mod tests {
 
         let feat = task("feat", 1);
         ensure(&root, &feat, None).unwrap();
-        assert_eq!(retire(&root, "feat", at).unwrap(), None);
+        assert!(retire(&root, "feat", at).unwrap().is_empty());
         assert!(!task_dir(&root, "feat").exists());
         assert!(!root.join(DROPPED).exists());
 
@@ -342,7 +489,132 @@ mod tests {
         );
         assert!(dropped.join("feat-2026-11-17-2.md").is_file());
         // A task that never had a directory.
-        assert_eq!(retire(&root, "never", at).unwrap(), None);
+        assert!(retire(&root, "never", at).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_brief_written_before_the_task_needs_its_directory_is_the_task_s() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("tasks");
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        let by_hand = |name: &str| {
+            let dir = task_dir(&root, name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(BRIEF_FILE), format!("{name}: by hand\n")).unwrap();
+        };
+        let (feat, ui) = (task("feat", 1), task("ui", 2));
+        by_hand("feat");
+        let brief = ensure(&root, &feat, None).unwrap();
+        assert_eq!(read(brief.file().unwrap()), "feat: by hand\n");
+        // Merged before it needed it: as any other.
+        by_hand("ui");
+        let kept = merged(&root, &feat, &[(ui, None)], &feat, None).unwrap();
+        let from_ui = root.join("feat/scratch/from-ui");
+        assert_eq!(kept[0].as_ref().unwrap().as_ref(), Some(&from_ui));
+        assert_eq!(read(from_ui.join(BRIEF_FILE)), "ui: by hand\n");
+        assert_eq!(read(brief.file().unwrap()), "feat: by hand\n");
+        assert!(!root.join(DROPPED).exists());
+
+        // One whose owner cannot be told stays where it is.
+        let ops = task("ops", 3);
+        fs::create_dir_all(root.join("ops").join(MARKER)).unwrap();
+        assert!(ensure(&root, &ops, None).is_err());
+        assert!(root.join("ops").exists());
+    }
+
+    #[test]
+    fn a_merge_keeps_what_each_task_wrote() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("tasks");
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        let (feat, ui, docs, ops) = (
+            task("feat", 1),
+            task("ui", 2),
+            task("docs", 3),
+            task("ops", 4),
+        );
+        // ui wrote a brief and a note, docs had a reference, ops nothing.
+        let brief = ensure(&root, &ui, None).unwrap();
+        fs::write(brief.file().unwrap(), "POST /items\n").unwrap();
+        fs::write(brief.scratch().join("notes"), "x").unwrap();
+        ensure(&root, &docs, Some("CS-1".into())).unwrap();
+        ensure(&root, &ops, None).unwrap();
+        let from = [
+            (ui, None),
+            (docs, Some("CS-1".to_string())),
+            (ops.clone(), None),
+        ];
+        let kept = merged(&root, &feat, &from, &feat, None).unwrap();
+        let kept: Vec<Option<PathBuf>> = kept.into_iter().map(Result::unwrap).collect();
+        let scratch = root.join("feat/scratch");
+        assert_eq!(
+            kept,
+            [
+                Some(scratch.join("from-ui")),
+                Some(scratch.join("from-docs")),
+                None
+            ]
+        );
+        assert_eq!(read(scratch.join("from-ui/brief.md")), "POST /items\n");
+        assert_eq!(read(scratch.join("from-ui/scratch/notes")), "x");
+        assert_eq!(read(scratch.join("from-docs/reference.txt")), "CS-1\n");
+        for gone in ["ui", "docs", "ops"] {
+            assert!(!root.join(gone).exists(), "{gone}");
+        }
+        assert_eq!(read(root.join("feat/brief.md")), template(&feat));
+
+        // Then feat is merged into ops, and the result is named feat while
+        // feat's directory is still there: every brief written in is kept, and
+        // again at the drop.
+        let brief = ensure(&root, &ops, None).unwrap();
+        fs::write(brief.file().unwrap(), "runbook\n").unwrap();
+        let named = TaskInfo {
+            name: "feat".into(),
+            ..ops.clone()
+        };
+        let kept = merged(&root, &ops, &[(feat, None)], &named, None).unwrap();
+        let from_feat = root.join("feat/scratch/from-feat");
+        assert_eq!(kept[0].as_ref().unwrap().as_ref(), Some(&from_feat));
+        assert!(!root.join("ops").exists());
+        assert_eq!(read(root.join("feat/brief.md")), "runbook\n");
+        assert_eq!(
+            read(from_feat.join("scratch/from-ui/brief.md")),
+            "POST /items\n"
+        );
+        ensure(&root, &named, None).unwrap();
+        assert_eq!(read(root.join("feat/brief.md")), "runbook\n");
+        let kept = retire(&root, "feat", 0).unwrap();
+        let dropped = root.join(DROPPED);
+        assert_eq!(
+            kept,
+            [
+                dropped.join("feat-1970-01-01.md"),
+                dropped.join("feat-from-feat-from-ui-1970-01-01.md")
+            ]
+        );
+        assert_eq!(read(kept[1].clone()), "POST /items\n");
+        assert!(!root.join("feat").exists());
+    }
+
+    #[test]
+    fn a_new_name_takes_the_directory_along() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("tasks");
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        let (feat, ui) = (task("feat", 1), task("ui", 2));
+        let brief = ensure(&root, &feat, None).unwrap();
+        fs::write(brief.scratch().join("notes"), "x").unwrap();
+        // One no task has is in the way: moved aside.
+        fs::create_dir_all(root.join("all")).unwrap();
+        fs::write(root.join("all/brief.md"), "stale\n").unwrap();
+        let all = task("all", 1);
+        let kept = merged(&root, &feat, &[(ui, None)], &all, None).unwrap();
+        assert!(kept[0].as_ref().unwrap().is_none());
+        assert!(!root.join("feat").exists());
+        assert_eq!(read(root.join("all/scratch/notes")), "x");
+        // Nobody wrote in the brief: it names the task as it is.
+        assert_eq!(read(root.join("all/brief.md")), template(&all));
+        assert_eq!(read(root.join(".dropped/all/brief.md")), "stale\n");
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod fuzzy;
 mod input;
 pub(crate) mod keys;
 mod log;
+mod moves;
 mod peek;
 mod seen;
 mod snooze;
@@ -112,6 +113,11 @@ enum Action {
     Wake {
         target: String,
         label: String,
+    },
+    /// Merge tasks, or split a member off its task: `name` is what it makes.
+    Move {
+        what: moves::Move,
+        name: String,
     },
     /// Name a shell (`None`: its number again).
     RenameShell {
@@ -652,6 +658,10 @@ async fn run_loop(
                     Action::Wake { target, label } => {
                         wake_entry(client, app, &target, &label).await;
                     }
+                    Action::Move { what, name } => {
+                        moves::run(client, app, &what, &name).await;
+                        screen_moved = true;
+                    }
                     Action::StopAgent { id, label } => {
                         stop_agent(client, app, &id, &label).await?;
                         screen_moved = true;
@@ -831,8 +841,9 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
     }
     // Outside the pane the leave key is esc: it closes what is open (a
     // dialog, a prompt, the help), and in the list, where it is pressed to
-    // be sure to be there, does nothing. Never what its letter does: ctrl-x
-    // is no stop, ctrl-y no drop's yes, in a prompt no editing key.
+    // be sure to be there, only takes the marks off. Never what its letter
+    // does: ctrl-x is no stop, ctrl-y no drop's yes, in a prompt no editing
+    // key.
     let key = match app.mode {
         Mode::Terminal { .. } | Mode::Scroll { .. } | Mode::Editor { .. } => key,
         _ if app.leave.matches(key) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -856,6 +867,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         Mode::PickProject(..) => handle_picker_key(key, app, config),
         Mode::PickSession(_) => handle_session_key(key, app),
         Mode::Snooze(_) => handle_snooze_key(key, app),
+        Mode::Move(_) => moves::handle_key(key, app),
         Mode::Answer(_) => handle_answer_key(key, app),
         Mode::Terminal { .. } => handle_terminal_key(key, app),
         Mode::Scroll { .. } => handle_scroll_key(key, app),
@@ -878,6 +890,7 @@ fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
             Mode::PickProject(..)
                 | Mode::PickSession(_)
                 | Mode::Snooze(_)
+                | Mode::Move(_)
                 | Mode::NewTaskEnterName { .. }
                 | Mode::SpawnEnterPath(..)
                 | Mode::RenameChat { .. }
@@ -990,6 +1003,22 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             Action::None
         }
         (KeyCode::Char('z'), _) => snooze_or_wake(app),
+        (KeyCode::Char(' '), _) => {
+            moves::mark(app);
+            Action::None
+        }
+        (KeyCode::Char('M'), _) => {
+            moves::ask_merge(app);
+            Action::None
+        }
+        (KeyCode::Char('S'), _) => {
+            moves::ask_split(app);
+            Action::None
+        }
+        (KeyCode::Esc, _) => {
+            app.marked.clear();
+            Action::None
+        }
         // The agent's (or shell's) terminal on the whole screen; a chat's
         // agent started first. (shift-enter where the terminal tells it
         // from enter: see `keyboard_protocol`.)
@@ -1651,6 +1680,7 @@ async fn open_editor(
     let request = tam_proto::Request::Scrollback {
         id: agent.to_string(),
         formatted: app.scroll_mode == ScrollMode::Nvim,
+        from: None,
     };
     let text = match client.send(request).await {
         Ok(tam_proto::Response::Scrollback { data, formatted }) => {
@@ -3043,7 +3073,7 @@ fn apply_event(app: &mut App, event: tam_proto::Event) {
             app.update_context(&id, context_percent);
         }
         tam_proto::Event::TaskCreated { task } => {
-            app.upsert_task(Task::from_info(task, &[]));
+            app.upsert_task(task);
         }
         tam_proto::Event::TaskUpdated { task } => {
             app.update_task_info(task);
@@ -5868,6 +5898,7 @@ mod tests {
             viewers: 0,
             command: None,
             cwd: None,
+            last_output_at: 0,
         }
     }
 

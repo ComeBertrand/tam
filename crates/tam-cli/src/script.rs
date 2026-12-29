@@ -194,6 +194,8 @@ pub async fn start_detached(
         .map(|m| schema::Started::new(task, m))
         .collect();
     let mut failure = None;
+    let mut held = false;
+    let prompted = start.as_ref().is_some_and(|s| s.prompt.is_some());
     if let Some(start) = start {
         for (member, entry) in members.iter().zip(started.iter_mut()) {
             let run = client
@@ -205,12 +207,13 @@ pub async fn start_detached(
                 )
                 .await;
             match run {
-                Ok((_, resumed)) => {
+                Ok(running) => {
                     // The agent the daemon picked is that of the run it
                     // just recorded.
                     let (_, _, runs) = client.resolve_member(Some(&member.id), None).await?;
                     entry.agent = runs.last().map(|r| r.provider.clone());
-                    entry.resumed_session = resumed;
+                    entry.resumed_session = running.resumed;
+                    held |= running.held;
                 }
                 Err(e) => {
                     failure = Some(e);
@@ -240,6 +243,26 @@ pub async fn start_detached(
                 "Started {agent} in '{}' ({session}). Attach with: tam attach {}",
                 entry.label, entry.label
             );
+        }
+        // To the agent that runs this, when it started them: tam tells it how
+        // they go, so it need not wait, unless the loop guard holds that back.
+        let ours = |m: &MemberInfo| m.by.is_some() && m.by == crate::client::caller();
+        let running = started.iter().filter(|entry| entry.agent.is_some());
+        let waits: Vec<String> = running.map(|e| format!("tam wait {}", e.label)).collect();
+        if prompted && !waits.is_empty() && members.iter().any(ours) {
+            if held {
+                println!(
+                    "tam tells you how this goes only once your user prompts you: agents have \
+                     started and answered one another too many times in a row. Until then: {}",
+                    waits.join(", ")
+                );
+            } else {
+                println!(
+                    "tam tells you when a turn there ends or fails, or its user is asked \
+                     something, in a message that wakes you: end your turn rather than wait for \
+                     it."
+                );
+            }
         }
     }
     finish(failure, json)
@@ -387,6 +410,9 @@ pub async fn wait(
             println!("{}", state_line(o));
         }
     }
+    if json {
+        client.outcomes_seen(&outcomes).await;
+    }
     finish(error, json)
 }
 
@@ -430,6 +456,7 @@ pub async fn result(name: Option<String>, json: bool) -> Result<()> {
             }
         }
     }
+    client.outcomes_seen(&outcomes).await;
     finish(error, json)
 }
 

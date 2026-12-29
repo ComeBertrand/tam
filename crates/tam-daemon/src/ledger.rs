@@ -41,8 +41,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tam_proto::{
-    AgentResponse, ChatInfo, Event, MemberHealth, MemberInfo, MessageInfo, NewMember, RunInfo,
-    Snooze, TaskInfo,
+    AgentResponse, ChatInfo, Event, MemberHealth, MemberInfo, MessageInfo, NewMember, ReportKind,
+    RunInfo, Snooze, TaskInfo,
 };
 
 /// A single event recorded in the ledger.
@@ -117,7 +117,8 @@ pub enum LedgerEvent {
     /// A message to a member's agent. Kept with the recipient member.
     MessageSent {
         id: String,
-        /// Sending member; absent when the user sent it.
+        /// Sending member, or the one a report is about; absent when the user
+        /// sent it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         /// Recipient member.
@@ -128,12 +129,23 @@ pub enum LedgerEvent {
         /// The message this one answers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
+        /// Set on a report: tam wrote it, not the agent of `from`, to tell the
+        /// agent that started that member how it goes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<ReportKind>,
         timestamp: u64,
     },
     /// The recipient's agent got the message.
     MessageDelivered {
         id: String,
         /// Recipient member.
+        to: String,
+        timestamp: u64,
+    },
+    /// A report its recipient's agent did not get was taken back. The
+    /// message is forgotten.
+    MessageWithdrawn {
+        id: String,
         to: String,
         timestamp: u64,
     },
@@ -369,6 +381,7 @@ struct MessageRecord {
     reply_to: Option<String>,
     sent_at: u64,
     delivered_at: Option<u64>,
+    report: Option<ReportKind>,
     /// Order of its `MessageSent` event.
     seq: usize,
 }
@@ -944,6 +957,31 @@ impl Ledger {
         hop: u32,
         reply_to: Option<&str>,
     ) -> Result<MessageInfo> {
+        self.record_message(from, to, text, hop, reply_to, None)
+    }
+
+    /// Record a report about member `from`, which may be gone, to the member
+    /// (or chat) `to` that started it.
+    pub fn send_report(
+        &mut self,
+        from: &str,
+        to: &str,
+        text: &str,
+        hop: u32,
+        report: ReportKind,
+    ) -> Result<MessageInfo> {
+        self.record_message(Some(from), to, text, hop, None, Some(report))
+    }
+
+    fn record_message(
+        &mut self,
+        from: Option<&str>,
+        to: &str,
+        text: &str,
+        hop: u32,
+        reply_to: Option<&str>,
+        report: Option<ReportKind>,
+    ) -> Result<MessageInfo> {
         self.require_owner(to)?;
         let id = new_message_id(|id| self.message_record(id).is_some());
         self.append(LedgerEvent::MessageSent {
@@ -953,9 +991,39 @@ impl Ledger {
             text: text.into(),
             hop,
             reply_to: reply_to.map(str::to_string),
+            report,
             timestamp: now(),
         })?;
         Ok(self.message(&id).expect("message just recorded"))
+    }
+
+    /// Take back a message its recipient's agent did not get. Returns
+    /// whether there was one.
+    pub fn withdraw_message(&mut self, id: &str) -> Result<bool> {
+        let to = match self.message_record(id) {
+            Some((to, record)) if record.delivered_at.is_none() => to.to_string(),
+            _ => return Ok(false),
+        };
+        self.append(LedgerEvent::MessageWithdrawn {
+            id: id.into(),
+            to,
+            timestamp: now(),
+        })?;
+        Ok(true)
+    }
+
+    /// Whether member `member` still owes a result to the member (or chat)
+    /// `starter` that started it: no report of a turn it finished went out
+    /// since `starter` last wrote to it, or at all.
+    pub fn owes_result(&self, member: &str, starter: &str) -> bool {
+        let last = |to: &str, from: &str, report: Option<ReportKind>| {
+            let mut messages = self.state.history(to)?.messages.iter().rev();
+            messages
+                .find(|m| m.from.as_deref() == Some(from) && m.report == report)
+                .map(|m| m.seq)
+        };
+        let result = last(starter, member, Some(ReportKind::Finished));
+        result.is_none() || result < last(member, starter, None)
     }
 
     /// Record that a message reached its recipient's agent. Returns the
@@ -1029,6 +1097,8 @@ impl Ledger {
             .unwrap_or_default();
         sent.iter()
             .rev()
+            // What tam reports of an agent is no message of that agent's.
+            .filter(|m| m.report.is_none())
             .filter(|m| m.from.as_deref() == Some(from) && m.sent_at >= since)
             .find(|m| {
                 !answers
@@ -1062,6 +1132,7 @@ impl Ledger {
             reply_to: m.reply_to.clone(),
             sent_at: m.sent_at,
             delivered_at: m.delivered_at,
+            report: m.report,
         }
     }
 }
@@ -1194,6 +1265,7 @@ impl State {
                 text,
                 hop,
                 reply_to,
+                report,
                 timestamp,
             } => {
                 let Some(record) = self.history_mut(to) else {
@@ -1210,6 +1282,7 @@ impl State {
                     reply_to: reply_to.clone(),
                     sent_at: *timestamp,
                     delivered_at: None,
+                    report: *report,
                     seq,
                 });
                 record.events.push((seq, event));
@@ -1226,6 +1299,16 @@ impl State {
                 }
                 message.delivered_at = Some(*timestamp);
                 record.events.push((seq, event));
+            }
+            LedgerEvent::MessageWithdrawn { id, to, .. } => {
+                // Kept nowhere: compaction drops it with the message.
+                let Some(record) = self.history_mut(to) else {
+                    return;
+                };
+                record.messages.retain(|m| m.id != *id);
+                record.events.retain(
+                    |(_, e)| !matches!(e, LedgerEvent::MessageSent { id: sent, .. } if sent == id),
+                );
             }
             LedgerEvent::MemberDropped { member, .. } => {
                 // Kept nowhere: compaction drops the member's events with it.
@@ -1669,7 +1752,17 @@ impl Ledger {
     /// The member or chat whose agent started member `id`, while it is
     /// still there.
     pub fn starter(&self, id: &str) -> Option<Owner> {
-        self.owner(self.state.members.get(id)?.by.as_deref()?)
+        self.owner(self.starter_id(id)?)
+    }
+
+    pub fn starter_id(&self, id: &str) -> Option<&str> {
+        let by = self.state.members.get(id)?.by.as_deref()?;
+        self.knows(by).then_some(by)
+    }
+
+    /// Whether `id` is a member's or a chat's.
+    pub fn knows(&self, id: &str) -> bool {
+        self.state.history(id).is_some()
     }
 
     /// The members that the agent of member (or chat) `id` started and that
@@ -3691,6 +3784,51 @@ mod tests {
             .unwrap();
         assert_eq!(answer.reply_to.as_deref(), Some(question.id.as_str()));
         assert_eq!(ledger.unanswered_message(&a, &b, 0), None);
+    }
+
+    #[test]
+    fn a_report_can_be_taken_back_until_delivered() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let mut ledger = open(&tmp);
+        let a = create(&mut ledger, "a", "/w/a");
+        let b = create(&mut ledger, "b", "/w/b");
+        let finished = ReportKind::Finished;
+        assert!(ledger.owes_result(&b, &a), "it never gave one");
+        let first = ledger.send_report(&b, &a, "one", 1, finished).unwrap();
+        assert_eq!((first.report, first.reply_to), (Some(finished), None));
+        assert!(!ledger.owes_result(&b, &a));
+        // tam wrote it: nothing the other one could answer.
+        assert_eq!(ledger.unanswered_message(&b, &a, 0), None);
+
+        assert!(ledger.withdraw_message(&first.id).unwrap());
+        assert!(!ledger.withdraw_message(&first.id).unwrap(), "once");
+        assert!(ledger.message(&first.id).is_none());
+        assert!(ledger.owes_result(&b, &a), "it did not get there");
+        let second = ledger.send_report(&b, &a, "two", 1, finished).unwrap();
+        ledger.message_delivered(&second.id).unwrap();
+        assert!(!ledger.withdraw_message(&second.id).unwrap(), "it was read");
+
+        // Other reports are no result; what it is asked next wants another.
+        for kind in [ReportKind::Failed, ReportKind::Question] {
+            ledger.send_report(&b, &a, "x", 1, kind).unwrap();
+        }
+        assert!(!ledger.owes_result(&b, &a));
+        ledger
+            .send_message(None, &b, "the user's", 0, None)
+            .unwrap();
+        assert!(!ledger.owes_result(&b, &a));
+        ledger.send_message(Some(&a), &b, "more", 1, None).unwrap();
+        assert!(ledger.owes_result(&b, &a));
+        drop(ledger);
+
+        // The one taken back leaves the file at the next start.
+        let (ledger, report) = Ledger::open(&path).unwrap();
+        assert_eq!(report.compacted, 2);
+        assert!(ledger.owes_result(&b, &a));
+        assert_eq!(ledger.message(&second.id).unwrap().report, Some(finished));
+        assert_eq!(ledger.pending_messages(&a).len(), 2);
+        assert!(!event_types(&path).iter().any(|t| t == "message_withdrawn"));
     }
 
     #[test]

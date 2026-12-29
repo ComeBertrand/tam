@@ -44,4 +44,4 @@ Set the number of days with `autoclean` in the `[chat]` section of the [configur
 
 ## From inside a chat
 
-From inside a chat, its agent uses `tam` as any shell does: `tam new` starts a task from it, `tam msg` reaches a task's member, and the reply comes back to the chat. When its session starts (again on resume, `/clear` and compaction), the agent is told that it is a chat, on which repository, and that the tasks it starts [know it](collaboration.md#who-started-a-task) and answer it with a message that wakes it, so that it need not poll them; then the tasks it started that are still there.
+From inside a chat, its agent uses `tam` as any shell does: `tam new` starts a task from it, `tam msg` reaches a task's member, and the reply comes back to the chat. When its session starts (again on resume, `/clear` and compaction), the agent is told that it is a chat, on which repository, and that the tasks it starts [know it](collaboration.md#who-started-a-task) and that tam wakes it with [what comes of them](collaboration.md#what-the-starter-is-told), so that it need not poll them; then the tasks it started that are still there.

@@ -41,6 +41,7 @@ async fn drop_it(sock: &Path, name: &str, force: bool) -> Response {
         name: name.into(),
         force,
         delete_branch: false,
+        from: None,
     };
     request(sock, &drop).await
 }

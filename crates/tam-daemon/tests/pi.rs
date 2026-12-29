@@ -188,10 +188,11 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
             prompt: Some("-fix the thing".into()),
             env: env.clone(),
             wrapper: vec![],
+            from: None,
         })
         .await
     {
-        Response::Running { id, resumed } => {
+        Response::Running { id, resumed, .. } => {
             assert_eq!(id, member);
             assert_eq!(resumed, None);
         }
@@ -408,6 +409,10 @@ async fn a_pi_agent_loads_the_extension_tam_writes_and_reports_through_it() {
         other => panic!("expected Messages, got {other:?}"),
     }
 
-    cmd.request(&Request::Kill { id: member }).await;
+    cmd.request(&Request::Kill {
+        id: member,
+        from: None,
+    })
+    .await;
     cmd.request(&Request::Shutdown).await;
 }

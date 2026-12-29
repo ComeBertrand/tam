@@ -2336,6 +2336,7 @@ mod tests {
             reply_to: None,
             sent_at: crate::task::now() - ago,
             delivered_at: Some(crate::task::now() - ago),
+            report: None,
         }
     }
 
@@ -2731,11 +2732,16 @@ mod tests {
                 ended_at: Some(crate::task::now() - 3700),
                 exit_code: Some(1),
             }],
-            messages: vec![{
-                let mut m = message("msg-1", None, "m-1", "rebase on main", 60);
-                m.delivered_at = None;
-                m
-            }],
+            messages: vec![
+                MessageInfo {
+                    delivered_at: None,
+                    ..message("msg-1", None, "m-1", "rebase on main", 60)
+                },
+                MessageInfo {
+                    report: Some(tam_proto::ReportKind::Finished),
+                    ..message("msg-2", Some("m-1"), "m-9", "'feat' finished", 30)
+                },
+            ],
             stale: false,
         });
         let s = screen(&mut app, 100, 30);
@@ -2744,6 +2750,8 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("1m ← user: (queued) rebase on main"), "{s}");
+        let told = "30s → feat/m-9: (report) 'feat' finished";
+        assert!(s.contains(told), "{s}");
         // No screen to show.
         assert!(!s.contains("no agent running"), "{s}");
         assert!(s.contains("enter:run"), "{s}");

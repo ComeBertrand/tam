@@ -28,6 +28,7 @@ fn wait_for(member: &str) -> Request {
         members: vec![member.into()],
         until: Vec::new(),
         timeout_secs: None,
+        from: None,
     }
 }
 

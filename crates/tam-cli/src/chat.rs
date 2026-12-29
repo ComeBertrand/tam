@@ -143,8 +143,8 @@ pub async fn start(new: NewChat) -> Result<()> {
             .await
     }
     .await;
-    let (id, resumed) = match started {
-        Ok(started) => started,
+    let running = match started {
+        Ok(running) => running,
         Err(e) => {
             let closed = match client.close_chat(&chat.id).await {
                 Ok(_) => "the chat is closed again".to_string(),
@@ -164,9 +164,9 @@ pub async fn start(new: NewChat) -> Result<()> {
             crate::shorten_home(&chat.dir.display().to_string())
         );
         let client = Client::connect().await?;
-        return client.attach(&id, &chat.label()).await;
+        return client.attach(&running.id, &chat.label()).await;
     }
-    report_started(&mut client, &chat, resumed, new.json).await
+    report_started(&mut client, &chat, running.resumed, new.json).await
 }
 
 /// The main checkout of the repository `repo` names (as `tam new -r` takes
@@ -185,12 +185,12 @@ fn repository(repo: Option<&str>) -> Result<PathBuf> {
 
 /// `tam run CHAT`, attaching: start the chat's agent in its session.
 pub async fn run_and_attach(client: &mut Client, chat: &ChatInfo, start: Start) -> Result<()> {
-    let (id, _) = client
+    let running = client
         .run_chat_agent(chat, start.session, start.prompt, start.args)
         .await
         .map_err(|e| cannot_resume(chat, e))?;
     let client = Client::connect().await?;
-    client.attach(&id, &chat.label()).await
+    client.attach(&running.id, &chat.label()).await
 }
 
 /// `tam run CHAT` without attaching: start the chat's agent, then tell what
@@ -206,7 +206,7 @@ pub async fn start_detached(
         .await
         .map_err(|e| cannot_resume(chat, e))
     {
-        Ok((_, resumed)) => report_started(client, chat, resumed, json).await,
+        Ok(running) => report_started(client, chat, running.resumed, json).await,
         Err(e) if json => {
             print_json(&schema::Receipt {
                 schema_version: SCHEMA_VERSION,

@@ -269,6 +269,7 @@ async fn a_task_brief_from_creation_to_drop() {
         name: "feat".into(),
         force: true,
         delete_branch: false,
+        from: None,
     };
     let warnings = match send(&mut stream, &drop).await {
         Response::Dropped { warnings } => warnings,

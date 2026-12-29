@@ -503,6 +503,6 @@ async fn agents_know_their_task_and_peers() {
     assert_eq!(json["peers"].as_array().unwrap().len(), 4);
 
     for id in [backend, docs] {
-        let _ = send(&mut stream, &Request::Kill { id }).await;
+        let _ = send(&mut stream, &Request::Kill { id, from: None }).await;
     }
 }

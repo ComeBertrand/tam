@@ -1783,6 +1783,13 @@ impl App {
         }
     }
 
+    /// Message `id` was taken back.
+    pub fn forget_message(&mut self, id: &str) {
+        if let Some(detail) = self.detail.as_mut() {
+            detail.messages.retain(|m| m.id != id);
+        }
+    }
+
     /// The next member worktree git should be asked about (marked as being
     /// looked at), one at a time: `(member id, dir)`. The focused member
     /// while the pane shows it, every [`branch::REFRESH`]; else the member

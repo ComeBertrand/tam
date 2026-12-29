@@ -131,6 +131,7 @@ async fn running_agents_hooks_and_inbox_need_no_config() {
             prompt: None,
             env: AgentEnv(BTreeMap::from([("PATH".to_string(), path)])),
             wrapper: vec![],
+            from: None,
         },
     )
     .await;

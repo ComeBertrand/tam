@@ -493,15 +493,53 @@ adopt). `tam-cli` depends on all three.
   so no existing name changes meaning (reply hints use labels). Printed
   addresses are checked: `Ledger::address` (and `tam peers`) give the short
   name only when it resolves to that member from the reader, else the label.
-- **Who started a member (#104)** — `CreateMembers.from` (`client::caller`,
-  `$TAM_AGENT_ID`; the dashboard sends none) is resolved as `SendMessage`'s
+- **Who started a member (#104)** — `CreateMembers.from` (`Client::from`:
+  `client::caller`, `$TAM_AGENT_ID`; none from the dashboard,
+  `Client::for_the_user`) is resolved as `SendMessage`'s
   sender and recorded per member (`MemberAdded.by`, `MemberInfo::by`: a
   member's or chat's id, which stays after it is gone). `Ledger::starter`
   (while it is there) and `Ledger::started` read it. The start note tells
   both sides: a member who started it and how to reach them, any agent the
   members it started that are left; a chat's (`peers::chat_note`) that it
-  is a chat, and that what it starts comes back to it. `tam peers` says who
-  started the caller; `by` in `ps --json` and `peers --json`.
+  is a chat, and that tam tells it how what it starts goes (`REPORTS`, said to
+  a member once it started some; `tam new` says it to the agent that runs it).
+  `tam peers` says who started the caller; `by` in `ps --json` and `peers
+  --json`.
+- **Reports to the starter (#104, #114)** — `tam-daemon/src/daemon/reports.rs`,
+  a child module of `daemon.rs` as `snooze.rs`: what the starter of a member is
+  told of its agent, as a message from the member (`MessageInfo::report`:
+  `ReportKind`, `MessageSent.report`; printed `from tam`, no reply line). A turn
+  that ended (`Stop`: its last message, `MAX_QUOTE` characters at most, else a
+  `tam result` command; one line when it wrote to its starter in that turn) or
+  failed (`StopFailure`); a question (`snooze::Need::Question`, decided in the
+  hook, with its options: `answer::ask_kind`), once nobody views the agent; the
+  agent gone, exited, stopped or dropped, with its work unfinished (`agent_gone`'s
+  `Gone`; `farewells`, taken before the ledger forgets a dropped member, sent
+  after). Never a guessed `ready`, a permission, pi's trust question, nor a
+  shutdown. State in memory (`DaemonState::reports`, by member): `Due`, one at
+  most, sent by the monitor (`send_reports`, every second) `SETTLE` (2 s,
+  `Daemon::report_after` in tests) after the hook when `Agent::is_done` (its
+  hooks' word, not busy in the background), so of several turns in a row the
+  last; `Asked`. Told: every turn but those whose prompt is the user's
+  (`by_user`, from `handle_inbox_hook`) unless the starter is owed a result
+  (`owed`; after a restart `Ledger::owes_result`: no `finished` report since it
+  last wrote to the member). `Kill`, `DropTask`, `RunAgent`, `WaitAgents` and
+  `Seen` have `from`: the starter is not told what it did itself; a wait of its
+  holds the report of each member that is where it wants it, others or not, for
+  30 × `SETTLE` after its last look (`report_waited`; the wait of a client that
+  hung up is over: `hung_up`), and `Seen` (sent by `tam result`, `tam wait
+  --json`, `tam msg --wait` on a response, once printed) ends it, unless the
+  agent is busy. A prompt an agent starts another on (`RunAgent.from`,
+  `Agent::awaits_given_prompt`) is not the user's: no wake of a snooze, no chat
+  turn, the hop chain goes on. Loop guard: a report has the hop of the turn it
+  tells (`Inbox::report_hop`), so a round trip is one hop; it counts in the rate
+  limit; over either it stays due (`report.held` in the log; past the hops
+  already at its start, `Running.held` has `tam new` tell the starter to wait
+  itself). The user's prompt resets the chains of an agent and of all it started
+  (`reset_chains`). A report nobody got yet is taken back
+  (`Ledger::withdraw_message`: `MessageWithdrawn`, the message leaves the folded
+  state) by a newer one (`replaced_by`), by `Seen`, or once its question is over
+  (`question_over`); not one handed to an inbox hook.
 - **Testing hooks by hand** — run the dev daemon with temp `XDG_RUNTIME_DIR`
   (short path: Unix socket limit), `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and
   `TAM_AGENT_ID`/`TAM_SOCKET` unset. From inside a Claude session also unset the
@@ -700,8 +738,8 @@ adopt). `tam-cli` depends on all three.
   documents are view structs in `schema.rs`, never wire types: `schema_version` 1,
   every key present (`null`), documented in `docs/scripting.md`; a key removed
   or retyped bumps the version, `ps --json` keeps its pre-version keys. `tam wait`
-  is `WaitAgents` (a `dispatch` arm like `WaitReply`: events plus a 1s recheck,
-  gives up on `exit`/`error` not waited for; `MemberState::satisfies`: `ready`
+  is `WaitAgents` (events plus a 1s recheck, until its client hangs up; gives
+  up on `exit`/`error` not waited for; `MemberState::satisfies`: `ready`
   takes `idle`); `tam result` is `GetOutcomes`. A task name means all its members
   there. `MemberOutcome.response` is the Stop hook's `last_assistant_message` in
   full (`HookData::response`, up to 100k chars, cleared at `UserPromptSubmit`;
@@ -1562,6 +1600,14 @@ cargo test
 - Who started a member: `ledger.rs` (kept across compaction, a split, its
   starter gone), `peers.rs` (the notes), the daemon's and the CLI's
   `starter.rs` (`tam new` from a chat's agent and from a member's).
+- Reports to the starter: `daemon/reports.rs` (what they say), `ledger.rs` (one
+  taken back, what is owed), the daemon's `reports.rs` (`World`, fake
+  `claude`s: a turn told once it is over and its background work too, the
+  user's turns, a failure, an exit, a stop and a drop by whom, questions a
+  second apart, viewed or answered, what the starter read itself, a wait for
+  several, then stopped, the hops and the rate limit, a prompt given by an
+  agent), the CLI's `reports.rs` (the real `tam` as the starter's agent: `new`,
+  also past the hops, `result`, `msg --wait`, `stop`, `drop`).
 - Work in the background: `background.rs` (what a `Stop` says, for how long
   each thing holds), `provider.rs` (a subagent's tools after the turn,
   whose request is pending), the daemon's `tests/background.rs` (a wait, the

@@ -32,7 +32,10 @@ use crate::sessions;
 use crate::shell::{self, Place, Shell};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
+mod reports;
 mod snooze;
+
+use reports::{Gone, Reports};
 
 pub struct Daemon {
     socket_path: PathBuf,
@@ -42,6 +45,7 @@ pub struct Daemon {
     autoclean: autoclean::Source,
     autoclean_every: Duration,
     background_hold: Duration,
+    report_after: Duration,
     idle_timeout: Duration,
     /// Where the activity log goes; `None`: next to the ledger, as the
     /// config says (see [`activity`]).
@@ -80,6 +84,8 @@ struct DaemonState {
     background_hold: Duration,
     /// Message delivery state (the messages are in the ledger).
     inbox: Inbox,
+    /// What the agents that started members are to be told of them.
+    reports: Reports,
     /// What changed in a member's task since its agent last heard (merge,
     /// split), by member id: told at its next prompt or tool call.
     peer_changes: HashMap<String, Vec<String>>,
@@ -126,6 +132,7 @@ impl Daemon {
             autoclean: autoclean::Source::default(),
             autoclean_every: autoclean::INTERVAL,
             background_hold: background::HOLD,
+            report_after: reports::SETTLE,
             idle_timeout: IDLE_TIMEOUT,
             activity: None,
             conn_stats_after: CONN_STATS_AFTER,
@@ -157,6 +164,13 @@ impl Daemon {
     /// of [`background::HOLD`].
     pub fn background_hold(mut self, hold: Duration) -> Self {
         self.background_hold = hold;
+        self
+    }
+
+    /// Tell the agent that started another how its turn ended `after` that
+    /// instead of [`reports::SETTLE`].
+    pub fn report_after(mut self, after: Duration) -> Self {
+        self.report_after = after;
         self
     }
 
@@ -259,6 +273,7 @@ impl Daemon {
             idle_timeout: self.idle_timeout,
             background_hold: self.background_hold,
             inbox: Inbox::default(),
+            reports: Reports::new(self.report_after),
             peer_changes: HashMap::new(),
             asks: answer::Asks::default(),
             activity: activity.clone(),
@@ -468,6 +483,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
             let _ = state.event_tx.send(Event::StateChange { id, old, new });
         }
         state.holds_over(notify_config.as_ref());
+        state.send_reports();
 
         // Auto-shutdown: if no agents, shells and clients, start countdown
         let has_agents = !state.agents.is_empty() || !state.shells.is_empty();
@@ -636,7 +652,7 @@ impl DaemonState {
                 self.wake_agent(&id, "crash");
             }
             if let Some(agent) = self.agents.remove(&id) {
-                self.agent_gone(&id, &agent, exit_code);
+                self.agent_gone(&id, &agent, Gone::Exited(exit_code));
             }
         }
         self.reap_shells();
@@ -705,9 +721,11 @@ impl DaemonState {
             .collect()
     }
 
-    /// An agent was removed from the table: emit `AgentExited` and record the
-    /// end of its member's (or chat's) run.
-    fn agent_gone(&mut self, id: &str, agent: &Agent, exit_code: i32) {
+    /// An agent was removed from the table: emit `AgentExited`, record the
+    /// end of its member's (or chat's) run, and see whether the agent that
+    /// started the member is to be told.
+    fn agent_gone(&mut self, id: &str, agent: &Agent, gone: Gone) {
+        let exit_code = gone.code();
         let mut fields = agent.run_summary();
         fields["id"] = id.into();
         fields["task"] = agent
@@ -724,12 +742,11 @@ impl DaemonState {
         self.inbox.agent_gone(id, agent.owner());
         self.ask_ended(id, "agent_exit", None);
         self.asks.release(id);
-        if let Some(member) = agent.owner() {
-            self.peer_changes.remove(member);
-        }
         let Some(member) = agent.owner() else {
             return;
         };
+        self.peer_changes.remove(member);
+        self.report_gone(member, agent, gone);
         match self
             .ledger
             .run_ended_with(member, exit_code, agent.response().cloned())
@@ -740,9 +757,10 @@ impl DaemonState {
         }
     }
 
-    /// Take the agents of the task's members out of the table, telling
-    /// clients and recording the end of their runs. The caller kills them.
-    fn take_task_agents(&mut self, task: &str) -> Vec<Agent> {
+    /// Take the agents of the task's members out of the table, for a drop by
+    /// `by`, telling clients and recording the end of their runs. The caller
+    /// kills them.
+    fn take_task_agents(&mut self, task: &str, by: Option<&str>) -> Vec<Agent> {
         let members = self.ledger.member_ids(task);
         let ids: Vec<String> = self
             .agents
@@ -753,7 +771,7 @@ impl DaemonState {
         ids.into_iter()
             .filter_map(|id| {
                 let agent = self.agents.remove(&id)?;
-                self.agent_gone(&id, &agent, -1);
+                self.agent_gone(&id, &agent, Gone::Stopped(by));
                 Some(agent)
             })
             .collect()
@@ -1059,11 +1077,32 @@ async fn handle_connection(
                     // Takes over the connection until the request is over
                     // (the log has the request: `ask.open`, `ask.end`).
                     return handle_wait_answer(buf_reader, writer, &state, &agent_id, &payload).await;
+                } else if let Request::WaitAgents {
+                    members,
+                    until,
+                    timeout_secs,
+                    from,
+                } = request
+                {
+                    let from = from.as_deref();
+                    let wait = handle_wait_agents(&state, &members, until, timeout_secs, from);
+                    tokio::select! {
+                        response = wait => response,
+                        // Else a `tam wait` that was stopped would go on
+                        // holding back its caller's reports.
+                        () = hung_up(&mut buf_reader) => {
+                            let gone = Response::Error {
+                                message: "the client hung up".into(),
+                            };
+                            conn.answered(described, started.elapsed(), &gone);
+                            return Ok(());
+                        }
+                    }
                 } else {
                     dispatch(request, &state).await
                 };
-                // Before the reply: a client gone meanwhile (a `tam wait`
-                // interrupted) fails the write.
+                // Before the reply: a client gone meanwhile (a `tam msg
+                // --wait` interrupted) fails the write.
                 conn.answered(described, started.elapsed(), &response);
                 write_response(&mut writer, &response).await?;
 
@@ -1096,6 +1135,13 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+/// Until the client hangs up; never, once it sent its next request.
+async fn hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
+    if matches!(reader.fill_buf().await, Ok(sent) if !sent.is_empty()) {
+        std::future::pending().await
+    }
 }
 
 /// Bidirectional raw byte relay between a client and an agent's PTY. How
@@ -1200,6 +1246,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     resume_session,
                     prompt,
                     member,
+                    from: None,
                     launch: crate::agent::Launch::default(),
                     prepared: None,
                 },
@@ -1207,7 +1254,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             .await
         }
         Request::List => handle_list(state).await,
-        Request::Kill { id } => handle_kill(state, &id).await,
+        Request::Kill { id, from } => handle_kill(state, &id, from.as_deref()).await,
         Request::Attach { id, .. } => Response::Error {
             message: format!(
                 "attach for '{}' should be handled by connection handler",
@@ -1271,7 +1318,15 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             name,
             force,
             delete_branch,
-        } => handle_drop(state, &name, force, delete_branch).await,
+            from,
+        } => {
+            let how = DropHow {
+                force,
+                delete_branch,
+                by: state.lock().await.sender_member(from.as_deref()),
+            };
+            handle_drop(state, &name, &how).await
+        }
         Request::Subscribe => Response::Error {
             message: "subscribe should be handled by connection handler".into(),
         },
@@ -1298,6 +1353,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             prompt,
             env,
             wrapper,
+            from,
         } => {
             handle_run_agent(
                 state,
@@ -1307,6 +1363,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                     session,
                     args,
                     prompt,
+                    from,
                     launch: crate::agent::Launch {
                         env,
                         wrapper,
@@ -1369,11 +1426,12 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             }
         }
         Request::GetOutcomes { members } => handle_get_outcomes(state, &members).await,
-        Request::WaitAgents {
-            members,
-            until,
-            timeout_secs,
-        } => handle_wait_agents(state, &members, until, timeout_secs).await,
+        Request::Seen { responses, from } => {
+            reports::handle_seen(state, &responses, from.as_deref()).await
+        }
+        Request::WaitAgents { .. } => Response::Error {
+            message: "wait_agents should be handled by connection handler".into(),
+        },
         Request::CreateMembers {
             task,
             members,
@@ -1474,6 +1532,8 @@ struct SpawnSpec {
     resume_session: Option<String>,
     prompt: Option<String>,
     member: Option<String>,
+    /// The caller's agent id (`RunAgent`).
+    from: Option<String>,
     /// The client's environment (`RunAgent`); never kept.
     launch: crate::agent::Launch,
     /// The start prepared in `dir` (`RunAgent`), else prepared here.
@@ -1489,6 +1549,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         resume_session,
         prompt,
         member,
+        from,
         mut launch,
         prepared,
     } = spec;
@@ -1610,10 +1671,15 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
     match spawned {
         Ok(mut agent) => {
             info!(id = %id, provider = %provider, dir = %dir.display(), "spawned agent");
+            let by = state.sender_member(from.as_deref());
             agent.set_owner(member.clone());
             agent.set_readable(readable);
             agent.set_hold(state.background_hold);
+            agent.set_prompt_given(prompt.is_some() && by.is_some());
             state.agents.insert(id.clone(), agent);
+            if let Some(member) = &member {
+                state.agent_started(member, prompt.is_some(), by.as_deref());
+            }
             let info = state.agent_info(&id).expect("agent just inserted");
             state.broadcast(Event::AgentSpawned {
                 id: id.clone(),
@@ -1639,6 +1705,8 @@ struct RunSpec {
     session: SessionChoice,
     args: Vec<String>,
     prompt: Option<String>,
+    /// The caller's agent id.
+    from: Option<String>,
     /// The client's environment; never kept.
     launch: crate::agent::Launch,
 }
@@ -1652,6 +1720,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
         session,
         args,
         prompt,
+        from,
         launch,
     } = spec;
 
@@ -1729,6 +1798,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
             resume_session: resume_session.clone(),
             prompt,
             member: Some(member),
+            from,
             launch,
             prepared: Some(prepared),
         },
@@ -1736,6 +1806,7 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
     .await;
     match response {
         Response::Spawned { id } => Response::Running {
+            held: state.lock().await.holds_reports(&id),
             id,
             resumed: resume_session,
         },
@@ -1759,7 +1830,7 @@ async fn handle_list(state: &Arc<Mutex<DaemonState>>) -> Response {
     Response::Agents { agents }
 }
 
-async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str) -> Response {
+async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str, from: Option<&str>) -> Response {
     let mut state = state.lock().await;
     if state.shells.contains_key(id) {
         return Response::Error {
@@ -1770,7 +1841,8 @@ async fn handle_kill(state: &Arc<Mutex<DaemonState>>, id: &str) -> Response {
     match state.agents.remove(id) {
         Some(agent) => {
             info!(id = %id, "killing agent");
-            state.agent_gone(id, &agent, -1);
+            let by = state.sender_member(from);
+            state.agent_gone(id, &agent, Gone::Stopped(by.as_deref()));
             // Kill process in background — don't block the lock
             tokio::task::spawn_blocking(move || {
                 agent.kill_and_drop();
@@ -1882,6 +1954,7 @@ async fn handle_hook_event(
     if let Some(need) = need {
         state.wake_for(agent_id, need);
     }
+    state.report_hook(agent_id, event, payload, need);
     // After a merge or split: what changed, and its task now.
     if let Some(context) = state.take_peer_note(agent_id, event, payload) {
         return Response::HookContext { context };
@@ -1905,7 +1978,7 @@ async fn handle_shutdown(state: &Arc<Mutex<DaemonState>>) -> Response {
     // Remove all agents and shells, and stop them in background
     let agents: Vec<_> = state.agents.drain().collect();
     for (id, agent) in &agents {
-        state.agent_gone(id, agent, -1);
+        state.agent_gone(id, agent, Gone::Shutdown);
     }
     let agents: Vec<_> = agents.into_iter().map(|(_, agent)| agent).collect();
     let shells: Vec<_> = state.shells.drain().collect();
@@ -1954,6 +2027,14 @@ async fn handle_create_task(
     }
 }
 
+/// How a drop is to go (`Request::DropTask`).
+struct DropHow {
+    force: bool,
+    delete_branch: bool,
+    /// The member or chat whose agent asks for it (`None`: the user).
+    by: Option<String>,
+}
+
 /// Drop a task: check its members' worktrees, stop their agents, remove the
 /// worktrees (and branches), then forget the task. Git runs and the agents
 /// are waited for without holding the state lock; the task is claimed
@@ -1962,12 +2043,7 @@ async fn handle_create_task(
 /// Refuses (changing nothing) when the drop would lose work and `force` is
 /// unset. The task leaves the ledger only once its worktrees are gone: if git
 /// cannot remove one, the agents are stopped but the task kept.
-async fn handle_drop_task(
-    state: &Arc<Mutex<DaemonState>>,
-    name: &str,
-    force: bool,
-    delete_branch: bool,
-) -> Response {
+async fn handle_drop_task(state: &Arc<Mutex<DaemonState>>, name: &str, how: &DropHow) -> Response {
     let dirs = {
         let mut state = state.lock().await;
         let Some(task) = state.ledger.task(name) else {
@@ -1991,7 +2067,7 @@ async fn handle_drop_task(
     let mut phases = activity::Phases::start();
     let held = worktrees.lock().await;
     phases.mark("lock_wait");
-    let removal = stop_and_remove(state, name, dirs, force, delete_branch, &mut phases).await;
+    let removal = stop_and_remove(state, name, dirs, how, &mut phases).await;
     drop(held);
     activity.record(
         "drop.steps",
@@ -2004,11 +2080,14 @@ async fn handle_drop_task(
         Ok(removal) => removal,
         Err(response) => return response,
     };
+    let members = state.ledger.member_ids(name);
+    let farewells = state.farewells(&members, how.by.as_deref());
     if let Err(e) = state.ledger.drop_task(name, removal.deleted) {
         return Response::Error {
             message: format!("cannot record the drop of '{name}': {e:#}; drop it again to finish"),
         };
     }
+    state.report_dropped(&members, farewells);
     removal.warnings.extend(state.retire_task_dir(name));
     for warning in &removal.warnings {
         warn!(task = %name, "{warning}");
@@ -2028,10 +2107,10 @@ async fn stop_and_remove(
     state: &Arc<Mutex<DaemonState>>,
     name: &str,
     dirs: Vec<PathBuf>,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
     phases: &mut activity::Phases,
 ) -> Result<Removal, Response> {
+    let (force, delete_branch) = (how.force, how.delete_branch);
     let check = |dirs: Vec<PathBuf>| {
         blocking(move || dirs.into_iter().map(worktrees::check).collect::<Vec<_>>())
     };
@@ -2044,7 +2123,7 @@ async fn stop_and_remove(
     let (members, agents, shells) = {
         let mut state = state.lock().await;
         let members = state.ledger.member_ids(name);
-        let agents = state.take_task_agents(name);
+        let agents = state.take_task_agents(name, how.by.as_deref());
         let shells = state.take_shells_of(&members);
         (members, agents, shells)
     };
@@ -2075,12 +2154,7 @@ async fn stop_and_remove(
 
 /// `DropTask`: a task, or one member of a task (`<task>/<member>`, a member
 /// id). A task's last member takes the task with it.
-async fn handle_drop(
-    state: &Arc<Mutex<DaemonState>>,
-    name: &str,
-    force: bool,
-    delete_branch: bool,
-) -> Response {
+async fn handle_drop(state: &Arc<Mutex<DaemonState>>, name: &str, how: &DropHow) -> Response {
     let target = {
         let state = state.lock().await;
         if state.ledger.task(name).is_some() {
@@ -2098,13 +2172,11 @@ async fn handle_drop(
         }
     };
     match target {
-        None => handle_drop_task(state, name, force, delete_branch).await,
+        None => handle_drop_task(state, name, how).await,
         Some((task, member)) if task.members.len() > 1 => {
-            handle_drop_member(state, &task, member, force, delete_branch).await
+            handle_drop_member(state, &task, member, how).await
         }
-        Some((task, _)) => {
-            drop_with_last_member(state, name, &task.name, force, delete_branch).await
-        }
+        Some((task, _)) => drop_with_last_member(state, name, &task.name, how).await,
     }
 }
 
@@ -2113,10 +2185,9 @@ async fn drop_with_last_member(
     state: &Arc<Mutex<DaemonState>>,
     member: &str,
     task: &str,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
 ) -> Response {
-    match handle_drop_task(state, task, force, delete_branch).await {
+    match handle_drop_task(state, task, how).await {
         Response::Dropped { mut warnings } => {
             warnings.push(format!(
                 "'{member}' was the last member of task '{task}': the task is dropped"
@@ -2135,8 +2206,7 @@ async fn handle_drop_member(
     state: &Arc<Mutex<DaemonState>>,
     task: &TaskInfo,
     member: tam_proto::MemberInfo,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
 ) -> Response {
     let label = task.member_label(&member);
     let is_last = {
@@ -2164,7 +2234,7 @@ async fn handle_drop_member(
         is_last
     };
     if is_last {
-        return drop_with_last_member(state, &label, &task.name, force, delete_branch).await;
+        return drop_with_last_member(state, &label, &task.name, how).await;
     }
     let (worktrees, activity) = {
         let state = state.lock().await;
@@ -2173,8 +2243,7 @@ async fn handle_drop_member(
     let mut phases = activity::Phases::start();
     let held = worktrees.lock().await;
     phases.mark("lock_wait");
-    let removal =
-        stop_and_remove_member(state, &label, &member, force, delete_branch, &mut phases).await;
+    let removal = stop_and_remove_member(state, &label, &member, how, &mut phases).await;
     drop(held);
     activity.record(
         "drop.steps",
@@ -2192,6 +2261,8 @@ async fn handle_drop_member(
         Ok(removal) => removal,
         Err(response) => return response,
     };
+    let dropped = std::slice::from_ref(&member.id);
+    let farewells = state.farewells(dropped, how.by.as_deref());
     let info = match state.ledger.drop_member(&member.id) {
         Ok(info) => info,
         Err(e) => {
@@ -2202,6 +2273,7 @@ async fn handle_drop_member(
             }
         }
     };
+    state.report_dropped(dropped, farewells);
     for warning in &removal.warnings {
         warn!(member = %member.id, "{warning}");
     }
@@ -2219,10 +2291,10 @@ async fn stop_and_remove_member(
     state: &Arc<Mutex<DaemonState>>,
     label: &str,
     member: &tam_proto::MemberInfo,
-    force: bool,
-    delete_branch: bool,
+    how: &DropHow,
     phases: &mut activity::Phases,
 ) -> Result<Removal, Response> {
+    let (force, delete_branch) = (how.force, how.delete_branch);
     let check = |dir: PathBuf| blocking(move || vec![worktrees::check(dir)]);
     let mut checked = check(member.dir.clone()).await?;
     phases.mark("check");
@@ -2231,7 +2303,7 @@ async fn stop_and_remove_member(
     }
     let (agents, shells) = {
         let mut state = state.lock().await;
-        let agent = state.take_member_agent(&member.id);
+        let agent = state.take_member_agent(&member.id, how.by.as_deref());
         let shells = state.take_shells_of(std::slice::from_ref(&member.id));
         (Vec::from_iter(agent), shells)
     };
@@ -2313,12 +2385,13 @@ fn stop_all(agents: Vec<Agent>, shells: Vec<Shell>) {
 }
 
 impl DaemonState {
-    /// Take a member's (or chat's) agent out of the table, telling clients
-    /// and recording the end of its run. The caller kills it.
-    fn take_member_agent(&mut self, member: &str) -> Option<Agent> {
+    /// Take a member's (or chat's) agent out of the table, for a drop by
+    /// `by` or to close the chat, telling clients and recording the end of
+    /// its run. The caller kills it.
+    fn take_member_agent(&mut self, member: &str, by: Option<&str>) -> Option<Agent> {
         // A member's agent runs under the member id, a chat's under its id.
         let agent = self.agents.remove(member)?;
-        self.agent_gone(member, &agent, -1);
+        self.agent_gone(member, &agent, Gone::Stopped(by));
         Some(agent)
     }
 }
@@ -2860,6 +2933,9 @@ impl DaemonState {
                     }),
                 );
                 self.inbox.record_hop(&message.to, message.hop);
+                if message.from.is_none() {
+                    self.reset_chains(&message.to);
+                }
                 if in_turn {
                     self.inbox.delivered_this_turn(&message.to, id);
                 }
@@ -2985,6 +3061,9 @@ fn send_message(
     state.broadcast(Event::MessageSent {
         message: message.clone(),
     });
+    if let Some(sender) = &message.from {
+        state.agent_wrote(sender, &recipient);
+    }
     if let Some(answered) = &message.reply_to {
         let outcome = ReplyOutcome::Reply {
             message: Some(message.clone()),
@@ -3067,20 +3146,30 @@ async fn handle_inbox_hook(
         "UserPromptSubmit" => {
             let prompt = field("prompt");
             let ids = inbox::ids_in(prompt, state.inbox.in_flight(&member));
-            let origin = state
-                .agents
-                .get(agent_id)
-                .map(|agent| inbox::prompt_origin(prompt, agent.scheduled_prompts()));
+            let from_user = |id: &String| {
+                let message = state.ledger.message(id);
+                message.is_some_and(|m| m.from.is_none())
+            };
+            // Whether its user asks for this turn. `None`: nobody does (its
+            // own work coming back to it), it goes on with the last one.
+            let by_user = state.agents.get(agent_id).and_then(|agent| {
+                if !ids.is_empty() {
+                    return Some(ids.iter().all(from_user));
+                }
+                let origin = inbox::prompt_origin(prompt, agent.scheduled_prompts());
+                (origin == PromptOrigin::User).then(|| !agent.awaits_given_prompt())
+            });
+            state.agent_prompted(&member, by_user);
             if !ids.is_empty() {
                 state.inbox.land(&member, &ids);
                 for id in &ids {
                     state.record_delivery(id, true);
                 }
-            } else if origin == Some(PromptOrigin::User) {
+            } else if by_user == Some(true) {
                 // Not a delivery no longer in flight (pi reports a message
                 // again if it takes it twice), nor the agent's own work coming
                 // back (a background task, a wake-up).
-                state.inbox.reset_chain(&member);
+                state.reset_chains(&member);
                 state.wake_agent(agent_id, "prompt");
                 if state.ledger.is_chat(&member) {
                     state.chat_turn(&member);
@@ -3295,6 +3384,7 @@ async fn handle_wait_agents(
     targets: &[String],
     until: Vec<MemberState>,
     timeout_secs: Option<u64>,
+    from: Option<&str>,
 ) -> Response {
     let until = if until.is_empty() {
         MemberState::SETTLED.to_vec()
@@ -3314,7 +3404,7 @@ async fn handle_wait_agents(
     };
     let mut outcomes: Vec<MemberOutcome> = Vec::new();
     loop {
-        {
+        let over = {
             let mut state = state.lock().await;
             state.reap_exited();
             outcomes = ids
@@ -3334,8 +3424,17 @@ async fn handle_wait_agents(
                     })
                 })
                 .collect();
-        }
-        if wait_over(&outcomes, &until) {
+            let over = wait_over(&outcomes, &until);
+            // The caller may read these results itself: also that of one that
+            // got there before the others.
+            for one in &outcomes {
+                if over || one.state.satisfies(&until) {
+                    state.report_waited(&one.member, from);
+                }
+            }
+            over
+        };
+        if over {
             return Response::Outcomes {
                 members: outcomes,
                 timed_out: false,
@@ -3945,6 +4044,7 @@ async fn handle_answer(
                     agent.answered();
                 }
                 state.user_answered(agent_id);
+                state.question_over(agent_id);
                 if let Some(info) = state.agent_info(agent_id) {
                     state.broadcast(Event::AgentUpdated {
                         id: agent_id.to_string(),
@@ -4002,7 +4102,7 @@ impl DaemonState {
         Option<Agent>,
         Result<(tam_proto::ChatInfo, Vec<tam_proto::RunInfo>)>,
     ) {
-        let agent = self.take_member_agent(id);
+        let agent = self.take_member_agent(id, None);
         let chat = self.ledger.chat(id).expect("the chat is still open");
         let runs = self.ledger.runs_of(id);
         let closed = self.ledger.close_chat(id).map(|()| {

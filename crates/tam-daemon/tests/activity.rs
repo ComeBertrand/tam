@@ -146,6 +146,7 @@ async fn the_daemon_logs_what_it_did_and_how_long_it_took() {
             prompt: None,
             env: Default::default(),
             wrapper: vec![],
+            from: None,
         })
         .await;
     assert!(matches!(started, Response::Running { .. }), "{started:?}");
@@ -193,7 +194,11 @@ async fn the_daemon_logs_what_it_did_and_how_long_it_took() {
     assert!(matches!(invalid, Response::Error { .. }));
 
     assert!(matches!(
-        conn.request(&Request::Kill { id: member.clone() }).await,
+        conn.request(&Request::Kill {
+            id: member.clone(),
+            from: None
+        })
+        .await,
         Response::Ok
     ));
     let dropped = conn
@@ -201,6 +206,7 @@ async fn the_daemon_logs_what_it_did_and_how_long_it_took() {
             name: "logs".into(),
             force: true,
             delete_branch: true,
+            from: None,
         })
         .await;
     assert!(matches!(dropped, Response::Dropped { .. }), "{dropped:?}");

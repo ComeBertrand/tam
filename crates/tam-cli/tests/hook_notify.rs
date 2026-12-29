@@ -327,5 +327,12 @@ async fn hooks_reach_the_daemon_through_hook_notify() {
     );
     assert!(!missing.exists());
 
-    let _ = send(&mut stream, &Request::Kill { id: member }).await;
+    let _ = send(
+        &mut stream,
+        &Request::Kill {
+            id: member,
+            from: None,
+        },
+    )
+    .await;
 }

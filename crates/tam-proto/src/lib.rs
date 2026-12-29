@@ -632,7 +632,8 @@ pub struct ScreenInfo {
 pub struct MessageInfo {
     /// `msg-` and 8 hex digits.
     pub id: String,
-    /// Id of the sending member or chat; `None` when the user sent it.
+    /// Id of the sending member or chat, or of the member a report is about;
+    /// `None` when the user sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// How to name the sender: `user`, or its member label (see
@@ -657,6 +658,36 @@ pub struct MessageInfo {
     /// When the recipient's agent got it; `None` while queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at: Option<u64>,
+    /// Set on a report: tam wrote the message, not the agent of `from`, to
+    /// tell the agent that started that member how it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportKind>,
+}
+
+/// What a report tells the agent that started a member (see
+/// `MessageInfo::report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// Its agent ended a turn: its last message.
+    Finished,
+    /// Its agent's turn failed (an API error, a usage limit).
+    Failed,
+    /// Its agent is gone (exited, stopped, dropped) with its work unfinished.
+    Exited,
+    /// Its agent asks its user a question.
+    Question,
+}
+
+/// A response a client showed in full (see `Request::Seen`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenResponse {
+    /// The task member or chat whose agent gave it.
+    pub id: String,
+    /// Which one: when its turn ended (`AgentResponse::at`). `None`: the
+    /// last one there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// Client -> Daemon request.
@@ -686,6 +717,11 @@ pub enum Request {
     List,
     Kill {
         id: String,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: the agent that started the member needs no report of what it
+        /// did itself. `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Relay an agent's or a shell's terminal on this connection, at this
     /// size: replies `Attached`, then raw bytes both ways.
@@ -774,6 +810,9 @@ pub enum Request {
         /// `force`, refused while it has unmerged commits.
         #[serde(default)]
         delete_branch: bool,
+        /// Who drops it, as `Kill` takes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Receive pushed `Event`s on this connection from now on. Replies `Ok`.
     Subscribe,
@@ -806,6 +845,10 @@ pub enum Request {
         /// place (`exec`). Empty: the agent's command alone.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wrapper: Vec<String>,
+        /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
+        /// it: `prompt` is then that agent's, not one the user typed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Check every member's worktree against git now (the daemon also does on
     /// start and periodically). Replies `Tasks` once done, and pushes
@@ -929,6 +972,20 @@ pub enum Request {
         /// `None`: no limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
+        /// The caller's agent id (`$TAM_AGENT_ID`): what it waited for is
+        /// not reported to it at once, so that it can read it itself
+        /// (`Seen`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// The caller was shown these responses in full (`tam result`, `tam wait
+    /// --json`, `tam msg --wait`): when it is the agent that started the
+    /// member, tam does not report them to it as well. Replies `Ok`.
+    Seen {
+        responses: Vec<SeenResponse>,
+        /// The caller's agent id (`$TAM_AGENT_ID`); `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Create a worktree for each of `members` (in its repository, at its
     /// `dir`, which must not exist, on its `branch`) and make them the
@@ -1365,6 +1422,10 @@ pub enum Response {
         /// The session it resumed; `None` for a new session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resumed: Option<String>,
+        /// The loop guard holds back what the agent that started the member
+        /// is told of it, until a user prompts one of them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
     },
     Screen {
         screen: ScreenInfo,
@@ -1507,6 +1568,12 @@ pub enum Event {
     /// A message reached its recipient's agent.
     MessageDelivered {
         message: MessageInfo,
+    },
+    /// A report its recipient's agent did not get yet is taken back: a newer
+    /// one replaces it, its question is over, or the result was read.
+    MessageWithdrawn {
+        id: String,
+        to: String,
     },
     ChatCreated {
         chat: ChatInfo,
@@ -1706,11 +1773,14 @@ mod tests {
 
     #[test]
     fn request_kill_serde() {
-        let req = Request::Kill { id: "test".into() };
+        let req = Request::Kill {
+            id: "test".into(),
+            from: None,
+        };
         let json = serde_json::to_string(&req).unwrap();
         let back: Request = serde_json::from_str(&json).unwrap();
         match back {
-            Request::Kill { id } => assert_eq!(id, "test"),
+            Request::Kill { id, from: None } => assert_eq!(id, "test"),
             _ => panic!("wrong variant"),
         }
     }
@@ -2064,10 +2134,12 @@ mod tests {
                 name,
                 force,
                 delete_branch,
+                from,
             } => {
                 assert_eq!(name, "feat");
                 assert!(!force);
                 assert!(!delete_branch);
+                assert!(from.is_none());
             }
             _ => panic!("wrong variant"),
         }
@@ -2395,6 +2467,7 @@ mod tests {
                 prompt,
                 env,
                 wrapper,
+                from,
             } => {
                 assert_eq!(member, "m-1");
                 assert_eq!(provider, None);
@@ -2403,6 +2476,7 @@ mod tests {
                 assert_eq!(prompt, None);
                 assert!(env.is_empty());
                 assert!(wrapper.is_empty());
+                assert_eq!(from, None);
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -2420,6 +2494,7 @@ mod tests {
                 prompt: None,
                 env: AgentEnv::default(),
                 wrapper: vec![],
+                from: None,
             };
             let json = serde_json::to_string(&req).unwrap();
             assert!(json.contains(&format!("\"session\":{wire}")), "{json}");
@@ -2452,6 +2527,7 @@ mod tests {
             prompt: None,
             env: env.clone(),
             wrapper: vec!["direnv".into(), "exec".into(), ".".into()],
+            from: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -2507,6 +2583,7 @@ mod tests {
         let json = serde_json::to_string(&Response::Running {
             id: "m-1".into(),
             resumed: None,
+            held: false,
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"running","id":"m-1"}"#);
@@ -2514,12 +2591,14 @@ mod tests {
         let resp = Response::Running {
             id: "m-1".into(),
             resumed: Some("s1".into()),
+            held: true,
         };
         let json = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<ServerMessage>(&json).unwrap() {
-            ServerMessage::Response(Response::Running { id, resumed }) => {
+            ServerMessage::Response(Response::Running { id, resumed, held }) => {
                 assert_eq!(id, "m-1");
                 assert_eq!(resumed.as_deref(), Some("s1"));
+                assert!(held);
             }
             other => panic!("wrong message: {other:?}"),
         }
@@ -2563,6 +2642,7 @@ mod tests {
             reply_to: None,
             sent_at: 100,
             delivered_at: None,
+            report: None,
         }
     }
 
@@ -2600,7 +2680,7 @@ mod tests {
     #[test]
     fn message_info_omits_empty_fields() {
         let json = serde_json::to_string(&sample_message()).unwrap();
-        for field in ["\"from\"", "reply_to", "delivered_at"] {
+        for field in ["\"from\"", "reply_to", "delivered_at", "report"] {
             assert!(!json.contains(field), "{field} in {json}");
         }
         let back: MessageInfo = serde_json::from_str(&json).unwrap();
@@ -2616,7 +2696,14 @@ mod tests {
                 message: sample_message(),
             },
             Event::MessageDelivered {
-                message: sample_message(),
+                message: MessageInfo {
+                    report: Some(ReportKind::Finished),
+                    ..sample_message()
+                },
+            },
+            Event::MessageWithdrawn {
+                id: "msg-1".into(),
+                to: "m-1".into(),
             },
         ] {
             let json = serde_json::to_string(&event).unwrap();
@@ -2682,10 +2769,22 @@ mod tests {
             members: vec!["feat".into()],
             until: vec![],
             timeout_secs: None,
+            from: None,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
             r#"{"type":"wait_agents","members":["feat"]}"#
+        );
+        let req = Request::Seen {
+            responses: vec![SeenResponse {
+                id: "m-1".into(),
+                at: None,
+            }],
+            from: Some("c-1".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"type":"seen","responses":[{"id":"m-1"}],"from":"c-1"}"#
         );
         let req: Request = serde_json::from_str(
             r#"{"type":"wait_agents","members":["m-1"],"until":["ready","exit"],"timeout_secs":30}"#,
@@ -2696,6 +2795,7 @@ mod tests {
                 members,
                 until,
                 timeout_secs,
+                from: None,
             } => {
                 assert_eq!(members, ["m-1"]);
                 assert_eq!(until, [MemberState::Ready, MemberState::Exit]);

@@ -335,6 +335,10 @@ fn message_lines(id: &str, messages: &[MessageInfo], now: u64) -> Vec<Line<'stat
                     Style::new().fg(theme::get().accent),
                 ),
             ];
+            // tam wrote it, about its sender.
+            if m.report.is_some() {
+                spans.push(Span::styled("(report) ", dim));
+            }
             if m.delivered_at.is_none() {
                 spans.push(Span::styled(
                     "(queued) ",

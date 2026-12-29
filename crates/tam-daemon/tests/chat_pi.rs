@@ -305,6 +305,7 @@ async fn a_pi_chat_lives_in_pis_sessions() {
                 path,
             )])),
             wrapper: Vec::new(),
+            from: None,
         })
         .await
     {
@@ -329,7 +330,8 @@ async fn a_pi_chat_lives_in_pis_sessions() {
     );
     assert!(matches!(
         conn.request(&Request::Kill {
-            id: chat.id.clone()
+            id: chat.id.clone(),
+            from: None,
         })
         .await,
         Response::Ok

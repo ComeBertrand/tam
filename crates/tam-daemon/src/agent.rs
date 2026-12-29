@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use tam_proto::{AgentDetail, AgentInfo, AgentResponse, AgentState, Ask, Background};
+use tam_proto::{AgentDetail, AgentInfo, AgentResponse, AgentState, Ask, Background, Pending};
 
 use crate::background;
 use crate::provider::{HookData, HookResult, Provider};
@@ -51,6 +51,8 @@ pub struct Agent {
     /// Other members' worktrees the agent was given read access to when
     /// it started (see `provider::TaskAccess`).
     readable: Vec<PathBuf>,
+    /// Another agent gave the prompt it was started with.
+    prompt_given: bool,
     /// For the activity log: how long it was in each state, how many hooks
     /// of each event it ran.
     states: BTreeMap<String, Duration>,
@@ -91,6 +93,7 @@ impl Agent {
             hold: background::HOLD,
             held: false,
             readable: Vec::new(),
+            prompt_given: false,
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
         })
@@ -132,6 +135,17 @@ impl Agent {
     /// The task member or chat the agent runs for.
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    /// Say whether another agent gave the prompt this one was started with.
+    pub fn set_prompt_given(&mut self, given: bool) {
+        self.prompt_given = given;
+    }
+
+    /// Whether the next prompt its hooks report is the one another agent
+    /// started it with: not its user's.
+    pub fn awaits_given_prompt(&self) -> bool {
+        self.prompt_given && self.hook_data.prompt_pending
     }
 
     /// Record the other members' worktrees the agent can read.
@@ -257,6 +271,21 @@ impl Agent {
         self.current_state() == AgentState::Ready && self.background().is_some_and(|b| b.busy)
     }
 
+    /// Whether the agent's turn is over, as its hooks say, whatever its
+    /// subagents do.
+    pub fn turn_is_over(&self) -> bool {
+        self.hook_data.turn_over
+    }
+
+    /// Whether the agent came to the end of its turn: it waits on nobody,
+    /// and nothing it left in the background holds that end.
+    pub fn is_done(&self) -> bool {
+        let state = self.current_state();
+        self.turn_is_over()
+            && matches!(state, AgentState::Ready | AgentState::Error)
+            && !self.is_busy()
+    }
+
     /// Whether the end of the turn, held by work in the background when last
     /// looked at, counts now: that work had its time and no turn started.
     /// To be asked every second, after `check_state_change`.
@@ -359,7 +388,12 @@ impl Agent {
     /// Whether the agent's hooks report something it waits on (a
     /// permission, a question).
     pub fn is_pending(&self) -> bool {
-        self.hook_data.detail.pending.is_some()
+        self.pending().is_some()
+    }
+
+    /// What the agent waits on, as its hooks report it.
+    pub fn pending(&self) -> Option<&Pending> {
+        self.hook_data.detail.pending.as_ref()
     }
 
     /// Show `ask` to clients as the request they can answer (`None`: no

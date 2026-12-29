@@ -139,6 +139,7 @@ async fn a_chats_agent_uses_tam_as_any_shell() {
             prompt: None,
             env: Default::default(),
             wrapper: Vec::new(),
+            from: None,
         },
     )
     .await;
@@ -220,5 +221,12 @@ async fn a_chats_agent_uses_tam_as_any_shell() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("not in a task"), "{}", stderr(&out));
 
-    let _ = send(&mut stream, &Request::Kill { id: chat.id }).await;
+    let _ = send(
+        &mut stream,
+        &Request::Kill {
+            id: chat.id,
+            from: None,
+        },
+    )
+    .await;
 }

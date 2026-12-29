@@ -44,14 +44,16 @@ const KEPT_REPLIES: usize = 64;
 pub const REWAKE_SUMMARY: &str = "tam message";
 pub const REWAKE_PREFIX: &str = "[tam]";
 
-/// One message as the recipient sees it.
+/// One message as the recipient sees it. A report is tam's: its text says
+/// whom it is about, and what can be done.
 pub fn format_message(m: &MessageInfo) -> String {
-    let sender = match m.from {
-        Some(_) => m.from_label.as_str(),
-        None => "the user",
+    let sender = match (&m.from, m.report) {
+        (_, Some(_)) => "tam",
+        (Some(_), None) => m.from_label.as_str(),
+        (None, None) => "the user",
     };
     let mut out = format!("Message {} from {}:\n{}", m.id, sender, m.text.trim_end());
-    if m.from.is_some() {
+    if m.from.is_some() && m.report.is_none() {
         out.push_str(&format!(
             "\nTo reply, run: tam msg {} \"<reply>\"",
             m.from_label
@@ -177,7 +179,8 @@ pub struct Inbox {
     /// Message ids delivered to each member's agent in its current turn:
     /// their reply is the turn's last response.
     this_turn: HashMap<String, Vec<String>>,
-    /// Highest hop delivered to each member since its user last prompted it.
+    /// Highest hop that reached each member since the user last prompted it,
+    /// the agent that started it, or one further up.
     chains: HashMap<String, (u32, Instant)>,
     /// When each member sent its recent messages.
     sent: HashMap<String, VecDeque<Instant>>,
@@ -276,6 +279,12 @@ impl Inbox {
         }
     }
 
+    /// Hop of a report about `member`: that of the turn it tells, no more, so
+    /// that an agent and what it started go through one hop a round trip.
+    pub fn report_hop(&self, member: &str) -> u32 {
+        (self.next_hop(member) - 1).max(1)
+    }
+
     /// A message with `hop` reached `member` (hop 0, from the user, resets
     /// its chain like a prompt the user types).
     pub fn record_hop(&mut self, member: &str, hop: u32) {
@@ -291,7 +300,8 @@ impl Inbox {
             .insert(member.to_string(), (current.max(hop), Instant::now()));
     }
 
-    /// The member's user prompted it: its exchanges start over.
+    /// The user prompted the member, the agent that started it, or one
+    /// further up: its exchanges start over.
     pub fn reset_chain(&mut self, member: &str) {
         self.chains.remove(member);
     }
@@ -376,6 +386,7 @@ mod tests {
             reply_to: None,
             sent_at: 0,
             delivered_at: None,
+            report: None,
         }
     }
 
@@ -390,6 +401,16 @@ mod tests {
             format_message(&msg("msg-2", None, "stop")),
             "Message msg-2 from the user:\nstop"
         );
+        let report = MessageInfo {
+            report: Some(tam_proto::ReportKind::Finished),
+            ..msg("msg-3", Some("m-1"), "'feat/api' finished its turn.")
+        };
+        let text = format_message(&report);
+        assert_eq!(
+            text,
+            "Message msg-3 from tam:\n'feat/api' finished its turn."
+        );
+        assert!(is_delivery(&text));
     }
 
     #[test]
@@ -522,8 +543,11 @@ mod tests {
         inbox.record_hop("a", 3);
         inbox.record_hop("a", 2);
         assert_eq!(inbox.next_hop("a"), 4);
+        // A report adds no hop; without a chain it has 1, not the user's 0.
+        assert_eq!(inbox.report_hop("a"), 3);
         inbox.reset_chain("a");
         assert_eq!(inbox.next_hop("a"), 1);
+        assert_eq!(inbox.report_hop("a"), 1);
         inbox.record_hop("a", 5);
         // A message from the user starts over.
         inbox.record_hop("a", 0);

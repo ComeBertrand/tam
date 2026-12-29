@@ -265,6 +265,7 @@ async fn one_task_across_repositories_then_one_more() {
             name: "feat".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await;
     assert!(matches!(resp, Response::Dropped { .. }), "{resp:?}");
@@ -550,6 +551,7 @@ async fn joining_a_task_being_dropped_is_undone() {
             name: "feat".into(),
             force: false,
             delete_branch: false,
+            from: None,
         })
         .await;
     assert!(matches!(resp, Response::Dropped { .. }), "{resp:?}");
@@ -593,6 +595,7 @@ async fn one_member_is_dropped_alone() {
         name: name.into(),
         force,
         delete_branch: false,
+        from: None,
     };
     // Work would be lost: nothing happens.
     match cmd.request(&drop("feat/web", false)).await {

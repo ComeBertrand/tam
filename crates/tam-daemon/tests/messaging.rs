@@ -360,7 +360,11 @@ async fn messages_in_flight_go_back_to_the_queue_when_the_agent_exits() {
 
     // The agent dies before showing it: its next agent gets it again.
     assert!(matches!(
-        conn.request(&Request::Kill { id: member.clone() }).await,
+        conn.request(&Request::Kill {
+            id: member.clone(),
+            from: None
+        })
+        .await,
         Response::Ok
     ));
     let (_, pending) = conn.sent("feat", "and this", None).await;

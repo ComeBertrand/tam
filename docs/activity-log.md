@@ -25,7 +25,9 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `agent.done` | the daemon | such an agent counts as done, no other turn having started in ten minutes: how many things still go on (`left`), whether a notification fired |
 | `agent.exit` | the daemon | an agent's run ended: `exit_code` (-1: tam stopped it), `run_ms`, `states_ms` (time in each state), `hooks` (how many of each event) |
 | `ask.open`, `ask.end` | the daemon | a permission request, plan or question an agent waits on, and how it ended: answered from the dashboard (`answer`: `allow`, `deny`, …), by a hook event (its tool ran: you said yes in the terminal), its hook gone (no in the terminal, or its timeout), the agent gone; `ms` it waited |
-| `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered |
+| `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered; `report` when it is one of tam's [to a starter](collaboration.md#what-the-starter-is-told) (`finished`, `failed`, `exited`, `question`) |
+| `message.withdrawn` | the daemon | a report taken back before its recipient got it: `why` (`newer`, `read`, `over`: the question was answered) |
+| `report.held` | the daemon | a report that waits, said once: `why` (`hops`, `rate`, the limits of messages; `ledger`, it could not be written) |
 | `chat.autoclean` | the daemon | a chat closed for want of turns |
 | `snooze.end` | the daemon | a task or chat back in the list: `why` (`time`, `question`, `permission`, `failure`, `crash`, `prompt`, `answer`, `by_hand`), `slept_s` |
 | `shell.exit` | the daemon | a shell that ended by itself |

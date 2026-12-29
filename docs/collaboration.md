@@ -23,6 +23,26 @@ An agent tam starts knows its task. It is told when its session starts (again on
 
 When an agent runs `tam new`, tam records it as the starter of the members it creates (also with `--join`; none when you run it, or from a shell or the dashboard). The new agent is told when its session starts who started it and how to reach it, as long as that one is still there: a chat may be closed, a task dropped. The starter is told, when its own session starts again, which of the members it started are still there. `tam peers` says who started the member you run it from; `tam ps --json` has it for every member (`by`).
 
+### What the starter is told
+
+tam tells the starter how the agents of the members it started go, in a [message](#messages) that wakes it, so that it can end its turn instead of polling them:
+
+| When | What it is told |
+|---|---|
+| A turn ends | The agent's last message (past 4,000 characters, its start and the `tam result` command that prints all of it), and what still goes on: work of the agent's [in the background](tasks.md#work-in-the-background), tasks it started itself |
+| A turn fails | Why: a usage limit, an API error |
+| The agent asks you a question | The question and its options, once you are not looking at that agent. The answer is yours. A permission request is not told: it is between you and the agent |
+| The agent ends before its work does | That it exited, or that you or another agent stopped or dropped it |
+
+The end of a turn is told two seconds after it, or once what the agent left in the background is over (ten minutes at most): when another turn starts meanwhile, only that one is told. Some of it is not told, or not in full:
+
+- The turns you prompt yourself, once the starter has a result: you go on with that agent on your own. When you step in before that, the next result still goes to the starter; so does the next one after each message the starter sends.
+- What the starter did or read itself: it stopped or dropped the agent, or ran `tam result`, `tam wait --json` or `tam msg --wait`.
+- What the agent wrote to its starter itself in that turn, with `tam msg`: only that the turn ended.
+- What is over before the starter reads it: a question you answered, a result a newer one follows. The message is taken back.
+
+Reports are messages from the member, marked as tam's: `tam history` lists them, they wait for the starter's next agent when it runs none, and the limits of messages hold for them too. An agent and what it started go back and forth 6 times at most, then wait for you to prompt one of them; starting an agent on a prompt counts as a message to it. A report over a limit is kept until it may go; an agent that goes on starting others past it is told by `tam new` to wait for them itself. A [snoozed](tasks.md#snoozing) task reports like any other.
+
 ## Brief
 
 ```

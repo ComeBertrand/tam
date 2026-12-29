@@ -115,7 +115,12 @@ async fn a_snoozed_task_comes_back_for_what_is_new_only() {
     // An agent the user stops leaves it snoozed; one that dies by itself
     // brings it back.
     conn.task(&snooze("fix", None)).await;
-    let resp = conn.request(&Request::Kill { id: api.into() }).await;
+    let resp = conn
+        .request(&Request::Kill {
+            id: api.into(),
+            from: None,
+        })
+        .await;
     assert!(matches!(resp, Response::Ok), "{resp:?}");
     a_look_later().await;
     assert!(conn.get_task("fix").await.snooze.is_some());

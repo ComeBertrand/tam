@@ -420,7 +420,11 @@ async fn a_client_answers_the_request_the_hook_waits_on() {
     let hook = Hook::wait(&sock, &id, bash).await;
     events.updated(&id, |i| i.detail.ask.is_some()).await;
     assert!(matches!(
-        conn.request(&Request::Kill { id: id.clone() }).await,
+        conn.request(&Request::Kill {
+            id: id.clone(),
+            from: None
+        })
+        .await,
         Response::Ok
     ));
     assert!(matches!(hook.told().await, Response::Ok));

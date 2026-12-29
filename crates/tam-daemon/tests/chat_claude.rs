@@ -206,6 +206,7 @@ fn run(chat: &str, env: &AgentEnv) -> Request {
         prompt: None,
         env: env.clone(),
         wrapper: Vec::new(),
+        from: None,
     }
 }
 
@@ -289,6 +290,7 @@ async fn a_chats_claude_agent() {
         Response::Running {
             id: running,
             resumed,
+            ..
         } => {
             assert_eq!(running, id);
             assert_eq!(resumed.as_deref(), Some(SESSION));

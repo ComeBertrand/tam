@@ -137,6 +137,7 @@ async fn a_drop_ends_what_was_detached_and_a_stop_does_not() {
         session: Default::default(),
         env: Default::default(),
         wrapper: Vec::new(),
+        from: None,
     };
     let resp = request(&sock, &start(&api.id, root.join("stopped"))).await;
     assert!(matches!(resp, Response::Running { .. }), "{resp:?}");
@@ -145,7 +146,10 @@ async fn a_drop_ends_what_was_detached_and_a_stop_does_not() {
     assert!(matches!(resp, Response::Running { .. }), "{resp:?}");
     let running = Reap(detached(root.join("running")).await);
 
-    let kill = Request::Kill { id: api.id.clone() };
+    let kill = Request::Kill {
+        id: api.id.clone(),
+        from: None,
+    };
     request(&sock, &kill).await;
     let mut env: std::collections::BTreeMap<_, _> = std::env::vars().collect();
     env.insert("SHELL".into(), "sh".into());
@@ -175,6 +179,7 @@ async fn a_drop_ends_what_was_detached_and_a_stop_does_not() {
         name: name.into(),
         force,
         delete_branch: false,
+        from: None,
     };
     let resp = request(&sock, &drop_it("feat/api", false)).await;
     assert!(matches!(resp, Response::DropRefused { .. }), "{resp:?}");

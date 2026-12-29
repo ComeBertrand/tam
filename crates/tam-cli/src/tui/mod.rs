@@ -33,6 +33,7 @@ use crate::chat::{self as chats, Chat, Closes};
 use crate::client::{self, Client, DropOutcome};
 use crate::config::{self, CommandValues, Config, CustomCommand, ScrollMode};
 use crate::repos;
+use crate::script::{self, ErrorKind};
 use crate::task::Task;
 use crate::when::{self, Clock};
 use tam_proto::SessionChoice;
@@ -200,7 +201,7 @@ pub async fn run() -> Result<()> {
     );
 
     let config = config::load_config()?;
-    let mut client = Client::connect().await?;
+    let mut client = Client::connect().await?.for_the_user();
     // Subscribe before the snapshot: a change racing it is applied after.
     client.subscribe().await?;
 
@@ -2338,7 +2339,7 @@ async fn do_new_task(
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => {
             notes = repos::diverged_notes(&members);
-            client.create_members(name, members, None, join, None).await
+            client.create_members(name, members, None, join).await
         }
         Err(e) => Err(e),
     };
@@ -2544,15 +2545,12 @@ async fn resume_agent(client: &mut Client, app: &mut App, id: &str, label: &str)
         None => client.run_agent(id, current, None, vec![]).await,
     };
     match started {
-        Ok((_, Some(_))) => {
-            app.set_status(format!("Resumed '{label}'"), Duration::from_secs(3));
-            true
-        }
-        Ok((_, None)) => {
-            app.set_status(
-                format!("Started a new session in '{label}'"),
-                Duration::from_secs(3),
-            );
+        Ok(running) => {
+            let what = match running.resumed {
+                Some(_) => format!("Resumed '{label}'"),
+                None => format!("Started a new session in '{label}'"),
+            };
+            app.set_status(what, Duration::from_secs(3));
             true
         }
         Err(e) => {
@@ -2944,18 +2942,10 @@ async fn answer_request(
 }
 
 async fn stop_agent(client: &mut Client, app: &mut App, id: &str, label: &str) -> Result<()> {
-    // The daemon records the end of the run.
-    let resp = client
-        .send(tam_proto::Request::Kill { id: id.into() })
-        .await?;
-    match resp {
-        tam_proto::Response::Ok => {
-            app.set_status(format!("Stopped '{label}'"), Duration::from_secs(3));
-        }
-        tam_proto::Response::Error { message } => {
-            app.set_status(format!("Error: {message}"), Duration::from_secs(5));
-        }
-        _ => {}
+    match client.stop_agent(id).await {
+        Ok(()) => app.set_status(format!("Stopped '{label}'"), Duration::from_secs(3)),
+        Err(e) if script::kind_of(&e) == ErrorKind::Daemon => return Err(e),
+        Err(e) => app.set_status(format!("Error: {e:#}"), Duration::from_secs(5)),
     }
     Ok(())
 }
@@ -3034,14 +3024,16 @@ fn apply_event(app: &mut App, event: tam_proto::Event) {
             app.note_message(message);
         }
         tam_proto::Event::MessageDelivered { message } => {
-            app.set_status(
-                format!(
-                    "Message {} from {} delivered to {}",
-                    message.id, message.from_label, message.to_label
-                ),
-                Duration::from_secs(5),
-            );
+            let (id, from, to) = (&message.id, &message.from_label, &message.to_label);
+            let delivered = match message.report {
+                None => format!("Message {id} from {from} delivered to {to}"),
+                Some(_) => format!("Told {to} how {from} goes ({id})"),
+            };
+            app.set_status(delivered, Duration::from_secs(5));
             app.note_message(message);
+        }
+        tam_proto::Event::MessageWithdrawn { id, .. } => {
+            app.forget_message(&id);
         }
         tam_proto::Event::ChatCreated { chat } | tam_proto::Event::ChatUpdated { chat } => {
             app.upsert_chat(chat);
@@ -4979,6 +4971,7 @@ mod tests {
             reply_to: None,
             sent_at: task::now(),
             delivered_at: None,
+            report: None,
         };
         app.note_message(message("msg-1", "c-1"));
         app.note_message(message("msg-2", "c-2"));
@@ -5200,6 +5193,7 @@ mod tests {
             reply_to: None,
             sent_at: 1,
             delivered_at: None,
+            report: None,
         };
         app.note_message(message("msg-1", None, "m-2"));
         app.note_message(message("msg-2", Some("m-3"), "m-3"));
@@ -5211,6 +5205,30 @@ mod tests {
         let ids: Vec<&str> = detail.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["msg-1", "msg-3"], "only the task's members'");
         assert_eq!(detail.messages[0].delivered_at, Some(2));
+
+        // A report, taken back, then one that gets there.
+        let report = tam_proto::MessageInfo {
+            report: Some(tam_proto::ReportKind::Question),
+            from_label: "feat/app".into(),
+            ..message("msg-4", Some("m-1"), "c-1")
+        };
+        let sent = tam_proto::Event::MessageSent {
+            message: report.clone(),
+        };
+        apply_event(&mut app, sent);
+        assert_eq!(app.detail.as_ref().unwrap().messages.len(), 3);
+        let withdrawn = tam_proto::Event::MessageWithdrawn {
+            id: "msg-4".into(),
+            to: "c-1".into(),
+        };
+        apply_event(&mut app, withdrawn);
+        assert_eq!(app.detail.as_ref().unwrap().messages.len(), 2);
+        apply_event(
+            &mut app,
+            tam_proto::Event::MessageDelivered { message: report },
+        );
+        let told = "Told c-1 how feat/app goes (msg-4)";
+        assert_eq!(app.status_message(), Some(told));
 
         // A run started or ended: fetched again. Another task: too.
         let info = tam_proto::TaskInfo {

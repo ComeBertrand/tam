@@ -81,6 +81,7 @@ impl Conn {
                 prompt: None,
                 env: AgentEnv(BTreeMap::from([("PATH".to_string(), path)])),
                 wrapper: vec![],
+                from: None,
             })
             .await;
         let resumed = match response {
@@ -92,7 +93,8 @@ impl Conn {
         // Stopped at once: the next run starts afresh.
         assert!(matches!(
             self.request(&Request::Kill {
-                id: member.to_string()
+                id: member.to_string(),
+                from: None,
             })
             .await,
             Response::Ok

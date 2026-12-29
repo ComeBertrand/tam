@@ -440,7 +440,7 @@ pub fn describe(request: &Request) -> Described {
             }),
         ),
         Request::List => ("list", true, json!({})),
-        Request::Kill { id } => ("kill", false, json!({ "id": id })),
+        Request::Kill { id, from } => ("kill", false, json!({ "id": id, "from": from })),
         Request::Attach { id, cols, rows } => (
             "attach",
             false,
@@ -485,10 +485,16 @@ pub fn describe(request: &Request) -> Described {
             name,
             force,
             delete_branch,
+            from,
         } => (
             "drop_task",
             false,
-            json!({ "target": name, "force": force, "delete_branch": delete_branch }),
+            json!({
+                "target": name,
+                "force": force,
+                "delete_branch": delete_branch,
+                "from": from,
+            }),
         ),
         Request::Subscribe => ("subscribe", true, json!({})),
         Request::RunAgent {
@@ -499,6 +505,7 @@ pub fn describe(request: &Request) -> Described {
             prompt,
             env: _,
             wrapper,
+            from,
         } => (
             "run_agent",
             false,
@@ -509,6 +516,7 @@ pub fn describe(request: &Request) -> Described {
                 "args": args.len(),
                 "prompt_len": prompt.as_ref().map(|p| p.chars().count()),
                 "wrapper": !wrapper.is_empty(),
+                "from": from,
             }),
         ),
         Request::Reconcile => ("reconcile", false, json!({})),
@@ -544,11 +552,22 @@ pub fn describe(request: &Request) -> Described {
             members,
             until,
             timeout_secs,
+            from,
         } => (
             "wait_agents",
             false,
-            json!({ "targets": members, "until": until, "timeout_s": timeout_secs, "wait": true }),
+            json!({
+                "targets": members,
+                "until": until,
+                "timeout_s": timeout_secs,
+                "from": from,
+                "wait": true,
+            }),
         ),
+        Request::Seen { responses, from } => {
+            let ids: Vec<&str> = responses.iter().map(|r| r.id.as_str()).collect();
+            ("seen", false, json!({ "ids": ids, "from": from }))
+        }
         Request::CreateMembers {
             task,
             members,
@@ -936,6 +955,7 @@ mod tests {
                 prompt: Some(secret.into()),
                 env: env.clone(),
                 wrapper: vec![secret.into()],
+                from: None,
             },
             Request::OpenShell {
                 on: ShellPlace::Member("t".into()),

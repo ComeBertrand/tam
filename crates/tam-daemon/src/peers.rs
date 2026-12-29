@@ -26,13 +26,21 @@ use crate::ledger::{Ledger, Owner};
 /// started; `tam peers` and `tam ps` list them all.
 const MAX_LISTED: usize = 8;
 
+/// What an agent counts on when it hands work to another (`daemon/reports.rs`).
+const REPORTS: &str = "tam tells you how they go in messages that wake you (the last message of \
+                       each turn they end, a turn that fails, a question for the user, an agent \
+                       that ends before its work is done): end your turn rather than poll them.";
+
 /// The note for the agent of member (or chat) `id`, as the ledger is now;
 /// `readable` are the other members' worktrees the agent was given read
 /// access to. `None` for an unknown id.
 pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<String> {
-    let started = started_note(ledger, id);
+    let mut started = started_note(ledger, id);
     if let Some(chat) = ledger.chat(id) {
         return Some(chat_note(&chat) + &started);
+    }
+    if !started.is_empty() {
+        started.push_str(&format!("\n{REPORTS}"));
     }
     let (task, member) = ledger.member(id)?;
     let peers: Vec<(String, &MemberInfo)> = task
@@ -53,17 +61,17 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
     Some(out)
 }
 
-/// Who started the member's agent, reached at `address`: who may know what
-/// it does not, and waits for what it does.
+/// What the note says of `starter`, which started the member and which its
+/// agent reaches at `address`.
 fn starter_note(starter: &Owner, address: &str) -> String {
     let who = match starter {
         Owner::Chat(chat) => chat_name(chat),
         Owner::Member(_, member) => format!("{address} ({})", member.id),
     };
     format!(
-        "\nYou were started by the agent of {who}. Tell it when you finish (what you did, what \
-         is left), when you are blocked, and when you need a decision it may have: tam msg \
-         {address} \"<text>\"."
+        "\nYou were started by the agent of {who}. Each time you end your turn, tam sends it \
+         your last message: say there what you did and what is left. When you need a decision or \
+         a fact it may have, ask it: tam msg {address} \"<text>\"."
     )
 }
 
@@ -81,9 +89,8 @@ fn chat_name(chat: &ChatInfo) -> String {
 fn chat_note(chat: &ChatInfo) -> String {
     format!(
         "[tam] This session is the agent of {}, on the main checkout of repository {}. The \
-         tasks you start with tam new (each a worktree of its own, with its own agent) know \
-         that you started them and tell you when they are done or need something, in a message \
-         that wakes you: end your turn rather than poll them.",
+         tasks you start with tam new, each a worktree of its own with its own agent, know that \
+         you started them. {REPORTS}",
         chat_name(chat),
         chat.repo
     )
@@ -353,18 +360,18 @@ mod tests {
         let by_member = Owner::Member(task(vec![api.clone()]), api);
         assert_eq!(
             starter_note(&by_member, "api"),
-            "\nYou were started by the agent of api (m-1). Tell it when you finish (what you did, \
-             what is left), when you are blocked, and when you need a decision it may have: tam \
-             msg api \"<text>\"."
+            "\nYou were started by the agent of api (m-1). Each time you end your turn, tam sends \
+             it your last message: say there what you did and what is left. When you need a \
+             decision or a fact it may have, ask it: tam msg api \"<text>\"."
         );
         let mut chat = chat(None);
         let note = starter_note(&Owner::Chat(chat.clone()), "c-1");
-        assert!(note.contains("by the agent of chat c-1. Tell it"), "{note}");
+        assert!(note.contains("by the agent of chat c-1. Each"), "{note}");
         assert!(note.ends_with("tam msg c-1 \"<text>\"."), "{note}");
         // Its name is for reading: only the id is sure to resolve.
         chat.name = Some("plan".into());
         let note = starter_note(&Owner::Chat(chat), "c-1");
-        assert!(note.contains("of chat c-1 (\"plan\"). Tell"), "{note}");
+        assert!(note.contains("of chat c-1 (\"plan\"). Each"), "{note}");
     }
 
     #[test]
@@ -372,9 +379,11 @@ mod tests {
         assert_eq!(
             chat_note(&chat(Some("plan"))),
             "[tam] This session is the agent of chat c-1 (\"plan\"), on the main checkout of \
-             repository api. The tasks you start with tam new (each a worktree of its own, with \
-             its own agent) know that you started them and tell you when they are done or need \
-             something, in a message that wakes you: end your turn rather than poll them."
+             repository api. The tasks you start with tam new, each a worktree of its own with \
+             its own agent, know that you started them. tam tells you how they go in messages \
+             that wake you (the last message of each turn they end, a turn that fails, a question \
+             for the user, an agent that ends before its work is done): end your turn rather than \
+             poll them."
         );
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -405,8 +414,19 @@ mod tests {
         let end = "\n- and 2 more (tam ps lists every task)";
         assert!(list.ends_with(end), "{list}");
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
-        let starter = format!("started by the agent of chat {id}. Tell");
+        let starter = format!("started by the agent of chat {id}. Each");
         assert!(note.contains(&starter), "{note}");
+        assert!(!note.contains("poll them"), "{note}");
+        // One that starts others learns what a chat knows from the start.
+        let new = tam_proto::NewMember {
+            repo_root: "/src/api".into(),
+            branch: "sub".into(),
+            dir: "/w/api--sub".into(),
+        };
+        ledger.create_task_by("sub", &[new], Some(&ids[0])).unwrap();
+        let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        let sub = "worktree /w/api--sub\ntam tells you how they go";
+        assert!(note.contains(sub) && note.ends_with("poll them."), "{note}");
         ledger.close_chat(&id).unwrap();
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
         assert!(!note.contains("started by"), "{note}");

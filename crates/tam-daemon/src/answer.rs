@@ -186,7 +186,7 @@ impl Asks {
 
 /// What a request asks for, from its tool and input: `None` for questions
 /// the dashboard could not show.
-fn ask_kind(tool: &str, input: &Value) -> Option<AskKind> {
+pub(crate) fn ask_kind(tool: &str, input: &Value) -> Option<AskKind> {
     Some(match tool {
         ASK_USER_QUESTION => AskKind::Questions {
             questions: questions(input)?,

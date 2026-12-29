@@ -272,11 +272,56 @@ impl World {
                 prompt: None,
                 env: self.env.clone(),
                 wrapper: Vec::new(),
+                from: None,
             })
             .await;
         assert!(matches!(resp, Response::Running { .. }), "{resp:?}");
         conn.hook(id, "SessionStart", json!({ "source": "startup" }))
             .await;
+    }
+
+    /// Start the fake `claude` of a member or a chat on `prompt`, as `tam
+    /// new -p` and `tam run -p` do when the agent of `from` runs them
+    /// (`None`: the user): it is in its first turn. Returns whether the loop
+    /// guard holds back what its starter is told of it.
+    pub async fn run_on(
+        &self,
+        conn: &mut Conn,
+        id: &str,
+        prompt: &str,
+        from: Option<&str>,
+    ) -> bool {
+        let resp = conn
+            .request(&Request::RunAgent {
+                member: id.into(),
+                provider: Some("claude".into()),
+                session: SessionChoice::New,
+                args: Vec::new(),
+                prompt: Some(prompt.into()),
+                env: self.env.clone(),
+                wrapper: Vec::new(),
+                from: from.map(str::to_string),
+            })
+            .await;
+        let Response::Running { held, .. } = resp else {
+            panic!("{resp:?}");
+        };
+        conn.hook(id, "SessionStart", json!({ "source": "startup" }))
+            .await;
+        conn.hook(id, "UserPromptSubmit", json!({ "prompt": prompt }))
+            .await;
+        held
+    }
+
+    /// The inbox hook of an agent, waiting for its messages as `tam
+    /// inbox-wait` does; [`Conn::inbox`] reads what it is handed.
+    pub async fn waits_for_messages(&self, agent: &str) -> Conn {
+        let mut hook = self.conn().await;
+        hook.write(&Request::WaitInbox {
+            agent_id: agent.into(),
+        })
+        .await;
+        hook
     }
 
     /// An agent's (or its subagent's) `PermissionRequest` hook, waiting for
@@ -300,16 +345,30 @@ impl World {
 
     /// Make a chat on repository `repo` and start its agent.
     pub async fn chat(&self, conn: &mut Conn, repo: &Path, name: &str) -> ChatInfo {
-        let chat = conn
-            .chat(&Request::CreateChat {
-                dir: repo.into(),
-                name: Some(name.into()),
-                session: None,
-                provider: None,
-            })
-            .await;
+        let chat = self.chat_without_agent(conn, repo, name).await;
         self.run(conn, &chat.id).await;
         chat
+    }
+
+    pub async fn chat_without_agent(&self, conn: &mut Conn, repo: &Path, name: &str) -> ChatInfo {
+        conn.chat(&Request::CreateChat {
+            dir: repo.into(),
+            name: Some(name.into()),
+            session: None,
+            provider: None,
+        })
+        .await
+    }
+
+    /// The lines of one kind in the daemon's activity log.
+    pub fn logged(&self, kind: &str) -> Vec<Value> {
+        let log = std::fs::read_dir(self.root.join("log")).unwrap();
+        log.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect::<String>()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|l| l["kind"] == kind)
+            .collect()
     }
 }
 
@@ -409,6 +468,29 @@ impl Conn {
         }
     }
 
+    /// The text an inbox hook ([`World::waits_for_messages`]) is handed.
+    pub async fn inbox(&mut self) -> String {
+        let handed = tokio::time::timeout(Duration::from_secs(8), self.response()).await;
+        match handed.expect("no message came") {
+            Response::Inbox { text, .. } => text,
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+
+    /// Send a message to the agent of `to`, from that of `from` (`None`: the
+    /// user).
+    pub async fn sends(&mut self, from: Option<&str>, to: &str, text: &str) -> MessageInfo {
+        let request = Request::SendMessage {
+            to: to.into(),
+            text: text.into(),
+            from: from.map(str::to_string),
+        };
+        match self.request(&request).await {
+            Response::Sent { message, .. } => *message,
+            other => panic!("expected Sent, got {other:?}"),
+        }
+    }
+
     /// Play one of an agent's hooks; returns what the hook would print.
     pub async fn hook(&mut self, agent: &str, event: &str, extra: Value) -> Option<String> {
         let mut payload = json!({ "hook_event_name": event, "session_id": SESSION });
@@ -432,6 +514,11 @@ impl Conn {
     pub async fn turn(&mut self, agent: &str, prompt: &str, response: &str) {
         self.hook(agent, "UserPromptSubmit", json!({ "prompt": prompt }))
             .await;
+        self.ends_turn(agent, response).await;
+    }
+
+    /// The agent ends its turn with `response`, nothing in the background.
+    pub async fn ends_turn(&mut self, agent: &str, response: &str) {
         self.hook(
             agent,
             "Stop",

@@ -230,19 +230,13 @@ async fn run(cli: Cli) -> Result<()> {
                 .iter()
                 .filter(|m| running.iter().any(|a| a.id == m.id))
             {
-                // The daemon records the end of the run.
-                let resp = client
-                    .send(tam_proto::Request::Kill {
-                        id: member.id.clone(),
-                    })
-                    .await?;
-                match resp {
-                    tam_proto::Response::Ok => {
+                match client.stop_agent(&member.id).await {
+                    Ok(()) => {
                         println!("Stopped agent in task '{}'", task.member_label(member));
                         stopped += 1;
                     }
-                    tam_proto::Response::Error { message } => eprintln!("Error: {}", message),
-                    _ => {}
+                    Err(e) if script::kind_of(&e) == script::ErrorKind::Daemon => return Err(e),
+                    Err(e) => eprintln!("Error: {e:#}"),
                 }
             }
             if stopped == 0 {
@@ -676,11 +670,11 @@ async fn run_and_attach(
     member: &MemberInfo,
     start: Start,
 ) -> Result<()> {
-    let (id, _resumed) = client
+    let running = client
         .run_agent(&member.id, start.session, start.prompt, start.args)
         .await?;
     let client = client::Client::connect().await?;
-    client.attach(&id, &task.member_label(member)).await
+    client.attach(&running.id, &task.member_label(member)).await
 }
 
 /// Ask a yes/no question on the terminal; `false` without one.
@@ -737,19 +731,9 @@ async fn stop_chat(client: &mut client::Client, chat: &tam_proto::ChatInfo) -> R
         eprintln!("Error: no agent running in chat {}", chat::describe(chat));
         activity::exit(1);
     }
-    match client
-        .send(tam_proto::Request::Kill {
-            id: chat.id.clone(),
-        })
-        .await?
-    {
-        tam_proto::Response::Ok => {
-            println!("Stopped the agent of chat {}", chat::describe(chat));
-            Ok(())
-        }
-        tam_proto::Response::Error { message } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected response to Kill: {other:?}"),
-    }
+    client.stop_agent(&chat.id).await?;
+    println!("Stopped the agent of chat {}", chat::describe(chat));
+    Ok(())
 }
 
 fn format_age(timestamp: Option<u64>) -> String {
@@ -812,9 +796,7 @@ async fn new_members(
         Some(_) => Vec::new(),
         None => repos::diverged_notes(&members),
     };
-    let task = client
-        .create_members(name, members, source, join, client::caller())
-        .await?;
+    let task = client.create_members(name, members, source, join).await?;
     for note in notes {
         eprintln!("Note: {note} (-s REF starts it elsewhere)");
     }
@@ -867,7 +849,7 @@ async fn start_members(
             .run_agent(&member.id, start.session, start.prompt, start.args)
             .await;
         match run {
-            Ok((id, _)) => started.push((id, label)),
+            Ok(running) => started.push((running.id, label)),
             Err(e) => eprintln!("Error: cannot start an agent in '{label}': {e:#}"),
         }
     }

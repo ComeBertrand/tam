@@ -156,6 +156,7 @@ fn run_agent(member: &str, provider: &str, args: Vec<String>, env: &AgentEnv) ->
         prompt: None,
         env: env.clone(),
         wrapper: vec![],
+        from: None,
     }
 }
 
@@ -278,7 +279,11 @@ async fn an_agent_runs_in_its_callers_environment_and_nothing_of_it_is_kept() {
     ] {
         cmd.request(&request).await;
     }
-    cmd.request(&Request::Kill { id: member.clone() }).await;
+    cmd.request(&Request::Kill {
+        id: member.clone(),
+        from: None,
+    })
+    .await;
     watcher.drain(Duration::from_millis(300)).await;
     assert_no_secret("replies", &cmd.seen.concat());
     assert_no_secret("events", &watcher.seen.concat());
@@ -393,7 +398,11 @@ async fn a_wrapper_runs_the_agent_in_its_worktree_and_environment() {
             "arg=two words".to_string(),
         ]
     );
-    cmd.request(&Request::Kill { id: member.clone() }).await;
+    cmd.request(&Request::Kill {
+        id: member.clone(),
+        from: None,
+    })
+    .await;
 
     // A wrapper that cannot be started is named.
     if let Request::RunAgent { wrapper, .. } = &mut request {

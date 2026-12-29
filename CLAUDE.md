@@ -509,7 +509,8 @@ adopt). `tam-cli` depends on all three.
   (startup, resume, `/clear`, compaction): the daemon replies
   `HookContext` to that `HookEvent` with `peers::session_note` (task, own
   name and id, each peer's address, id, repo, branch and worktree, how to
-  reach them), and `tam hook-notify` prints it as `additionalContext`
+  reach them; with peers, how to share the work and when to message one
+  unasked: `WORKING_TOGETHER`, #122), and `tam hook-notify` prints it as `additionalContext`
   (nothing else ever goes to its stdout). The note is a snapshot that says
   so; what changes by the second (what peers' agents are doing) and later
   membership changes are for `tam peers [--all] [--json]` (`peers.rs` in

@@ -26,6 +26,14 @@ use crate::ledger::{Ledger, Owner};
 /// started; `tam peers` and `tam ps` list them all.
 const MAX_LISTED: usize = 8;
 
+/// How the members of a task share its work, and when one writes to another
+/// without being asked to.
+const WORKING_TOGETHER: &str =
+    "Each member does its own worktree's part of the task: leave the others' to them. Message a \
+     peer before you change something its part depends on (an API, a schema, a shared name), when \
+     you are blocked on its part, and when something it waits on is done; ask it about its side \
+     before asking the user. It does not see this session: say in the message what it refers to.";
+
 /// What an agent counts on when it hands work to another (`daemon/reports.rs`).
 const REPORTS: &str = "tam tells you how they go in messages that wake you (the last message of \
                        each turn they end, a turn that fails, a question for the user, an agent \
@@ -196,7 +204,7 @@ fn note(task: &TaskInfo, member: &MemberInfo, peers: &[(String, &MemberInfo)]) -
     out.push_str(&format!(
         "\nTo message one: tam msg {example} \"<text>\" (add --wait to wait for its reply). \
          Members can join or leave later: tam peers lists the current ones and what their \
-         agents are doing."
+         agents are doing.\n{WORKING_TOGETHER}"
     ));
     out
 }
@@ -307,7 +315,12 @@ mod tests {
              - web (m-2): repo frontend, branch feat, worktree /w/frontend--feat\n\
              To message one: tam msg web \"<text>\" (add --wait to wait for its reply). Members \
              can join or leave later: tam peers lists the current ones and what their agents \
-             are doing."
+             are doing.\n\
+             Each member does its own worktree's part of the task: leave the others' to them. \
+             Message a peer before you change something its part depends on (an API, a schema, a \
+             shared name), when you are blocked on its part, and when something it waits on is \
+             done; ask it about its side before asking the user. It does not see this session: \
+             say in the message what it refers to."
         );
     }
 
@@ -317,6 +330,8 @@ mod tests {
         let note = note(&task(vec![api.clone()]), &api, &[]);
         assert!(note.starts_with("[tam] This session is the agent of task feat (member m-1), its only member for now."), "{note}");
         assert!(note.contains("tam peers"), "{note}");
+        // Nobody to share the work with yet.
+        assert!(!note.contains(WORKING_TOGETHER), "{note}");
     }
 
     #[test]

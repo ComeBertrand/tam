@@ -103,6 +103,7 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | `x` | Stop the agent |
 | `d` | Drop the task |
 | `z` | Snooze: out of the list for a time, unless something new happens |
+| `P` | Put it in a [project](docs/dashboard.md#projects): one row for everything that serves a goal, which `enter` opens and `esc` leaves |
 | `v` | Scroll back through the agent's screen (`ctrl-b`/`ctrl-f` by page), or [read it in nvim](docs/configuration.md#scroll-mode) |
 | `/` | Filter |
 | `tab` | Group by repository, or most urgent first |
@@ -118,7 +119,7 @@ The mouse works too: click to select, scroll the pane, drag over it to copy. The
 | **Task** | A named unit of work: a branch, its worktree and its agent session. `tam new NAME` makes one, `tam drop NAME` cleans it up. |
 | **Member** | One worktree of a task, with at most one agent. A task has one member per repository: `tam new feat -r api -r web` makes `feat/api` and `feat/web`. |
 | **Chat** | An agent session on a repository's main checkout, with no branch or worktree of its own: for questions, debugging, a deployment. `tam chat`, or `c` in the dashboard. Closed after 3 days without use, unless kept. |
-| **Project** | The tasks, chats and shells of one goal, kept together: one row in the list, with a chat that supervises it. `tam project new NAME`. |
+| **Project** | The tasks, chats and shells of one goal, kept together: one row in the list, with a chat that supervises it. `tam project new NAME`, or `P` in the dashboard. |
 | **Shell** | Your `$SHELL`, kept running by the daemon in a worktree, a main checkout or any directory. `tam shell`, or `s` in the dashboard. |
 | **Daemon** | Owns the agents and shells. Starts with your first command and exits 30 seconds after the last agent, shell and client are gone. |
 

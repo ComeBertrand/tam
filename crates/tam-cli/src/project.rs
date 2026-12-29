@@ -282,18 +282,12 @@ pub async fn new(new: NewProject) -> Result<()> {
         .run_chat_agent(&chat, SessionChoice::Current, new.prompt, vec![])
         .await;
     if let Err(e) = started {
-        let closed = async {
+        let undone = async {
             client.close_project(&project.id).await?;
-            client.close_chat(&chat.id).await
+            client.close_chat(&chat.id).await?;
+            anyhow::Ok(())
         };
-        let closed = match closed.await {
-            Ok(_) => "neither is left".to_string(),
-            Err(close) => format!("closing them failed too: {close:#}"),
-        };
-        return Err(e.context(format!(
-            "cannot start the agent of the chat that supervises project '{}' ({closed})",
-            project.name
-        )));
+        return Err(e.context(not_started(&project.name, undone.await)));
     }
     if new.json {
         let project = with_content(&mut client, &project).await?;
@@ -312,6 +306,16 @@ pub async fn new(new: NewProject) -> Result<()> {
     }
     println!("{made}. Attach with: tam attach {}", chat.id);
     Ok(())
+}
+
+/// The error when the agent of the chat made to supervise a new project
+/// cannot start. `undone`: whether closing the project and that chat worked.
+pub fn not_started(name: &str, undone: Result<()>) -> String {
+    let why = format!("the agent of the chat to supervise '{name}' did not start");
+    match undone {
+        Ok(()) => format!("No project was made: {why}"),
+        Err(e) => format!("Undoing project '{name}' failed too ({e:#}): {why}"),
+    }
 }
 
 fn named(project: &ProjectInfo) -> String {
@@ -516,9 +520,14 @@ pub async fn close(target: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// What a closed project leaves: `What was in it stays, on its own: 2 tasks,
-/// 1 chat.` (it has a chat at least: the one that supervised it).
+/// `chats` is at least 1, the one that supervised it: `counts` is never
+/// empty.
 pub fn left(tasks: usize, chats: usize, shells: usize) -> String {
+    let counts = counts(tasks, chats, shells);
+    format!("What was in it stays, on its own: {counts}.")
+}
+
+pub fn counts(tasks: usize, chats: usize, shells: usize) -> String {
     let parts = [(tasks, "task"), (chats, "chat"), (shells, "shell")];
     let parts = parts.into_iter().filter(|(n, _)| *n > 0);
     let parts: Vec<String> = parts
@@ -527,7 +536,7 @@ pub fn left(tasks: usize, chats: usize, shells: usize) -> String {
             n => format!("{n} {what}s"),
         })
         .collect();
-    format!("What was in it stays, on its own: {}.", parts.join(", "))
+    parts.join(", ")
 }
 
 fn print_json<T: Serialize>(doc: &T) -> Result<()> {

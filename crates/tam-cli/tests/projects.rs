@@ -48,7 +48,11 @@ async fn projects_from_the_command_line() {
         .await;
     env.config("");
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("neither is left"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("No project was made"),
+        "{}",
+        stderr(&out)
+    );
     let (_, doc) = env.json(&["ps", "--json"]).await;
     assert_eq!(doc["chats"].as_array().unwrap().len(), 1, "{doc}");
     assert_eq!(doc["projects"].as_array().unwrap().len(), 1, "{doc}");

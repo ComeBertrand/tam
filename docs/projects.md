@@ -32,6 +32,8 @@ NAME is the project's name or its id (p-…). ENTRY is a task's name, a chat's i
 shell's id. Every command takes --json.
 ```
 
+In the [dashboard](dashboard.md#projects), `P` puts the selected task, chat or shell in a project, a new one or one that is there. A project is one row there too: `enter` opens it, and the list is then the project's alone; `esc` comes back.
+
 ## What is in a project
 
 A task, a chat or a shell is in one project at most, and a project is in no other. These join a project by themselves:

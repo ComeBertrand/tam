@@ -1,8 +1,10 @@
-//! The list: the chats' section, the section of the shells on main
-//! checkouts, then a row per task under a header row per repository (or
-//! chats and tasks together, the most urgent first, those shells last), a
-//! row per member below a task with several, and a row per shell in a
-//! worktree below its member. Last, one row for the snoozed ones, theirs
+//! The list: the projects' section and the chats', the section of the shells
+//! on main checkouts, then a row per task under a header row per repository
+//! (or projects, chats and tasks together, the most urgent first, those
+//! shells last), a row per member below a task with several, and a row per
+//! shell in a worktree below its member. An open project has what is in it
+//! alone: the chat that supervises it first, then, grouped, its tasks, its
+//! other chats and its shells. Last, one row for the snoozed ones, theirs
 //! below it when it is open. Its columns fit the width: the least useful go
 //! first when it is narrow.
 
@@ -11,7 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, HighlightSpacing, Row as TableRow, Table, TableState};
 use ratatui::Frame;
-use tam_proto::{AgentInfo, AgentState, ShellInfo, Snooze};
+use tam_proto::{AgentInfo, AgentState, ProjectInfo, ShellInfo, Snooze};
 
 use crate::background;
 use crate::chat::{Chat, Closes};
@@ -98,7 +100,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         cols.push(Col::Note);
     }
     let cell = |row: &Row, col| match *row {
-        Row::Group(_) | Row::Chats | Row::Shells | Row::Snoozed { .. } => Line::default(),
+        Row::Projects | Row::Supervisor | Row::Group(_) => Line::default(),
+        Row::Chats | Row::Shells | Row::Snoozed { .. } => Line::default(),
+        Row::Project(project, status) => project_cell(col, project, status, app, now),
         Row::Chat(chat) => chat_cell(col, chat, app, now),
         Row::Shell { shell, tree } => shell_cell(col, shell, tree, app),
         Row::Task(task) => task_cell(col, task, app, now),
@@ -107,8 +111,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             member_cell(col, task, member, last, marked, app, now)
         }
     };
-    // Below the snoozed ones' head, every cell is dim but the name's: a task's
-    // or chat's is dimmed where it is made, the filter's matches standing out.
+    // Below the snoozed ones' head, every cell is dim but the name's: it is
+    // dimmed where it is made, the filter's matches standing out.
     let awake = rows
         .iter()
         .position(|row| matches!(row, Row::Snoozed { .. }))
@@ -140,6 +144,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .zip(cells)
         .map(|(row, cells)| match row {
+            Row::Projects => header_row("projects".into(), "", width, cols.len(), app),
+            Row::Supervisor => header_row("supervisor".into(), "", width, cols.len(), app),
             Row::Group(task) => header_row(app::repo_group(task), "", width, cols.len(), app),
             Row::Chats => header_row("chats".into(), "", width, cols.len(), app),
             Row::Shells => header_row("shells".into(), "", width, cols.len(), app),
@@ -152,23 +158,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 }
                 header_row(name, &after, width, cols.len(), app)
             }
-            // `chat_name` cuts the name: it knows what must stay after it.
-            Row::Chat(chat) => TableRow::new(cols.iter().zip(cells).map(|(&col, line)| {
-                Cell::from(match col {
-                    Col::Task => chat_name(chat, app, now, task_width),
-                    Col::Note => ellipsize(line, note_width),
-                    _ => line,
-                })
-            })),
             _ => {
                 let row_cells = cols.iter().zip(cells).map(|(&col, line)| {
-                    Cell::from(match col {
-                        Col::Task => ellipsize(line, task_width),
-                        Col::Note => ellipsize(line, note_width),
+                    Cell::from(match (col, row) {
+                        // `ellipsize` would cut the mark after the name.
+                        (Col::Task, Row::Chat(chat)) => chat_name(chat, app, now, task_width),
+                        (Col::Task, _) => ellipsize(line, task_width),
+                        (Col::Note, _) => ellipsize(line, note_width),
                         _ => line,
                     })
                 });
-                let marked = matches!(row, Row::Task(task) if app.marked.contains(&task.name));
+                let marked = match row {
+                    Row::Task(task) => is_marked(app, Pick::Task, &task.name),
+                    Row::Chat(chat) => is_marked(app, Pick::Chat, &chat.info.id),
+                    Row::Shell { shell, .. } => is_marked(app, Pick::Shell, &shell.id),
+                    _ => false,
+                };
                 TableRow::new(row_cells).style(match marked {
                     true => t.marked,
                     false => Style::new(),
@@ -189,6 +194,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     // The selected entry's rows, from its group's header when it is the
     // first in it, to a task's last member or shell.
     let selected_row = rows.iter().position(|r| match (r, &selected) {
+        (Row::Project(p, _), Some(Pick::Project(id))) => p.id == *id,
         (Row::Task(t), Some(Pick::Task(name))) => t.name == *name,
         (Row::Chat(c), Some(Pick::Chat(id))) => c.info.id == *id,
         (Row::Shell { shell, .. }, Some(Pick::Shell(id))) => shell.id == *id,
@@ -197,9 +203,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     });
     let block = selected_row.map(|i| {
         let header = i > 0
-            && matches!(
+            && !matches!(
                 rows[i - 1],
-                Row::Group(_) | Row::Chats | Row::Shells | Row::Snoozed { .. }
+                Row::Project(..)
+                    | Row::Chat(_)
+                    | Row::Task(_)
+                    | Row::Member { .. }
+                    | Row::Shell { .. }
             );
         let start = if header { i - 1 } else { i };
         let below = match rows[i] {
@@ -228,13 +238,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let row_tasks: Vec<Option<(usize, Option<String>)>> = rows
         .iter()
         .map(|row| match row {
+            Row::Projects | Row::Supervisor => None,
             Row::Group(_) | Row::Chats | Row::Shells => None,
             Row::Task(_) => {
                 task = index;
                 index += 1;
                 Some((task, None))
             }
-            Row::Chat(_) | Row::Shell { .. } | Row::Snoozed { .. } => {
+            Row::Project(..) | Row::Chat(_) | Row::Shell { .. } | Row::Snoozed { .. } => {
                 index += 1;
                 Some((index - 1, None))
             }
@@ -274,8 +285,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 }
 
-/// A section's header row: its name (the repositories, `chats`, `shells`
-/// or `snoozed`), what is said of it (`after`, dim), and a rule to the
+/// A section's header row: its name (the repositories, `projects`, `chats`,
+/// `shells`, `snoozed`…), what is said of it (`after`, dim), and a rule to the
 /// list's edge.
 fn header_row(name: String, after: &str, width: u16, cols: usize, app: &App) -> TableRow<'static> {
     let t = theme::get();
@@ -297,8 +308,7 @@ fn header_row(name: String, after: &str, width: u16, cols: usize, app: &App) -> 
     TableRow::new([Cell::from(Line::from(spans)).column_span(cols as u16)])
 }
 
-/// A task's or member's name, the characters the filter matched
-/// highlighted.
+/// A name, the characters the filter matched highlighted.
 fn name_line(name: &str, query: &str, style: Style) -> Line<'static> {
     match fuzzy::fuzzy(query, name).filter(|m| !m.positions.is_empty()) {
         Some(m) => fuzzy::highlight(
@@ -393,16 +403,54 @@ fn until(snooze: Option<&Snooze>) -> Option<Span<'static>> {
     Some(Span::styled(format!("  until {until}"), dim))
 }
 
+fn is_marked(app: &App, of: fn(String) -> Pick, id: &str) -> bool {
+    // Asked of each row at each draw: most often there is no mark.
+    !app.marked.is_empty() && app.marked.contains(&of(id.to_string()))
+}
+
+/// What comes before the name of a marked row: said without colours too.
+fn mark() -> Span<'static> {
+    Span::styled("✓ ", Style::new().fg(theme::get().accent).bold())
+}
+
+/// A project's cells: how it goes and since when, and its name; nothing of
+/// what is in it.
+fn project_cell(
+    col: Col,
+    project: &ProjectInfo,
+    status: TaskStatus,
+    app: &App,
+    now: u64,
+) -> Line<'static> {
+    let dim = Style::new().fg(theme::get().muted);
+    match col {
+        Col::Status => status_cell(status, app.spin),
+        Col::Age => match app.project_since(&project.id) {
+            Some(since) => Line::styled(age(now.saturating_sub(since)), dim).right_aligned(),
+            None => Line::default(),
+        },
+        Col::Task => {
+            let style = match project.snooze {
+                Some(_) => dim,
+                None => Style::new().add_modifier(Modifier::BOLD),
+            };
+            let mut line = name_line(&project.name, app.filter.value(), style);
+            line.spans.extend(until(project.snooze.as_deref()));
+            line
+        }
+        Col::Branch if app.order == Order::Attention => Line::styled("project", dim),
+        Col::Repo | Col::Branch | Col::Ctx | Col::Note => Line::default(),
+    }
+}
+
 /// A task's row: its only member's, or for a task with several, its name
 /// alone: a status belongs to an agent, and the members' rows below have
 /// theirs. A snoozed one's name is dimmed, then comes the time it wakes, if
 /// it has one.
 fn task_cell(col: Col, task: &Task, app: &App, now: u64) -> Line<'static> {
     let mut line = own_task_cell(col, task, app, now);
-    // Marked with `space`: said without colours too.
-    if col == Col::Task && app.marked.contains(&task.name) {
-        let mark = Span::styled("✓ ", Style::new().fg(theme::get().accent).bold());
-        line.spans.insert(0, mark);
+    if col == Col::Task && is_marked(app, Pick::Task, &task.name) {
+        line.spans.insert(0, mark());
     }
     line
 }
@@ -495,6 +543,7 @@ fn chat_cell(col: Col, chat: &Chat, app: &App, now: u64) -> Line<'static> {
         Col::Repo => Line::raw(chat.info.repo.clone()),
         Col::Branch => match app.order {
             Order::Repo => Line::styled(chat.info.repo.clone(), dim),
+            Order::Attention if app.is_supervisor(chat) => Line::styled("supervisor", dim),
             Order::Attention => Line::styled("chat", dim),
         },
         Col::Ctx => agent
@@ -521,7 +570,10 @@ fn shell_cell(col: Col, shell: &ShellInfo, tree: Option<Branch>, app: &App) -> L
     let dim = Style::new().fg(t.muted);
     let Some(tree) = tree else {
         return match col {
-            Col::Task => Line::from(shell_name(shell)),
+            Col::Task => {
+                let marked = is_marked(app, Pick::Shell, &shell.id).then(mark);
+                Line::from_iter(marked.into_iter().chain(shell_name(shell)))
+            }
             Col::Repo => Line::raw(crate::shell::where_(shell)),
             Col::Branch => match app.order {
                 Order::Repo => Line::styled(crate::shell::where_(shell), dim),
@@ -566,8 +618,19 @@ fn shell_name(shell: &ShellInfo) -> Vec<Span<'static>> {
 /// and its mark, in `width` columns. The name is cut, never the mark: `◔` (in
 /// its last day, the name dimmed) or `∞` (kept). A snoozed one's name is
 /// dimmed; the time it wakes, if any, follows the mark, and all of it is then
-/// cut as one.
+/// cut as one. Before it all, `✓` when the user marked it.
 fn chat_name(chat: &Chat, app: &App, now: u64, width: u16) -> Line<'static> {
+    if !is_marked(app, Pick::Chat, &chat.info.id) {
+        return own_chat_name(chat, app, now, width);
+    }
+    let mark = mark();
+    let room = width.saturating_sub(mark.width() as u16);
+    let mut line = own_chat_name(chat, app, now, room);
+    line.spans.insert(0, mark);
+    line
+}
+
+fn own_chat_name(chat: &Chat, app: &App, now: u64, width: u16) -> Line<'static> {
     let t = theme::get();
     let info = &chat.info;
     let closes = Closes::of(info, now);
@@ -598,7 +661,7 @@ fn chat_name(chat: &Chat, app: &App, now: u64, width: u16) -> Line<'static> {
 
 /// A status: its mark and name; a working agent's mark turns (`spin`: the
 /// frame).
-fn status_cell(status: TaskStatus, spin: Option<usize>) -> Line<'static> {
+pub(super) fn status_cell(status: TaskStatus, spin: Option<usize>) -> Line<'static> {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let (text, color) = status_display(&status);
     if let (TaskStatus::Run, Some(frame)) = (status, spin) {

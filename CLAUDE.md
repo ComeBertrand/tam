@@ -953,7 +953,9 @@ adopt). `tam-cli` depends on all three.
   drop dialogs of a task with several members offer the focused member alone
   (`m`, `M` with its branch; `MemberChoice`), sent by member id: `<task>/<member>`
   could name another task.
-- **Task list** — `tui/table.rs` draws `App::rows`: the chats' section
+- **Task list** — `tui/table.rs` draws `App::rows`, those of the view shown (the
+  main one, or the open project's: see Projects in the dashboard): the projects'
+  section or the supervisor's, the chats'
   (`Row::Chats`, then a `Row::Chat` each, in creation order), the section
   of the shells on main checkouts (`Row::Shells`, then a `Row::Shell`
   each), then a header row per
@@ -970,8 +972,8 @@ adopt). `tam-cli` depends on all three.
   scroll between draws so the selected task's member and shell rows (and its group's
   header) stay in view. `gg`/`G` select the first/last entry
   (`App::pending_g`); `j`/`k` go from the chats to the tasks, through the
-  shells; the dashboard starts on the top entry (`set_chats`, `set_shells`,
-  then `set_tasks`). `tab`
+  shells; the dashboard starts on the top entry (`set_projects`, `set_chats`,
+  `set_shells`, then `set_tasks`). `tab`
   (`App::toggle_order`, `Order`) switches to attention first: no groups,
   chats and tasks in one list (`Entry::urgency`), a REPO column. Columns: status and time in it
   (`state_since`, else the task's `last_activity`), task, branch
@@ -1036,7 +1038,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x`, `z`, `space`, `M` and `S` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x`, `z`, `space`, `M`, `S` and `P` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it but the agents' hooks and
   inbox, run before it), the key runs the
@@ -1523,13 +1525,42 @@ adopt). `tam-cli` depends on all three.
   what the daemon lists with its projects: `ps::ps` prints a row per project
   and the rest, `tam ps PROJECT` its content alone; `ps --json` keeps
   everything, with `project` (its name) on each entry and `projects`.
+- **Projects in the dashboard (#116)** — `tui/projects.rs`. `App::projects`, from
+  `ListProjects` at start, then the events. The list shows one view at a time:
+  `App::project` is the open one's id, `None` the main view.
+  `App::visible_entries` and `rows` take what is in it (`in_view`): the main
+  view has a row per project (`Row::Projects`, `Entry::Project`,
+  `Pick::Project(id)`), then what is in none; an open one its supervisor
+  (`Row::Supervisor`, first in either order until attention sorts it), then its
+  tasks, chats and shells. An entry whose project the list does not have (yet, or
+  any more) is in the main view, so nothing is ever in neither. A project's row
+  has no agent (`App::focused` is `None`): its status is the most urgent inside
+  (`project_status`, not a snoozed one's), the time in it, the pane a list
+  (`pane`). `enter`, a click on the selected row, and whatever must show an entry
+  (`App::reveal`, `follow`, `a`) go through `show_view`, which keeps how each view
+  was left (`App::left`: selection and scroll); `open_project` goes back there,
+  the supervisor the first time. `esc` in the list, so the leave key too, is
+  `step_back`: the filter, then the marks, then `leave_project`. An open project
+  that closes leaves for the main view (`remove_project`). The filter finds a
+  project by what is inside (`finds_inside`) and stays on opening it when it does.
+  Counts, "need you" and the spinner are the view's (`heads`); `a` takes every
+  view's (`requests`).
+  Marks (`App::marked`: `Pick`s, in marking order) are on tasks, chats and shells
+  in no worktree, for `P` and `M`, those of the view alone (`marks`); a chat
+  that comes to supervise loses its mark (`prune_marks`). `P` (`ask`):
+  `Mode::PickProject` lists `+ new project`, the projects, `take out of …`; a new
+  one is made of the chat among them (`Supervisor::Chat`), else of a new chat on a
+  repository to pick (`Purpose::Project`), then named (`Mode::NameProject`, `N`'s
+  too, which stays open on what the daemon refuses). `create` starts that chat's
+  agent, undoing both when it cannot; `d` is `Mode::ConfirmCloseProject`. What is
+  made in an open project has its id in the request: the dashboard's client is
+  the user, with no agent to join by.
 - **Merge and split in the dashboard (#122)** — `tui/moves.rs`. `space` marks
-  the selected task (`App::marked`: names, in marking order; `mark`), or says
-  marks are for tasks; `esc` in the list (so the leave key too) takes them all
-  off, `remove_task` and `set_tasks` those of tasks gone. A marked row has `✓`
-  before its name and the theme's `marked` style (`table::render`: the task's
-  own row only). `M` (`ask_merge`: the marked ones but the selected task, into
-  it) and `S` (`ask_split`: `App::focused_member`) open `Mode::Move`
+  the selected entry (see Projects in the dashboard; `mark`); `esc` takes the
+  marks off, `prune_marks` those of what is gone. A marked row has `✓`
+  before its name and the theme's `marked` style (`table::render`: the
+  entry's own row only). `M` (`ask_merge`: the marked tasks but the selected one,
+  into it; a marked chat or shell is refused) and `S` (`ask_split`: `App::focused_member`) open `Mode::Move`
   (`MoveDialog { what: Move::Merge | Split, name, refused }`), the name
   prefilled with the task's the key was pressed on (the owner's choice: a split
   has to change it), or say in the status line why not: nothing marked, an
@@ -1865,6 +1896,14 @@ cargo test
   selection as one leaves or comes back, git left alone, `reveal`), `log.rs`
   (the time typed counted, never named). The CLI's
   tests of #114 share `tests/common` too: the real `tam`, one test per file.
+- Projects in the dashboard: `tui/projects.rs` (opening and leaving, what `esc` and
+  the filter do level by level, events moving entries from one view to the other,
+  a close, `P` on each kind of row and on marks, who supervises a new one, the
+  keys of a project's row, `a` and the mouse across views), `ui.rs` on
+  `project_dashboard()` (both views in either order, the header, the pane, the
+  dialogs, the footer and help, every mode), `log.rs`. Making one, with a chat of
+  its own or not, what is created inside, an agent that cannot start: by hand in
+  the sandbox, against a live daemon and `scripts/demo/bin/claude`.
 - Projects: `ledger/projects.rs` (folding and compaction, a chat made with its
   project in one write, close, the supervisor and its clock, a snooze, merge
   and split, names, a lost line), the daemon's `tests/projects.rs` (`World`:

@@ -8,6 +8,7 @@ pub(crate) mod keys;
 mod log;
 mod moves;
 mod peek;
+mod projects;
 mod seen;
 mod snooze;
 mod table;
@@ -31,7 +32,7 @@ use crossterm::terminal::{
 use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tam_proto::{ServerMessage, ShellInfo, ShellPlace};
+use tam_proto::{ProjectInfo, ServerMessage, ShellInfo, ShellPlace};
 use tam_worktree::approval::{self, Pending};
 
 use crate::chat::{self as chats, Chat, Closes};
@@ -51,6 +52,7 @@ use self::app::{
 use self::input::TextInput;
 use self::keys::LeaveKey;
 use self::peek::{Peek, Scroll};
+use self::projects::ProjectPicker;
 use self::snooze::SnoozeDialog;
 
 /// Actions returned from the event loop.
@@ -105,8 +107,8 @@ enum Action {
         label: String,
         name: Option<String>,
     },
-    /// Put a task (by name) or a chat (by id) out of the list, until then
-    /// or without an end.
+    /// Put a task (by name), a chat or a project (by id) out of the list,
+    /// until then or without an end.
     Snooze {
         target: String,
         label: String,
@@ -120,6 +122,21 @@ enum Action {
     /// Merge tasks, or split a member off its task: `name` is what it makes.
     Move {
         what: moves::Move,
+        name: String,
+    },
+    /// Put these entries in a project (its id), or take them out of the open
+    /// one.
+    PlaceInProject {
+        into: Option<String>,
+        entries: Vec<Pick>,
+    },
+    /// Make a project, or give one another name.
+    NameProject {
+        what: projects::Naming,
+        name: String,
+    },
+    CloseProject {
+        id: String,
         name: String,
     },
     /// Name a shell (`None`: its number again).
@@ -140,8 +157,6 @@ enum Action {
         force: bool,
         delete_branch: bool,
     },
-    /// Open the repository picker, for a new task or chat, or where a new
-    /// shell opens.
     PickRepo(Purpose),
     /// The sessions a new chat in this repository (its main checkout) can
     /// start from.
@@ -215,7 +230,7 @@ pub async fn run() -> Result<()> {
     // Subscribe before the snapshot: a change racing it is applied after.
     client.subscribe().await?;
 
-    let (tasks, chats, shells) = build_lists(&mut client).await?;
+    let (projects, tasks, chats, shells) = build_lists(&mut client).await?;
 
     let mut stdout = std::io::stdout();
     terminal::enable_raw_mode().context("failed to enable raw mode")?;
@@ -240,6 +255,7 @@ pub async fn run() -> Result<()> {
     app.leave = config.leave_key;
     app.scroll_mode = config.scroll_mode;
     // In the list's order: the selection starts on its top entry.
+    app.set_projects(projects);
     app.set_chats(chats);
     app.set_shells(shells);
     app.set_tasks(tasks);
@@ -684,6 +700,21 @@ async fn run_loop(
                         moves::run(client, app, &what, &name).await;
                         screen_moved = true;
                     }
+                    Action::PlaceInProject { into, entries } => {
+                        projects::place(client, app, into.as_deref(), &entries).await;
+                    }
+                    Action::NameProject { what, name } => {
+                        projects::name(client, app, &what, &name).await;
+                        screen_moved = true;
+                        // As for the enter that gives the pane the keyboard:
+                        // the keys queued behind it are dropped.
+                        if matches!(app.mode, Mode::Terminal { .. }) {
+                            break 'act Flow::Break;
+                        }
+                    }
+                    Action::CloseProject { id, name } => {
+                        projects::close(client, app, &id, &name).await;
+                    }
                     Action::StopAgent { id, label } => {
                         stop_agent(client, app, &id, &label).await?;
                         screen_moved = true;
@@ -862,10 +893,9 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         return Action::None;
     }
     // Outside the pane the leave key is esc: it closes what is open (a
-    // dialog, a prompt, the help), and in the list, where it is pressed to
-    // be sure to be there, only takes the marks off. Never what its letter
-    // does: ctrl-x is no stop, ctrl-y no drop's yes, in a prompt no editing
-    // key.
+    // dialog, a prompt, the help), and in the list goes out one level at a
+    // time (`App::step_back`). Never what its letter does: ctrl-x is no stop,
+    // ctrl-y no drop's yes, in a prompt no editing key.
     let key = match app.mode {
         Mode::Terminal { .. } | Mode::Scroll { .. } | Mode::Editor { .. } => key,
         _ if app.leave.matches(key) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -886,10 +916,13 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             app.mode = Mode::Normal;
             Action::None
         }
-        Mode::PickRepo(..) => handle_picker_key(key, app, config),
+        Mode::PickRepo(..) => handle_picker_key(key, app),
         Mode::PickSession(_) => handle_session_key(key, app),
         Mode::Snooze(_) => handle_snooze_key(key, app),
         Mode::Move(_) => moves::handle_key(key, app),
+        Mode::PickProject(_) => projects::handle_pick_key(key, app),
+        Mode::NameProject(_) => projects::handle_name_key(key, app),
+        Mode::ConfirmCloseProject { .. } => projects::handle_close_key(key, app),
         Mode::Answer(_) => handle_answer_key(key, app),
         Mode::Terminal { .. } => handle_terminal_key(key, app),
         Mode::Scroll { .. } => handle_scroll_key(key, app),
@@ -902,9 +935,9 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
 }
 
 /// A paste outside the pane: text for the prompt being typed in (the
-/// filter, a picker's, a snooze's time, a task, chat or shell name, a path),
-/// its line ends and other control characters left out. Anywhere else it is
-/// dropped: read as keys, it would run the dashboard's commands.
+/// filter, a picker's, a snooze's time, a name, a path), its line ends and
+/// other control characters left out. Anywhere else it is dropped: read as
+/// keys, it would run the dashboard's commands.
 fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
     let prompt = app.filter_active
         || matches!(
@@ -913,6 +946,8 @@ fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
                 | Mode::PickSession(_)
                 | Mode::Snooze(_)
                 | Mode::Move(_)
+                | Mode::PickProject(_)
+                | Mode::NameProject(_)
                 | Mode::NewTaskEnterName { .. }
                 | Mode::SpawnEnterPath(..)
                 | Mode::RenameChat { .. }
@@ -1007,6 +1042,9 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         .map(|c| (c.info.clone(), c.agent.is_some()));
     // On a shell, `x` and `d` ask to close it.
     let close_shell = app.selected_shell().map(|s| close_shell_dialog(app, s));
+    let project = app.selected_project().cloned();
+    let supervises = app.selected_chat().and_then(|c| app.supervised(&c.info.id));
+    let supervises = supervises.map(|p| p.name.clone());
     match (key.code, key.modifiers) {
         (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
         // Keys typed by habit (ctrl-u/d/b/f scroll in vim or a pager, ctrl-z
@@ -1037,8 +1075,13 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             moves::ask_split(app);
             Action::None
         }
+        (KeyCode::Char('P'), _) => projects::ask(app),
         (KeyCode::Esc, _) => {
-            app.marked.clear();
+            app.step_back();
+            Action::None
+        }
+        (KeyCode::Enter, _) if project.is_some() => {
+            app.open_project(&project.expect("a project").id);
             Action::None
         }
         // The agent's (or shell's) terminal on the whole screen; a chat's
@@ -1144,6 +1187,22 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             app.cycle_member(-1);
             Action::None
         }
+        (KeyCode::Char('d'), _) if project.is_some() => {
+            let ProjectInfo { id, name, .. } = project.expect("a project");
+            app.mode = Mode::ConfirmCloseProject { id, name };
+            Action::None
+        }
+        (KeyCode::Char('d' | 'p'), _) if supervises.is_some() => {
+            let name = supervises.unwrap_or_default();
+            let why = match key.code {
+                KeyCode::Char('d') => {
+                    format!("It supervises '{name}': esc, then d on the project closes that first")
+                }
+                _ => format!("It supervises '{name}': never closed by itself"),
+            };
+            app.set_status(why, Duration::from_secs(4));
+            Action::None
+        }
         // A chat: close it, once confirmed.
         (KeyCode::Char('d'), _) if chat.is_some() => {
             let (info, _) = chat.expect("a chat");
@@ -1162,7 +1221,9 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             None => Action::None,
         },
         (KeyCode::Char('N'), _) => {
-            if let Some((info, _)) = chat {
+            if let Some(project) = project {
+                projects::ask_rename(app, &project);
+            } else if let Some((info, _)) = chat {
                 app.mode = Mode::RenameChat {
                     label: info.label(),
                     name: TextInput::from(info.name.as_deref().unwrap_or("")),
@@ -1237,16 +1298,26 @@ fn full_screen(app: &mut App) -> Action {
     }
 }
 
-/// `z`: ask until when to snooze the selected task or chat, or wake it. A
-/// shell has no snooze: its task has.
+/// `z`: ask until when to snooze the selected task, chat or project, or wake
+/// it. A shell has no snooze: its task has; nor has the chat that supervises
+/// a project: the project has.
 fn snooze_or_wake(app: &mut App) -> Action {
     let Some(entry) = app.selected_entry() else {
         return Action::None;
     };
     let (label, snoozed) = (entry.label(), entry.snooze().is_some());
     let target = match entry {
+        Entry::Project(project, _) => project.id.clone(),
         Entry::Task(task) => task.name.clone(),
-        Entry::Chat(chat) => chat.info.id.clone(),
+        Entry::Chat(chat) => {
+            if let Some(project) = app.supervised(&chat.info.id) {
+                let name = &project.name;
+                let why = format!("It supervises '{name}': esc, then z on the project");
+                app.set_status(why, Duration::from_secs(4));
+                return Action::None;
+            }
+            chat.info.id.clone()
+        }
         Entry::Shell(_) | Entry::Snoozed { .. } => return Action::None,
     };
     if snoozed {
@@ -1447,7 +1518,20 @@ fn handle_filter_key(key: KeyEvent, app: &mut App) -> Action {
     Action::None
 }
 
-fn handle_picker_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
+fn handle_picker_key(key: KeyEvent, app: &mut App) -> Action {
+    match key.code {
+        KeyCode::Enter => return handle_picker_enter(app),
+        // Several repositories make one task; a chat is in one.
+        KeyCode::Tab if matches!(app.mode, Mode::PickRepo(_, Purpose::Task)) => {
+            picker_mut(app, PickerState::toggle_mark)
+        }
+        _ => picker_key(key, app),
+    }
+    Action::None
+}
+
+/// The keys all pickers share; `enter` is each one's own.
+fn picker_key(key: KeyEvent, app: &mut App) {
     match key.code {
         KeyCode::Esc => app.mode = Mode::Normal,
         KeyCode::Down => picker_mut(app, PickerState::select_next),
@@ -1459,17 +1543,11 @@ fn handle_picker_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
             picker_mut(app, PickerState::select_prev)
         }
-        KeyCode::Enter => return handle_picker_enter(app, config),
-        // Several repositories make one task; a chat is in one.
-        KeyCode::Tab if matches!(app.mode, Mode::PickRepo(_, Purpose::Task)) => {
-            picker_mut(app, PickerState::toggle_mark)
-        }
         KeyCode::Tab => {}
         _ => picker_mut(app, |p| {
             p.edit(key);
         }),
     }
-    Action::None
 }
 
 fn handle_new_task_name_key(key: KeyEvent, app: &mut App) -> Action {
@@ -1497,7 +1575,7 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
     let Mode::SpawnEnterPath(input, purpose) = &mut app.mode else {
         return Action::None;
     };
-    let purpose = *purpose;
+    let purpose = purpose.clone();
     match key.code {
         KeyCode::Esc => app.mode = Mode::Normal,
         KeyCode::Enter => {
@@ -1528,6 +1606,7 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
                     }
                 }
                 (Ok(root), Purpose::Chat) => return Action::ChatHistory { dir: root },
+                (Ok(root), Purpose::Project(entries)) => projects::picked(app, root, entries),
                 (Ok(_), Purpose::Shell) => unreachable!("a shell opens in any directory"),
                 (Err(e), _) => app.set_status(e, Duration::from_secs(5)),
             }
@@ -1540,10 +1619,10 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
 }
 
 /// A click or the wheel: in the task list, select (a member's row focuses
-/// that member, the snoozed ones' head folds or unfolds them) or move the
-/// selection; over the pane, scroll the agent's screen (nvim's window, when
-/// it reads it); in a picker or the snooze dialog, highlight or move. A
-/// click closes the help.
+/// that member, the snoozed ones' head folds or unfolds them, the project
+/// already selected opens) or move the selection; over the pane, scroll the
+/// agent's screen (nvim's window, when it reads it); in a picker or the snooze
+/// dialog, highlight or move. A click closes the help.
 fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
     let at = ratatui::layout::Position::new(mouse.column, mouse.row);
     let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
@@ -1578,7 +1657,9 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
             app.mode = Mode::Normal;
             return Action::None;
         }
-        Mode::PickRepo(picker, _) | Mode::PickSession(SessionPicker { picker, .. }) => {
+        Mode::PickRepo(picker, _)
+        | Mode::PickSession(SessionPicker { picker, .. })
+        | Mode::PickProject(ProjectPicker { picker, .. }) => {
             match (mouse.kind, app.hits.picker) {
                 (MouseEventKind::ScrollDown, _) => picker.select_next(),
                 (MouseEventKind::ScrollUp, _) => picker.select_prev(),
@@ -1627,9 +1708,12 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
         MouseEventKind::Down(MouseButton::Left) if in_list => {
             let row = usize::from(at.y - app.hits.list.y);
             if let Some(Some((index, member))) = app.hits.rows.get(row).cloned() {
+                let before = app.pick();
                 app.select_at(index, member);
-                if app.pick() == Some(Pick::Snoozed) {
-                    app.fold_snoozed(!app.snoozed_open);
+                match app.pick() {
+                    Some(Pick::Snoozed) => app.fold_snoozed(!app.snoozed_open),
+                    Some(Pick::Project(id)) if before == app.pick() => app.open_project(&id),
+                    _ => {}
                 }
             }
             Action::None
@@ -2055,10 +2139,10 @@ fn handle_answer_key(key: KeyEvent, app: &mut App) -> Action {
     }
 }
 
-/// Apply `f` to the open picker (the repositories', or a new chat's
-/// sessions).
 fn picker_mut(app: &mut App, f: impl FnOnce(&mut PickerState)) {
-    if let Mode::PickRepo(p, _) | Mode::PickSession(SessionPicker { picker: p, .. }) = &mut app.mode
+    if let Mode::PickRepo(p, _)
+    | Mode::PickSession(SessionPicker { picker: p, .. })
+    | Mode::PickProject(ProjectPicker { picker: p, .. }) = &mut app.mode
     {
         f(p)
     }
@@ -2069,16 +2153,6 @@ fn picker_mut(app: &mut App, f: impl FnOnce(&mut PickerState)) {
 /// filter and moves as in the repository picker (tab picks nothing).
 fn handle_session_key(key: KeyEvent, app: &mut App) -> Action {
     match key.code {
-        KeyCode::Esc => app.mode = Mode::Normal,
-        KeyCode::Down => picker_mut(app, PickerState::select_next),
-        KeyCode::Up => picker_mut(app, PickerState::select_prev),
-        KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => {
-            picker_mut(app, PickerState::select_next)
-        }
-        KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
-            picker_mut(app, PickerState::select_prev)
-        }
-        KeyCode::Tab => {}
         KeyCode::Enter => {
             let Mode::PickSession(sessions) = &app.mode else {
                 return Action::None;
@@ -2094,9 +2168,7 @@ fn handle_session_key(key: KeyEvent, app: &mut App) -> Action {
                 session: (id != NEW_SESSION).then_some(id),
             };
         }
-        _ => picker_mut(app, |p| {
-            p.edit(key);
-        }),
+        _ => picker_key(key, app),
     }
     Action::None
 }
@@ -2105,10 +2177,11 @@ fn handle_session_key(key: KeyEvent, app: &mut App) -> Action {
 // New task flow
 // ---------------------------------------------------------------------------
 
-/// Open the repository picker at once (the repositories found last time, while
-/// they are looked for again), for a new task or chat. For a shell, the
-/// first item is where the selection is, its name in the filter (see
-/// [`PickerState::prefill`]: `s` `enter` opens a shell there), then home.
+/// Open the repository picker at once, with the repositories found last time
+/// while they are looked for again. For a shell, the first item is where the
+/// selection is, then home; for a new project, the repository of the first
+/// entry that goes in it. That item's name is in the filter (see
+/// [`PickerState::prefill`]): `s` `enter` opens a shell there.
 fn start_pick_repo(app: &mut App, purpose: Purpose) {
     let cwd = std::env::current_dir().ok();
     let cwd_display = cwd
@@ -2116,8 +2189,9 @@ fn start_pick_repo(app: &mut App, purpose: Purpose) {
         .map(|p| ui::shorten_home(&p.display().to_string()))
         .unwrap_or_else(|| ".".into());
     let home = dirs::home_dir();
-    let here = match purpose {
+    let here = match &purpose {
         Purpose::Shell => shell_here(app),
+        Purpose::Project(entries) => projects::here(app, entries),
         Purpose::Task | Purpose::Chat => None,
     };
 
@@ -2152,6 +2226,7 @@ fn start_pick_repo(app: &mut App, purpose: Purpose) {
         Purpose::Task => "Pick repository",
         Purpose::Chat => "New chat · pick a repository",
         Purpose::Shell => "New shell · where",
+        Purpose::Project(_) => "New project · its chat's repository",
     };
     let mut picker = PickerState::new(title, items);
     picker.loading = true;
@@ -2186,15 +2261,19 @@ fn discover_repos() -> Vec<PickerItem> {
 
 /// Enter in the repository picker: the repositories picked with tab, else the
 /// highlighted one (or the path entry).
-fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
+fn handle_picker_enter(app: &mut App) -> Action {
     let Mode::PickRepo(picker, purpose) = &app.mode else {
         return Action::None;
     };
-    let purpose = *purpose;
+    let purpose = purpose.clone();
     if purpose == Purpose::Shell {
         return shell_picked(app);
     }
-    // A chat: the highlighted repository.
+    let here = match &picker.here {
+        Some(ShellPlace::Checkout(dir) | ShellPlace::Dir(dir)) => dir.clone(),
+        _ => PathBuf::new(),
+    };
+    // Several are for a task only: otherwise the highlighted one.
     let ids = if picker.marked.is_empty() || purpose != Purpose::Task {
         match picker.selected_item() {
             Some(item) => vec![item.id.clone()],
@@ -2211,10 +2290,10 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
 
     let mut roots: Vec<PathBuf> = Vec::new();
     for id in ids {
-        let dir = if id == "__cwd__" {
-            std::env::current_dir().unwrap_or_default()
-        } else {
-            PathBuf::from(&id)
+        let dir = match id.as_str() {
+            "__cwd__" => std::env::current_dir().unwrap_or_default(),
+            HERE => here.clone(),
+            path => PathBuf::from(path),
         };
         match repository(&dir) {
             // A repository and one of its worktrees: one member.
@@ -2231,6 +2310,12 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
             return roots
                 .pop()
                 .map_or(Action::None, |dir| Action::ChatHistory { dir })
+        }
+        Purpose::Project(entries) => {
+            if let Some(dir) = roots.pop() {
+                projects::picked(app, dir, entries);
+            }
+            return Action::None;
         }
         Purpose::Shell => unreachable!("see shell_picked"),
         Purpose::Task => {}
@@ -2357,8 +2442,8 @@ async fn refresh_detail(client: &mut Client, app: &mut App) {
     let (runs, of) = match &pick {
         Pick::Task(name) => (client.get_task(name).await.map(|(_, runs)| runs), name),
         Pick::Chat(id) => (client.get_chat(id).await.map(|(_, runs)| runs), id),
-        // Neither has runs or messages.
-        Pick::Shell(_) | Pick::Snoozed => {
+        // None of these has runs or messages.
+        Pick::Project(_) | Pick::Shell(_) | Pick::Snoozed => {
             app.detail = Some(TaskDetail::of(pick));
             return;
         }
@@ -2393,9 +2478,10 @@ async fn unwatch_screen(client: &mut Client, app: &mut App) {
 // ---------------------------------------------------------------------------
 
 /// Create worktrees on branch `name` in the repositories `dirs` (main
-/// checkouts; the daemon does it, all or nothing): a new task, or more members of the task
-/// `name` if it exists. Then start an agent in each new member, once its
-/// worktree is set up (`.tam.toml`, when configured).
+/// checkouts; the daemon does it, all or nothing): a new task, part of the
+/// open project if one is, or more members of the task `name` if it exists.
+/// Then start an agent in each new member, once its worktree is set up
+/// (`.tam.toml`, when configured).
 async fn do_new_task(
     client: &mut Client,
     app: &mut App,
@@ -2420,7 +2506,10 @@ async fn do_new_task(
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => {
             notes = repos::diverged_notes(&members);
-            client.create_members(name, members, None, join, None).await
+            // One that is there stays in the project it is in.
+            let project = app.project.clone().filter(|_| !join);
+            let created = client.create_members(name, members, None, join, project.as_deref());
+            created.await
         }
         Err(e) => Err(e),
     };
@@ -2677,7 +2766,8 @@ async fn open_chat_history(client: &mut Client, app: &mut App, dir: PathBuf) {
 }
 
 /// Make a chat in the repository `dir`, resuming `session` (else a new
-/// one), start its agent and give it the keyboard (see `App::starting`).
+/// one), start its agent and give it the keyboard (see `App::starting`). It
+/// is part of the open project, if one is.
 /// A chat whose agent cannot start is closed again: it never ran, and it
 /// would hold the session. Shown without the filter when it would hide it.
 async fn create_chat(client: &mut Client, app: &mut App, dir: &Path, session: Option<String>) {
@@ -2687,10 +2777,9 @@ async fn create_chat(client: &mut Client, app: &mut App, dir: &Path, session: Op
             lines: format!("{e:#}").lines().map(str::to_string).collect(),
         };
     };
-    let chat = match client
-        .create_chat(dir, None, session.as_deref(), None)
-        .await
-    {
+    let project = app.project.clone();
+    let created = client.create_chat(dir, None, session.as_deref(), project.as_deref());
+    let chat = match created.await {
         Ok(chat) => chat,
         Err(e) => return failed(app, e),
     };
@@ -2744,9 +2833,11 @@ async fn close_chat(client: &mut Client, app: &mut App, id: &str, label: &str) {
 
 /// Open a shell `on` a member's worktree, a main checkout or a directory,
 /// and type into it (see `App::take_shell`); a notice says why it did not
-/// open.
+/// open. It is part of the open project, if one is; in a worktree, of its
+/// task's.
 async fn open_shell(client: &mut Client, app: &mut App, on: ShellPlace) {
-    match client.open_shell(on, None).await {
+    let project = app.project.clone();
+    match client.open_shell(on, project.as_deref()).await {
         Ok(shell) => {
             let what = format!(
                 "Opened {} in {}: typing into it",
@@ -2807,7 +2898,7 @@ async fn keep_chat(client: &mut Client, app: &mut App, id: &str, label: &str, ke
     app.set_status(what, Duration::from_secs(4));
 }
 
-/// Put a task or chat out of the list, until then or without an end.
+/// Put an entry out of the list, until then or without an end.
 async fn snooze_entry(
     client: &mut Client,
     app: &mut App,
@@ -2829,7 +2920,7 @@ async fn snooze_entry(
     }
 }
 
-/// Bring a task or chat back to the list, still selected.
+/// Bring an entry back to the list, still selected.
 async fn wake_entry(client: &mut Client, app: &mut App, target: &str, label: &str) {
     match client.wake(target).await {
         Ok(entry) => {
@@ -2840,8 +2931,8 @@ async fn wake_entry(client: &mut Client, app: &mut App, target: &str, label: &st
     }
 }
 
-/// Name a chat (`None`: Claude's title again); a refusal (a name taken by
-/// another chat or a task) opens a notice.
+/// Name a chat (`None`: its session's title again); a refusal (a name already
+/// taken) opens a notice.
 async fn rename_chat(
     client: &mut Client,
     app: &mut App,
@@ -3134,14 +3225,20 @@ fn apply_event(app: &mut App, event: tam_proto::Event) {
         tam_proto::Event::ShellClosed { id } => {
             app.remove_shell(&id);
         }
-        tam_proto::Event::ProjectCreated { .. }
-        | tam_proto::Event::ProjectUpdated { .. }
-        | tam_proto::Event::ProjectClosed { .. } => {}
+        tam_proto::Event::ProjectCreated { project }
+        | tam_proto::Event::ProjectUpdated { project } => {
+            app.upsert_project(project);
+        }
+        tam_proto::Event::ProjectClosed { id } => {
+            app.remove_project(&id);
+        }
     }
 }
 
-/// The tasks and the chats, with their running agents, and the shells.
-async fn build_lists(client: &mut Client) -> Result<(Vec<Task>, Vec<Chat>, Vec<ShellInfo>)> {
+type Lists = (Vec<ProjectInfo>, Vec<Task>, Vec<Chat>, Vec<ShellInfo>);
+
+async fn build_lists(client: &mut Client) -> Result<Lists> {
+    let projects = client.list_projects().await?;
     // Fresh worktree health; the daemon pushes its changes from then on.
     let infos = client.reconcile().await?;
     let chats = client.list_chats().await?;
@@ -3157,7 +3254,7 @@ async fn build_lists(client: &mut Client) -> Result<(Vec<Task>, Vec<Chat>, Vec<S
         .into_iter()
         .map(|info| Chat::new(info, &agents))
         .collect();
-    Ok((tasks, chats, shells))
+    Ok((projects, tasks, chats, shells))
 }
 
 /// Recreate the task's gone worktrees that can be (running the repository's
@@ -6690,11 +6787,10 @@ mod tests {
         );
         let mut app = App::new();
         app.mode = Mode::PickRepo(picker, Purpose::Task);
-        let config = Config::default();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
         // The path entry is an action, not a repository: tab skips it.
-        handle_picker_key(key(KeyCode::Tab), &mut app, &config);
+        handle_picker_key(key(KeyCode::Tab), &mut app);
         let Mode::PickRepo(p, _) = &app.mode else {
             panic!("still picking");
         };
@@ -6703,7 +6799,7 @@ mod tests {
         // and moves down. web, then api: picked in that order.
         let keys = |app: &mut App, codes: &[KeyCode]| {
             for code in codes {
-                handle_picker_key(key(*code), app, &config);
+                handle_picker_key(key(*code), app);
             }
         };
         keys(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Tab]);
@@ -6717,7 +6813,7 @@ mod tests {
         keys(&mut app, &[KeyCode::Up, KeyCode::Tab]);
         // web's worktree too: web once.
         keys(&mut app, &[KeyCode::Down, KeyCode::Tab]);
-        handle_picker_key(key(KeyCode::Enter), &mut app, &config);
+        handle_picker_key(key(KeyCode::Enter), &mut app);
         let Mode::NewTaskEnterName { repo_dirs, .. } = &app.mode else {
             panic!("expected the name input");
         };

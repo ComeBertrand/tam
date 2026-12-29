@@ -53,6 +53,8 @@ pub struct Agent {
     readable: Vec<PathBuf>,
     /// Another agent gave the prompt it was started with.
     prompt_given: bool,
+    /// The user saw how its last turn ended (`AgentDetail::seen`).
+    seen: bool,
     /// For the activity log: how long it was in each state, how many hooks
     /// of each event it ran.
     states: BTreeMap<String, Duration>,
@@ -94,6 +96,7 @@ impl Agent {
             held: false,
             readable: Vec::new(),
             prompt_given: false,
+            seen: false,
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
         })
@@ -215,7 +218,34 @@ impl Agent {
             self.context_percent = Some(percent);
         }
         *self.hooks.entry(event.to_string()).or_default() += 1;
+        // A turn just ended, or one goes on: its end is still to be seen.
+        let at_prompt = self.turn_is_over() || self.current_state() == AgentState::Ready;
+        if event == "Stop" || !at_prompt {
+            self.seen = false;
+        }
+        if self.viewers() > 0 {
+            self.see();
+        }
         Some(result)
+    }
+
+    /// How many clients view it: attached, typing into its pane, scrolling
+    /// it.
+    pub fn viewers(&self) -> usize {
+        self.pty.viewers().load(Ordering::Relaxed)
+    }
+
+    /// The user sees how its last turn ended. Returns for how long that had
+    /// waited for them; `None` when it is nothing new (they had seen it) or
+    /// there is nothing to see (it is not at the end of a turn).
+    pub fn see(&mut self) -> Option<Duration> {
+        if self.seen || self.current_state() != AgentState::Ready {
+            return None;
+        }
+        self.seen = true;
+        let ready = self.reported_state == AgentState::Ready;
+        let since = ready.then(|| self.reported_since.elapsed().ok()).flatten();
+        Some(since.unwrap_or_default())
     }
 
     /// The transcript the agent's hooks reported, if they reported one.
@@ -249,6 +279,10 @@ impl Agent {
             *self.states.entry(old.to_string()).or_default() += held;
             self.reported_state = current;
             self.reported_since = SystemTime::now();
+            // Without hooks, output is what starts a turn.
+            if current == AgentState::Working {
+                self.seen = false;
+            }
             Some((old, current, held))
         } else {
             None
@@ -322,6 +356,7 @@ impl Agent {
         };
         let detail = AgentDetail {
             background: self.background(),
+            seen: self.seen && state == AgentState::Ready,
             ..self.hook_data.detail.clone()
         };
         AgentInfo {
@@ -331,7 +366,7 @@ impl Agent {
             state,
             pid: Some(self.pty.pid()),
             uptime_secs: self.pty.uptime().as_secs(),
-            viewers: self.pty.viewers().load(Ordering::Relaxed),
+            viewers: self.viewers(),
             context_percent: self.context_percent,
             task: None,
             detail: Box::new(detail),

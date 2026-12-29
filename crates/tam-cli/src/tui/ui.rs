@@ -2720,6 +2720,44 @@ mod tests {
     }
 
     #[test]
+    fn a_result_seen_does_not_need_the_user() {
+        let ready = |id: &str, seen| {
+            let detail = AgentDetail {
+                last_message: Some("They pass.".into()),
+                seen,
+                ..Default::default()
+            };
+            agent_in(id, AgentState::Ready, 60, detail)
+        };
+        let mut app = triage_app(vec![member_info("m-1", "app")], vec![ready("m-1", false)]);
+        let s = screen(&mut app, 110, 30);
+        assert!(s.contains("1 needs you"), "{s}");
+        app.update_agent(ready("m-1", true));
+        let s = screen(&mut app, 110, 30);
+        show("seen", &s);
+        assert!(!s.contains("needs you"), "{s}");
+        let row = s.lines().find(|l| l.contains("◇ ready")).unwrap();
+        assert!(row.contains("They pass."), "{row}");
+        assert_eq!(
+            theme::get().status(&TaskStatus::Seen),
+            theme::get().status(&TaskStatus::Idle)
+        );
+
+        // Less urgent than an agent at work, more than no agent; the member
+        // whose result is new gives the task its status.
+        let members = ["app", "web"].map(|n| member_info(&format!("m-{n}"), n));
+        let status =
+            |agents: Vec<AgentInfo>| triage_app(members.to_vec(), agents).tasks[0].status();
+        let working = agent_in("m-web", AgentState::Working, 60, Default::default());
+        assert_eq!(status(vec![ready("m-app", true), working]), TaskStatus::Run);
+        assert_eq!(status(vec![ready("m-app", true)]), TaskStatus::Seen);
+        assert_eq!(
+            status(vec![ready("m-app", true), ready("m-web", false)]),
+            TaskStatus::Ready
+        );
+    }
+
+    #[test]
     fn without_an_agent_the_pane_says_how_its_last_run_ended() {
         let mut app = triage_app(vec![member_info("m-1", "app")], vec![]);
         app.detail = Some(TaskDetail {

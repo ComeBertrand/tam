@@ -324,6 +324,7 @@ async fn a_task_driven_without_a_terminal() {
             "denied",
             "last_message",
             "background",
+            "seen",
             "by",
             "last_run",
         ])

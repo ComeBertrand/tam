@@ -85,6 +85,11 @@ impl Client {
         self
     }
 
+    /// Whether an agent makes these requests, not the user.
+    pub fn is_an_agent_s(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Try to connect without starting the daemon. Returns None if not running.
     pub async fn try_connect() -> Result<Option<Self>> {
         Self::try_connect_at(&tam_proto::default_socket_path()).await

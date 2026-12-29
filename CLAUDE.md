@@ -74,6 +74,27 @@ adopt). `tam-cli` depends on all three.
   fires, as `done`. What a task ended by hand leaves is unknown: it holds to
   the end of its time. In words: `tam-cli/src/background.rs`; JSON:
   `background` (`schema::BackgroundView`). `WaitReply` does not wait for it.
+- **Results seen (#114)** — how a turn ended is new to the user until they saw
+  it: `AgentDetail::seen`, a detail of `ready` (false in any other state),
+  kept in the daemon with the agent (`Agent::see`), never in the ledger. A
+  `Stop` and a turn that runs take it back; not the idle notice after an
+  interrupted turn, nor a subagent's request once the turn is over. Set by
+  `DaemonState::seen_by_user` (`daemon/seen.rs`: `AgentUpdated`, `agent.seen`
+  in the log) for a viewer (attached, or `WatchScreen.viewing`): as it comes,
+  at each hook, and every second (`see_viewed`: a turn that ended without
+  one); and for `Request::Seen` from no agent (`handle_seen`): `tam result`,
+  `tam msg --wait` answered by a response, the dashboard's pane. `tam wait
+  --json` sends it for agents only (a script's reader saw nothing). It counts
+  while busy in the background too: then no notification once its time is up.
+  Clients: `TaskStatus::Seen` (reads `ready`, mark `◇`, below `Busy`, not
+  `needs_attention`), `seen` in `ps --json`. The dashboard
+  (`tui/seen.rs`): `App::result_shown`, asked at each turn of the loop, tells
+  once that the pane showed such an agent's screen for `LOOKED_AT` (3 s) in
+  `Mode::Normal`, no filter being typed, with the terminal's focus
+  (`focus_reports`: `?1004`, off while attached; a terminal that reports
+  nothing has it). The selected entry keeps its place when its result is seen,
+  until the selection leaves it and its shells (`App::hold_place`, in
+  `sync_focus`; `Looking::place`): a row never goes from under who reads it.
 - **Daemon owns the ledger** — append-only JSONL at
   `$XDG_DATA_HOME/tam/ledger.jsonl`, else `~/.local/share/tam/ledger.jsonl`, on
   macOS too (`tam-daemon/src/ledger.rs`: `default_path`, from
@@ -1616,6 +1637,13 @@ cargo test
   from a client); the CLI's `background.rs` (in words) and
   `tests/background.rs` (`ps`, `wait`, `result`, `peers`), `ui.rs` (its
   row, its note, the pane's border, the count).
+- Results seen: the daemon's `tests/seen.rs` (shown to the user or to an
+  agent, another response, a viewer before, during and after the turn's end,
+  the idle notice, a failure, the notification of background work read
+  meanwhile), the CLI's `tests/seen.rs` (`result`, `wait`, `msg --wait`, by
+  whom; `ps`), `mod.rs` (`result_shown` and what starts its time again, the
+  place kept in either order), `ui.rs` (its row, the count, two members). That
+  the terminal's focus counts: by hand.
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,

@@ -13,6 +13,7 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for user prompt |
 | `◈ ready` | Its turn is over, but something it started goes on and will give it another (see [Work in the background](#work-in-the-background)) |
+| `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen) |
 | `▲ block` | Agent waiting for permission (or plan approval) |
 | `? question` | Agent asked the user a question |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
@@ -27,6 +28,18 @@ An agent can end its turn and leave something going: a test run, a subagent, a m
 This lasts ten minutes at most, since a development server never ends: a command or subagent holds the agent back for ten minutes from the end of the first turn that left it running, a wake-up only if it comes within ten minutes of the turn's end, a schedule that repeats never. After that the agent is `◆ ready` like any other, and you are notified; the pane's bottom border goes on saying what still runs.
 
 Claude Code tells tam what it leaves behind; pi does not, so a pi agent is `◆ ready` as soon as its turn ends. Claude Code says nothing when you stop such a command by hand: the agent stays `◈` until its ten minutes are up, or you prompt it.
+
+### Results you have seen
+
+An agent whose turn is over needs you until you have seen how it ended. After that its `ready` is `◇`: dimmed in the dashboard, below the agents at work, and no longer counted among those that need you. The end of its next turn makes it `◆` again.
+
+You have seen it when:
+
+- you attached to the agent, typed into its pane or scrolled it, then or while its turn ended;
+- the dashboard's pane showed it for three seconds, with the focus on the dashboard's window and no dialog open;
+- you ran `tam result`, or `tam msg --wait` gave you its answer.
+
+An agent that reads another's result changes nothing, nor does `tam wait`, whose output is for a script. A question, a permission and a failed turn need you until you deal with them, seen or not.
 
 ## Commands
 

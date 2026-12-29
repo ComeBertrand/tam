@@ -33,6 +33,7 @@ use crate::shell::{self, Place, Shell};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
 mod reports;
+mod seen;
 mod snooze;
 
 use reports::{Gone, Reports};
@@ -482,6 +483,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
             );
             let _ = state.event_tx.send(Event::StateChange { id, old, new });
         }
+        state.see_viewed();
         state.holds_over(notify_config.as_ref());
         state.send_reports();
 
@@ -611,7 +613,8 @@ impl DaemonState {
                 continue;
             };
             info!(id = %id, "background work had its time: done");
-            let notified = self.notify(config, AgentState::Working, info.state, &info);
+            let notified =
+                !info.detail.seen && self.notify(config, AgentState::Working, info.state, &info);
             let left = info.detail.background.as_ref().map(|b| b.work.len());
             self.activity.record(
                 "agent.done",
@@ -983,7 +986,8 @@ async fn handle_connection(
                 // Attach takes over the connection — handle it specially
                 let response = if let Request::Attach { id, cols, rows } = request {
                     let attach_resources = {
-                        let state_guard = state.lock().await;
+                        let mut state_guard = state.lock().await;
+                        state_guard.seen_by_user(&id, "viewer");
                         match state_guard.pty(&id) {
                             Some(pty) => {
                                 // Before the replay: it is drawn at this size.
@@ -1024,21 +1028,27 @@ async fn handle_connection(
                             screen_watch = None;
                             Response::Ok
                         }
-                        Some(id) => match state.lock().await.pty(&id) {
-                            Some(pty) => {
-                                screen_watch = Some(ScreenWatch {
-                                    changes: pty.screen_changes(),
-                                    id,
-                                    quiet_until: None,
-                                    typing_until: None,
-                                    _viewer: viewing.then(|| Viewer::of(pty.viewers())),
-                                });
-                                Response::Ok
+                        Some(id) => {
+                            let mut state = state.lock().await;
+                            if viewing {
+                                state.seen_by_user(&id, "viewer");
                             }
-                            None => Response::Error {
-                                message: not_found(&id),
-                            },
-                        },
+                            match state.pty(&id) {
+                                Some(pty) => {
+                                    screen_watch = Some(ScreenWatch {
+                                        changes: pty.screen_changes(),
+                                        id,
+                                        quiet_until: None,
+                                        typing_until: None,
+                                        _viewer: viewing.then(|| Viewer::of(pty.viewers())),
+                                    });
+                                    Response::Ok
+                                }
+                                None => Response::Error {
+                                    message: not_found(&id),
+                                },
+                            }
+                        }
                     }
                 } else if let Request::Keys { id, data } = request {
                     let master = state.lock().await.pty(&id).map(Pty::master);
@@ -1427,7 +1437,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         }
         Request::GetOutcomes { members } => handle_get_outcomes(state, &members).await,
         Request::Seen { responses, from } => {
-            reports::handle_seen(state, &responses, from.as_deref()).await
+            seen::handle_seen(state, &responses, from.as_deref()).await
         }
         Request::WaitAgents { .. } => Response::Error {
             message: "wait_agents should be handled by connection handler".into(),

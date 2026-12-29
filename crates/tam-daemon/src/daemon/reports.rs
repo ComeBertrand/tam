@@ -22,16 +22,13 @@
 //! second, until a newer one takes its place.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tam_proto::{
     AgentError, AgentState, AskKind, AskQuestion, Background, Event, MessageInfo, Pending,
-    ReportKind, Response, SeenResponse,
+    ReportKind,
 };
-use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use super::snooze::Need;
@@ -362,7 +359,7 @@ impl DaemonState {
     }
 
     /// The starter of `id` read its last result itself.
-    fn result_read(&mut self, id: &str, starter: &str) {
+    pub(super) fn result_read(&mut self, id: &str, starter: &str) {
         let started = self.reports.of(id);
         started.owed = Some(false);
         if matches!(&started.due, Some(due) if due.kind == ReportKind::Finished) {
@@ -474,7 +471,7 @@ impl DaemonState {
             self.question_over(id);
             return;
         };
-        if asked.message.is_some() || agent.pty().viewers().load(Ordering::Relaxed) > 0 {
+        if asked.message.is_some() || agent.viewers() > 0 {
             return;
         }
         let text = format!(
@@ -644,37 +641,6 @@ impl DaemonState {
         }
         text
     }
-}
-
-/// `Request::Seen`.
-pub(super) async fn handle_seen(
-    state: &Arc<Mutex<DaemonState>>,
-    responses: &[SeenResponse],
-    from: Option<&str>,
-) -> Response {
-    let mut state = state.lock().await;
-    let reader = state.sender_member(from);
-    for seen in responses {
-        let id = &seen.id;
-        let last = match state.agents.get(id) {
-            Some(agent) => agent.response().map(|r| r.at),
-            None => state.ledger.last_response(id).map(|r| r.at),
-        };
-        // Another turn ended meanwhile: that one was not seen.
-        if seen.at.is_some() && seen.at != last {
-            continue;
-        }
-        // Its last word so far, while it is to come back to it.
-        if state.agents.get(id).is_some_and(Agent::is_busy) {
-            continue;
-        }
-        if let Some(reader) = &reader {
-            if state.ledger.starter_id(id) == Some(reader) {
-                state.result_read(id, reader);
-            }
-        }
-    }
-    Response::Ok
 }
 
 /// The reports nobody read yet that one of `kind` takes the place of: what

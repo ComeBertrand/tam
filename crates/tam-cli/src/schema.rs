@@ -166,6 +166,9 @@ pub struct PsMember {
     /// What still goes on after the agent's turn; `null` when nothing does, or
     /// while a turn runs.
     pub background: Option<BackgroundView>,
+    /// Whether the user saw how the agent's last turn ended, while `ready`;
+    /// `null` without an agent.
+    pub seen: Option<bool>,
     /// The id of the member or chat whose agent started it (it may be gone
     /// since); `null` when the user did.
     pub by: Option<String>,
@@ -406,6 +409,7 @@ impl PsMember {
             background: detail
                 .and_then(|d| d.background.as_ref())
                 .map(BackgroundView::from),
+            seen: detail.map(|d| d.seen),
             by: info.by.clone(),
             last_run: last_run.map(Run::from),
         }
@@ -622,6 +626,7 @@ pub struct PsChat {
     pub denied: Option<Denied>,
     pub last_message: Option<String>,
     pub background: Option<BackgroundView>,
+    pub seen: Option<bool>,
     pub last_run: Option<Run>,
 }
 
@@ -663,6 +668,7 @@ impl PsChat {
             background: detail
                 .and_then(|d| d.background.as_ref())
                 .map(BackgroundView::from),
+            seen: detail.map(|d| d.seen),
             last_run: runs.last().map(Run::from),
         }
     }

@@ -100,6 +100,10 @@ pub struct AgentDetail {
     /// does, or while a turn runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// The user saw how the last turn ended: `ready`, the agent has nothing
+    /// new for them. `false` in any other state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seen: bool,
 }
 
 /// What an agent started that outlives its turn: commands, subagents, the
@@ -679,7 +683,7 @@ pub enum ReportKind {
     Question,
 }
 
-/// A response a client showed in full (see `Request::Seen`).
+/// A response a client showed (see `Request::Seen`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenResponse {
     /// The task member or chat whose agent gave it.
@@ -978,9 +982,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    /// The caller was shown these responses in full (`tam result`, `tam wait
-    /// --json`, `tam msg --wait`): when it is the agent that started the
-    /// member, tam does not report them to it as well. Replies `Ok`.
+    /// The caller was shown these responses. A client sends it for an agent
+    /// only where that agent got them in full (`tam result`, `tam wait
+    /// --json`, `tam msg --wait`): if it started the member, tam does not
+    /// report them to it as well. For the user (`tam result`, `tam msg
+    /// --wait`, the dashboard's pane), they are no longer new
+    /// (`AgentDetail::seen`). Replies `Ok`.
     Seen {
         responses: Vec<SeenResponse>,
         /// The caller's agent id (`$TAM_AGENT_ID`); `None`: the user.

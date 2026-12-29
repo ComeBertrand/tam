@@ -24,6 +24,7 @@ use super::fuzzy::fuzzy;
 use super::input::TextInput;
 use super::keys::LeaveKey;
 use super::peek::Peek;
+use super::seen::Looking;
 use super::snooze::SnoozeDialog;
 
 pub enum Mode {
@@ -328,17 +329,15 @@ impl Entry<'_> {
         }
     }
 
-    /// Where attention order puts it: the most urgent first, then by name.
     /// Its status, to sort it by. `Idle` for a shell and the snoozed ones'
     /// head, which have none and are never sorted (see
     /// [`App::visible_entries`]).
-    fn urgency(&self) -> (u8, String) {
-        let status = match self {
+    fn status(&self) -> TaskStatus {
+        match self {
             Entry::Chat(chat) => chat.status(),
             Entry::Task(task) => task.status(),
             Entry::Shell(_) | Entry::Snoozed { .. } => TaskStatus::Idle,
-        };
-        (status.sort_priority(), self.label().to_lowercase())
+        }
     }
 }
 
@@ -729,6 +728,8 @@ pub struct App {
     /// A notice that came while the user was doing something else, title and
     /// lines (see [`App::show_notice`]).
     pub notices: Vec<(String, Vec<String>)>,
+    /// What the user looks at (see [`App::result_shown`]).
+    pub looking: Looking,
 }
 
 impl App {
@@ -764,6 +765,7 @@ impl App {
             setting_up: Vec::new(),
             quit_asked: false,
             notices: Vec::new(),
+            looking: Looking::default(),
         }
     }
 
@@ -819,18 +821,17 @@ impl App {
         self.reselect(prev);
     }
 
-    fn sort_tasks(&mut self) {
+    pub(super) fn sort_tasks(&mut self) {
+        let looking = &self.looking;
+        let place = |t: &Task| {
+            let place = looking.place(&Pick::Task(t.name.clone()), t.status());
+            (place, t.name.to_lowercase())
+        };
         match self.order {
-            Order::Repo => self.tasks.sort_by_key(|t| {
-                (
-                    repo_group(t).to_lowercase(),
-                    t.status().sort_priority(),
-                    t.name.to_lowercase(),
-                )
-            }),
-            Order::Attention => self
+            Order::Repo => self
                 .tasks
-                .sort_by_key(|t| (t.status().sort_priority(), t.name.to_lowercase())),
+                .sort_by_cached_key(|t| (repo_group(t).to_lowercase(), place(t))),
+            Order::Attention => self.tasks.sort_by_cached_key(place),
         }
     }
 
@@ -924,8 +925,10 @@ impl App {
     pub fn visible_entries(&self) -> Vec<Entry<'_>> {
         let mut heads = self.visible_heads(false);
         if self.order == Order::Attention {
-            // Stable: chats keep their order, tasks theirs.
-            heads.sort_by_cached_key(Entry::urgency);
+            heads.sort_by_cached_key(|e| {
+                let place = self.looking.place(&e.pick(), e.status());
+                (place, e.label().to_lowercase())
+            });
         }
         let mut checkouts = Some(self.visible_checkout_shells());
         let mut entries = Vec::with_capacity(heads.len() + self.shells.len());
@@ -1348,7 +1351,7 @@ impl App {
     }
 
     /// Keep the selection on this entry if it is still visible.
-    fn reselect(&mut self, pick: Option<Pick>) {
+    pub(super) fn reselect(&mut self, pick: Option<Pick>) {
         if let Some(pick) = pick {
             if let Some(pos) = self.visible_entries().iter().position(|e| e.pick() == pick) {
                 self.selected = pos;
@@ -1480,6 +1483,7 @@ impl App {
                 if info.state != new_state {
                     info.state = new_state;
                     info.state_since = Some(crate::task::now());
+                    info.detail.seen = false;
                 }
             }
             self.sort_tasks();
@@ -1709,12 +1713,13 @@ impl App {
         }
     }
 
-    /// Focus the selected task's most urgent
-    /// member when the selection is on another task than the focus (or the
-    /// focused member left it). The focus then stays while the task is
-    /// selected, whatever becomes more urgent: a key never acts on a member
-    /// the pane did not show.
+    /// Focus the selected task's most urgent member when the selection is on
+    /// another task than the focus (or the focused member left it). The focus
+    /// then stays while the task is selected, whatever becomes more urgent: a
+    /// key never acts on a member the pane did not show. First, an entry the
+    /// selection left gives up the place it held ([`App::hold_place`]).
     pub fn sync_focus(&mut self) {
+        self.hold_place();
         let Some(task) = self.selected_task() else {
             self.focus = None;
             return;

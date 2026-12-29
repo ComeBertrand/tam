@@ -129,6 +129,7 @@ tam never stores a status. It derives it every time from the agent, git and rece
 |---|---|
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for your prompt |
+| `◇ ready` | The same, once you have seen its result |
 | `▲ block` | Agent waiting for a permission (or a plan approval) |
 | `? question` | Agent asked you a question |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |

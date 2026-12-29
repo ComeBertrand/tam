@@ -16,6 +16,9 @@ pub enum TaskStatus {
     /// Ready, but not done: work it left in the background gives it another
     /// turn (`AgentInfo::is_busy`)
     Busy,
+    /// Ready, and the user saw how its last turn ended
+    /// (`AgentDetail::seen`)
+    Seen,
     /// Agent alive, waiting for permission
     Block,
     /// Agent alive, asked the user a question
@@ -34,7 +37,7 @@ impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Run => write!(f, "run"),
-            Self::Ready | Self::Busy => write!(f, "ready"),
+            Self::Ready | Self::Busy | Self::Seen => write!(f, "ready"),
             Self::Block => write!(f, "block"),
             Self::Question => write!(f, "question"),
             Self::Error => write!(f, "error"),
@@ -54,9 +57,10 @@ impl TaskStatus {
             Self::Ready => 2,
             Self::Run => 3,
             Self::Busy => 4,
-            Self::Idle => 5,
-            Self::Stale => 6,
-            Self::Gone => 7,
+            Self::Seen => 5,
+            Self::Idle => 6,
+            Self::Stale => 7,
+            Self::Gone => 8,
         }
     }
 
@@ -74,6 +78,7 @@ impl TaskStatus {
             Self::Run => "● run",
             Self::Ready => "◆ ready",
             Self::Busy => "◈ ready",
+            Self::Seen => "◇ ready",
             Self::Block => "▲ block",
             Self::Question => "? question",
             Self::Error => "✗ error",
@@ -88,6 +93,7 @@ pub fn agent_status(agent: &AgentInfo) -> TaskStatus {
     match agent.state {
         AgentState::Working => TaskStatus::Run,
         AgentState::Ready if agent.is_busy() => TaskStatus::Busy,
+        AgentState::Ready if agent.detail.seen => TaskStatus::Seen,
         AgentState::Ready => TaskStatus::Ready,
         AgentState::Blocked => TaskStatus::Block,
         AgentState::Idle => TaskStatus::Idle,
@@ -437,7 +443,9 @@ mod tests {
     fn sort_priority_ordering() {
         assert!(TaskStatus::Block.sort_priority() < TaskStatus::Ready.sort_priority());
         assert!(TaskStatus::Ready.sort_priority() < TaskStatus::Run.sort_priority());
-        assert!(TaskStatus::Run.sort_priority() < TaskStatus::Idle.sort_priority());
+        assert!(TaskStatus::Run.sort_priority() < TaskStatus::Busy.sort_priority());
+        assert!(TaskStatus::Busy.sort_priority() < TaskStatus::Seen.sort_priority());
+        assert!(TaskStatus::Seen.sort_priority() < TaskStatus::Idle.sort_priority());
         assert!(TaskStatus::Idle.sort_priority() < TaskStatus::Stale.sort_priority());
     }
 
@@ -445,6 +453,7 @@ mod tests {
     fn indicator_strings() {
         assert_eq!(TaskStatus::Run.indicator(), "● run");
         assert_eq!(TaskStatus::Ready.indicator(), "◆ ready");
+        assert_eq!(TaskStatus::Seen.indicator(), "◇ ready");
         assert_eq!(TaskStatus::Stale.indicator(), "◌ stale");
     }
 

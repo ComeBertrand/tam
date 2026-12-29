@@ -7,6 +7,7 @@ mod input;
 pub(crate) mod keys;
 mod log;
 mod peek;
+mod seen;
 mod snooze;
 mod table;
 mod theme;
@@ -216,6 +217,7 @@ pub async fn run() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     mouse_capture(true);
     bracketed_paste(true);
+    focus_reports(true);
     // Asked before the input reader starts: the answer comes on the tty.
     KEYBOARD_PROTOCOL.store(
         terminal::supports_keyboard_enhancement().unwrap_or(false),
@@ -244,6 +246,7 @@ pub async fn run() -> Result<()> {
 
     mouse_capture(false);
     bracketed_paste(false);
+    focus_reports(false);
     keyboard_protocol(false);
     terminal::disable_raw_mode()?;
     std::io::stdout().execute(LeaveAlternateScreen)?;
@@ -258,6 +261,17 @@ pub async fn run() -> Result<()> {
 fn bracketed_paste(on: bool) {
     use std::io::Write;
     let seq = if on { "\x1b[?2004h" } else { "\x1b[?2004l" };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+/// Have the terminal say when it gets the focus or loses it to another
+/// window (`?1004`), or stop: what the pane shows is only seen with it (see
+/// [`App::result_shown`]). Off while attached, as the mouse reports are.
+fn focus_reports(on: bool) {
+    use std::io::Write;
+    let seq = if on { "\x1b[?1004h" } else { "\x1b[?1004l" };
     let mut out = std::io::stdout();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
@@ -438,6 +452,13 @@ async fn run_loop(
         }
         fit_agent(client, app).await;
         phases.mark("fit");
+        if let Some(id) = app.result_shown(std::time::Instant::now()) {
+            // `None`: the last response there is. The daemon ignores it if the
+            // agent works again.
+            let shown = tam_proto::SeenResponse { id, at: None };
+            client.seen(vec![shown]).await;
+            phases.mark("seen");
+        }
         if let Some((id, dir)) = app.branch_due() {
             let tx = branch_tx.clone();
             // A thread of its own: quitting never waits for a slow git (the
@@ -556,6 +577,10 @@ async fn run_loop(
                     (Action::None, Some(log::Input::Paste(text.chars().count())))
                 }
                 Event::Mouse(mouse) => (handle_mouse(*mouse, app), mouse_input(mouse)),
+                Event::FocusGained | Event::FocusLost => {
+                    app.focus_changed(matches!(ev, Event::FocusGained));
+                    (Action::None, None)
+                }
                 _ => (Action::None, None),
             };
             let described = log::describe(&action);
@@ -2499,6 +2524,7 @@ async fn attach(
     // Before the reader stops: no report may reach the agent.
     mouse_capture(false);
     bracketed_paste(false);
+    focus_reports(false);
     keyboard_protocol(false);
     // The dashboard reads nothing while attached.
     unwatch_screen(client, app).await;
@@ -2510,8 +2536,10 @@ async fn attach(
     let attached = attach_agent(terminal, app, id, label, &provider).await;
     mouse_capture(true);
     bracketed_paste(true);
+    focus_reports(true);
     keyboard_protocol(true);
     input.resume();
+    app.back_from_attach();
     attached?;
     // Attached, the agent took the terminal's size.
     app.peek.asked = None;
@@ -5526,6 +5554,142 @@ mod tests {
             handle_key_event(press('z'), &mut app, &config),
             Action::CustomCommand { name, .. } if name == "zoom"
         ));
+    }
+
+    /// The pane shows the screen of agent `id`.
+    fn shows(app: &mut App, id: &str) {
+        app.peek.agent = Some(id.into());
+        app.peek.set_screen(&nvim_screen());
+    }
+
+    #[test]
+    fn a_result_is_seen_once_the_pane_showed_it_for_a_while() {
+        use tam_proto::AgentState::{Ready, Working};
+        let config = Config::default();
+        let start = std::time::Instant::now();
+        let mut app = chat_app();
+        let shown = move |app: &mut App, ms| app.result_shown(start + Duration::from_millis(ms));
+        assert_eq!(selected(&app), Some(Pick::Chat("c-1".into())));
+        assert_eq!(app.needs_attention_count(), 1);
+
+        // Nothing counts before its screen is there.
+        assert_eq!(shown(&mut app, 0), None);
+        assert_eq!(shown(&mut app, 4_000), None);
+        shows(&mut app, "c-1");
+        assert_eq!(shown(&mut app, 5_000), None);
+        assert_eq!(shown(&mut app, 7_900), None);
+        // What starts the time again: another window took the focus, a dialog
+        // is open, the filter is typed in, the pane showed something else, the
+        // agent worked meanwhile.
+        app.focus_changed(false);
+        assert_eq!(shown(&mut app, 9_000), None);
+        app.focus_changed(true);
+        assert_eq!(shown(&mut app, 10_000), None);
+        handle_key_event(press('?'), &mut app, &config);
+        assert_eq!(shown(&mut app, 13_000), None);
+        handle_key_event(press('?'), &mut app, &config);
+        assert_eq!(shown(&mut app, 14_000), None);
+        app.filter_active = true;
+        assert_eq!(shown(&mut app, 17_000), None);
+        app.filter_active = false;
+        assert_eq!(shown(&mut app, 18_000), None);
+        shows(&mut app, "m-1");
+        assert_eq!(shown(&mut app, 21_000), None);
+        shows(&mut app, "c-1");
+        assert_eq!(shown(&mut app, 22_000), None);
+        app.update_state("c-1", Working);
+        assert_eq!(shown(&mut app, 25_000), None);
+        app.update_state("c-1", Ready);
+        assert_eq!(shown(&mut app, 26_000), None);
+
+        // Told once.
+        assert_eq!(shown(&mut app, 28_900), None);
+        assert_eq!(shown(&mut app, 29_000).as_deref(), Some("c-1"));
+        assert_eq!(app.needs_attention_count(), 0);
+        assert_eq!(shown(&mut app, 40_000), None);
+        // How its next turn ends is new.
+        app.update_state("c-1", Working);
+        app.update_state("c-1", Ready);
+        assert_eq!(app.needs_attention_count(), 1);
+    }
+
+    #[test]
+    fn a_result_seen_keeps_its_place_until_the_selection_leaves_it() {
+        use tam_proto::AgentState::{Ready, Working};
+        let picks = |app: &App| -> Vec<Pick> {
+            let entries = app.visible_entries();
+            entries.iter().map(|e| e.pick()).collect()
+        };
+        let task = |name: &str| Pick::Task(name.into());
+        let chat = |id: &str| Pick::Chat(id.into());
+        // The daemon says that the user saw the result of `id`.
+        let seen = |app: &mut App, id: &str| {
+            let mut agent = agent_info(id, Ready);
+            agent.detail.seen = true;
+            app.update_agent(agent);
+            app.sync_focus();
+        };
+
+        // Attention first: feat (with its shells) and c-1 are ready.
+        let mut app = shell_app();
+        app.update_state("m-1", Ready);
+        app.update_agent(agent_info("m-3", Working));
+        app.toggle_order();
+        let feat = [
+            task("feat"),
+            shell_pick("sh-a1"),
+            shell_pick("sh-a2"),
+            shell_pick("sh-w1"),
+        ];
+        let rest = [task("other"), chat("c-2"), shell_pick("sh-c1")];
+        let before = [&feat[..], &[chat("c-1")], &rest].concat();
+        assert_eq!(picks(&app), before);
+        select(&mut app, task("feat"));
+        seen(&mut app, "m-1");
+        assert_eq!(picks(&app), before);
+        // Its shells are part of it.
+        for _ in 0..3 {
+            app.select_next();
+            app.sync_focus();
+            assert_eq!(picks(&app), before);
+        }
+        assert_eq!(selected(&app), Some(shell_pick("sh-w1")));
+        // The entry after them is not: feat then goes below what works.
+        app.select_next();
+        app.sync_focus();
+        assert_eq!(selected(&app), Some(chat("c-1")));
+        let after = [&[chat("c-1"), task("other")], &feat[..], &rest[1..]].concat();
+        assert_eq!(picks(&app), after);
+        // Back on it, it does not move.
+        select(&mut app, task("feat"));
+        assert_eq!(picks(&app), after);
+
+        // Grouped, the same within a repository.
+        let member = app.tasks.iter().find(|t| t.name == "other").unwrap();
+        let member = member.members[0].info.clone();
+        let of = |name: &str, id: &str| {
+            let info = tam_proto::TaskInfo {
+                name: name.into(),
+                members: vec![tam_proto::MemberInfo {
+                    id: id.into(),
+                    ..member.clone()
+                }],
+                created_at: 0,
+                run_count: 0,
+                last_activity: Some(crate::task::now()),
+                snooze: None,
+            };
+            Task::from_info(info, &[agent_info(id, Ready)])
+        };
+        let mut app = App::new();
+        app.set_tasks(vec![of("one", "m-1"), of("two", "m-2")]);
+        app.sync_focus();
+        seen(&mut app, "m-1");
+        assert_eq!(picks(&app), [task("one"), task("two")]);
+        app.select_next();
+        app.sync_focus();
+        assert_eq!(picks(&app), [task("two"), task("one")]);
+        assert_eq!(selected(&app), Some(task("two")));
     }
 
     #[test]

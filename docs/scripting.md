@@ -80,6 +80,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
           "denied": null,
           "last_message": "Fixed the bug: …",
           "background": null,
+          "seen": false,
           "by": "c-1a2b3c4d",
           "last_run": {
             "provider": "claude",
@@ -151,6 +152,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 - `status` (of a task: its most urgent member's) is `run`, `ready`, `block`, `question`, `error`, `idle`, `stale` or `gone`. `state` is the running agent's: `working`, `blocked`, `ready`, `idle`, `question` or `error`; `null` without one. A task's `dir`, `agent` and `context_percent` are its first member's.
 - `pending` (while `blocked` or `question`) is `{"tool", "summary"}`, `turn_error` (while `error`) `{"kind", "message"}`, `denied` (the last tool call auto mode refused in this turn) `{"tool", "summary", "reason"}`.
 - `background` is what goes on after the agent's turn, `null` when nothing does: `{"busy", "work": [{"kind", "summary", "at"}]}`. `busy` says whether the agent is not done because of it (for ten minutes at most); `kind` is Claude's own name for it (`shell`, `subagent`, `monitor`, …), else `wakeup` or `schedule` for a prompt it scheduled, once or again and again; `at` is when that prompt comes, if known.
+- `seen` says whether the user has [seen how the agent's last turn ended](tasks.md#results-you-have-seen): `false` in any state but `ready`, `null` without an agent.
 - `session_id` is the running agent's session, else the last run's. `last_message` is the start of the agent's last response: `tam result` has all of it. A run's `exit_code` is -1 when it was stopped.
 - `health` is what the daemon saw in git: `{"state": "ok", "branch"}`, `{"state": "gone", "cannot_repair"}` or `{"state": "broken", "problem"}`; `null` until checked.
 - `by` is the id of the member or chat whose agent started the member with `tam new`, which may be gone since; `null` when you did. `tam peers --json` has it for the caller (`self`) and its peers.

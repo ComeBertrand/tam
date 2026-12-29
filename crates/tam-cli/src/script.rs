@@ -410,7 +410,9 @@ pub async fn wait(
             println!("{}", state_line(o));
         }
     }
-    if json {
+    // The responses are only in the document. An agent reads it itself; the
+    // user gives it to a program, and has seen nothing yet.
+    if json && client.is_an_agent_s() {
         client.outcomes_seen(&outcomes).await;
     }
     finish(error, json)

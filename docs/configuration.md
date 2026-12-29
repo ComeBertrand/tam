@@ -82,7 +82,7 @@ A brief pattern turns what you type into the task's brief (`reference`: `{0}` is
 
 ### Notifications
 
-The notify command runs with `sh -c` on state changes, except while you are attached to the agent, and while its task or chat is [snoozed](tasks.md#snoozing) (what brings it back is notified). An agent that ends its turn with [work in the background](tasks.md#work-in-the-background) is notified as `done` once that has given it its last turn, or after ten minutes. Placeholders are escaped for the quoting they sit in:
+The notify command runs with `sh -c` on state changes, except while you are attached to the agent, and while its task or chat is [snoozed](tasks.md#snoozing) (what brings it back is notified). An agent that ends its turn with [work in the background](tasks.md#work-in-the-background) is notified as `done` once that has given it its last turn, or after ten minutes (not if you have [seen its result](tasks.md#results-you-have-seen) meanwhile). Placeholders are escaped for the quoting they sit in:
 
 | Placeholder | Value |
 |---|---|

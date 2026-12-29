@@ -354,11 +354,17 @@ async fn a_question_is_told_while_it_is_one() {
     viewer.ok(&watch(None)).await;
     let told = report(&mut events).await;
     assert!(told.text.contains("Which region?"), "{}", told.text);
-    // Answered from a client: over as well.
     conn.answered(&fix.id).await;
     withdrawn(&mut events).await;
+    // Refused in the terminal, of which only the end of its hook tells: over
+    // as well.
     let input = json!({ "tool_name": "AskUserQuestion", "tool_input": { "questions": [
         { "question": "Which zone?", "options": [{ "label": "a" }, { "label": "b" }] } ] } });
+    let asking = world.permission(&fix.id, input.clone()).await;
+    let told = report(&mut events).await;
+    conn.ask(&fix.id).await;
+    std::mem::drop(asking);
+    assert_eq!(withdrawn(&mut events).await, told.id);
     let mut asking = world.permission(&fix.id, input).await;
     let told = report(&mut events).await;
     let ask = conn.ask(&fix.id).await;

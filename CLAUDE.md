@@ -296,8 +296,10 @@ adopt). `tam-cli` depends on all three.
   background): once its turn is over (`HookData::turn_over`: `Stop`,
   `StopFailure`, the idle notice) their tools start no other
   (`HookData::at_rest`), and a request (`HookData::asked_by`: who asked) is
-  over when who asked goes on, a turn starts or fails, never with another's
-  tool call, nor a subagent's with the agent's `Stop`.
+  over when who asked goes on, never with another's tool call. A subagent's
+  outlives the agent's turns: over at its next tool or `SubagentStop` (a no),
+  or, stopped (no hook says so), at the prompt that names it (its
+  `<task-notification>`), else the first `Stop` that no longer lists it.
 - **pi** — the same daemon, one provider down. pi has no hooks: tam writes
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
@@ -447,9 +449,11 @@ adopt). `tam-cli` depends on all three.
   sends `WaitAnswer` on the same connection (handled like `WaitInbox`:
   `handle_wait_answer`) and waits. Claude shows its own dialog meanwhile and
   takes the first answer. Only a request the provider took as pending is
-  held. The daemon keeps it (`answer::Asks`: one per agent, a random
-  `ask-xxxxxxxx` id) and shows it as `AgentDetail::ask`: the tool's whole
-  input as text, the plan, or the questions with their options (16k chars
+  held, and none of a subagent's (`agent_id`): Claude (2.1.358) shows the
+  dialog of a background one only once the hook is done. The daemon keeps it
+  (`answer::Asks`: one per agent, a random `ask-xxxxxxxx` id) and shows it as
+  `AgentDetail::ask`: the tool's whole input as text, the plan, or the
+  questions with their options (16k chars
   at most, `cut`). `Answer { agent, ask, answer }` is taken only for that id
   while its hook is connected; the decision is built from the hook's own
   payload (`answer::decision`), written to that connection only (an answer
@@ -465,13 +469,15 @@ adopt). `tam-cli` depends on all three.
   yes to in the terminal (the hook runs until the tool ends), stopping the
   turn. A late deny without it is ignored. A request `cut` cannot be
   allowed (what was not shown). An answered agent is `working`
-  (`Agent::answered`). A request ends without an answer
+  (`Agent::answered`, `DaemonState::request_answered`), also by a no in the
+  terminal, of which only the hook's end tells (Claude kills it; before its
+  timeout: `answer::timed_out`). A request ends without an answer
   (the hook is told `Ok` and prints nothing: the dialog stays, nothing
-  approved) when its connection closes (no in the terminal: Claude kills the
-  hook; the timeout), its tool runs (`PostToolUse`/`PostToolUseFailure` of
-  the same tool whose input agrees on the fields both have: Claude adds a
-  question's answers and annotations, drops a plan's text; yes in the
-  terminal leaves the hook running), a newer `PermissionRequest` or a turn
+  approved) when its connection closes (that no; the timeout), its tool runs
+  (`PostToolUse`/`PostToolUseFailure` of the same tool whose input agrees on
+  the fields both have: Claude adds a question's answers and annotations,
+  drops a plan's text; yes in the terminal leaves the hook running), a newer
+  `PermissionRequest` or a turn
   ending or starting comes
   (`Asks::ended_by`, `handle_answer_hook`), or the agent exits (its hooks
   outlive it). MCP elicitation has nothing to
@@ -1688,11 +1694,11 @@ cargo test
   agent), the CLI's `reports.rs` (the real `tam` as the starter's agent: `new`,
   also past the hops, `result`, `msg --wait`, `stop`, `drop`).
 - Work in the background: `background.rs` (what a `Stop` says, for how long
-  each thing holds), `provider.rs` (a subagent's tools after the turn,
-  whose request is pending), the daemon's `tests/background.rs` (a wait, the
-  notification and a chat's autoclean held, then the time up; a server left
-  on holding no later turn; a subagent's permission after the turn, answered
-  from a client); the CLI's `background.rs` (in words) and
+  each thing holds), `provider.rs` (a subagent's tools after the turn, whose
+  request is pending and until when), the daemon's `tests/background.rs` (a
+  wait, the notification and a chat's autoclean held, then the time up; a
+  server left on holding no later turn; a subagent's permission across the
+  turns of its agent); the CLI's `background.rs` (in words) and
   `tests/background.rs` (`ps`, `wait`, `result`, `peers`), `ui.rs` (its
   row, its note, the pane's border, the count).
 - Results seen: the daemon's `tests/seen.rs` (shown to the user or to an

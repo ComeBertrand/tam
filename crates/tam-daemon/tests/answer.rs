@@ -310,11 +310,13 @@ async fn a_client_answers_the_request_the_hook_waits_on() {
         .ends_with("tam dashboard, with this reason: use make clean"));
 
     // The hook goes away (the user said no in the terminal): nothing to
-    // answer any more.
+    // answer any more, and the agent is at work again.
     let hook = Hook::wait(&sock, &id, bash.clone()).await;
     let ask = ask_of(&events.updated(&id, |i| i.detail.ask.is_some()).await);
     drop(hook);
-    events.updated(&id, |i| i.detail.ask.is_none()).await;
+    let info = events.updated(&id, |i| i.detail.ask.is_none()).await;
+    assert_eq!(info.state, AgentState::Working);
+    assert_eq!(info.detail.pending, None);
     assert!(matches!(
         conn.answer(&id, &ask.id, AskAnswer::Allow).await,
         Response::Error { .. }

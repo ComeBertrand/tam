@@ -3982,6 +3982,25 @@ impl DaemonState {
             }
         }
     }
+
+    /// The request agent `id` waited on is answered: by an agent (`given`),
+    /// else by the user.
+    fn request_answered(&mut self, id: &str, given: Option<ask::Answered>) {
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.answered();
+        }
+        match given {
+            Some(answered) => self.answered_by(id, answered),
+            None => self.user_answered(id),
+        }
+        self.question_over(id);
+        if let Some(info) = self.agent_info(id) {
+            self.broadcast(Event::AgentUpdated {
+                id: id.to_string(),
+                info,
+            });
+        }
+    }
 }
 
 /// A hook event that tells the request an agent waits on is over (its tool
@@ -4066,26 +4085,23 @@ async fn handle_wait_answer(
         _ = reader.read(&mut buf) => {
             // The hook went away: answered "no" in the terminal, or timed out.
             let mut state = state.lock().await;
-            // Logged only if it is this hook's (a newer one may have
-            // replaced it).
-            let waiting = state
-                .asks
-                .waiting(agent_id)
-                .map(|(ask, open)| (ask.to_string(), open));
-            if state.asks.unregister(agent_id, token) {
-                if let Some((ask, open)) = waiting {
-                    state.activity.record(
-                        "ask.end",
-                        json!({
-                            "id": agent_id,
-                            "ask": ask,
-                            "how": "hook_gone",
-                            "ms": activity::ms(open),
-                            "wait": true,
-                        }),
-                    );
+            if let Some((ask, open)) = state.asks.unregister(agent_id, token) {
+                state.activity.record(
+                    "ask.end",
+                    json!({
+                        "id": agent_id,
+                        "ask": ask,
+                        "how": "hook_gone",
+                        "ms": activity::ms(open),
+                        "wait": true,
+                    }),
+                );
+                if answer::timed_out(open) {
+                    state.show_ask(agent_id, None);
+                } else {
+                    // No other hook tells of a no.
+                    state.request_answered(agent_id, None);
                 }
-                state.show_ask(agent_id, None);
             }
         }
     }
@@ -4115,20 +4131,7 @@ async fn handle_answer(
         let by = given.as_ref().map(|answered| answered.by.clone());
         match state.asks.answer(agent_id, ask, &answer) {
             Ok(written) => {
-                if let Some(agent) = state.agents.get_mut(agent_id) {
-                    agent.answered();
-                }
-                match given {
-                    Some(answered) => state.answered_by(agent_id, answered),
-                    None => state.user_answered(agent_id),
-                }
-                state.question_over(agent_id);
-                if let Some(info) = state.agent_info(agent_id) {
-                    state.broadcast(Event::AgentUpdated {
-                        id: agent_id.to_string(),
-                        info,
-                    });
-                }
+                state.request_answered(agent_id, given);
                 (written, open, by, state.activity.clone())
             }
             Err(message) => return Response::Error { message },

@@ -91,6 +91,12 @@ impl AfterTurn {
         self.wakeups.clear();
     }
 
+    /// Whether the task of this id (a subagent's is its own) went on when
+    /// the turn ended.
+    pub fn runs(&self, id: &str) -> bool {
+        self.since.contains_key(id)
+    }
+
     /// What clients see of it `now`, the work holding the end of the turn
     /// for `hold`; `None` when nothing goes on.
     pub fn shown(&self, now: u64, hold: Duration) -> Option<Background> {

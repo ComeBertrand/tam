@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::{a_look_later, World};
 use serde_json::{json, Value};
-use tam_proto::{AgentState, AskAnswer, Background, Event, MemberOutcome, Request, Response};
+use tam_proto::{AgentState, Background, Event, MemberOutcome, Request, Response};
 
 /// The turn ends while commands go on: `(id, what it is)` each.
 fn stop(said: &str, tasks: &[(&str, &str)]) -> Value {
@@ -155,11 +155,13 @@ async fn a_chat_at_work_in_the_background_is_not_closed() {
         .await;
 }
 
+const SUBAGENT: &str = "af7dbc6b9d05749ba";
+
 /// A subagent's tool call: Claude gives its hooks the subagent's id.
 fn by_a_subagent(command: &str) -> Value {
     json!({
         "tool_name": "Bash", "tool_input": { "command": command },
-        "agent_id": "af7dbc6b9d05749ba", "agent_type": "general-purpose",
+        "agent_id": SUBAGENT, "agent_type": "general-purpose",
     })
 }
 
@@ -180,52 +182,38 @@ async fn a_subagent_goes_on_and_asks_after_the_turn() {
     conn.hook(id, "PostToolUse", by_a_subagent("ls")).await;
     assert_eq!(conn.agent(id).await.state, AgentState::Ready);
 
-    // A permission it needs shows as the agent's.
+    // A permission it needs shows as the agent's. Its hook does not wait:
+    // Claude shows the dialog once it is done.
     let mut hook = world.permission(id, by_a_subagent("make")).await;
-    let ask = events
-        .agent_updated(id, |a| a.detail.ask.is_some())
-        .await
-        .detail
-        .ask
-        .unwrap()
-        .id;
+    let told = hook.response().await;
+    assert!(matches!(told, Response::Ok), "{told:?}");
     let agent = conn.agent(id).await;
     assert_eq!(agent.state, AgentState::Blocked);
     assert_eq!(agent.detail.pending.unwrap().summary, "make");
+    assert_eq!(agent.detail.ask, None);
 
-    // Allowed from a client: the agent is at its prompt, as it was.
-    let allow = Request::Answer {
-        agent: id.into(),
-        ask,
-        answer: AskAnswer::Allow,
-        from: None,
-    };
-    conn.ok(&allow).await;
-    let told = hook.response().await;
-    assert!(matches!(told, Response::HookOutput { .. }), "{told:?}");
+    conn.hook(id, "PostToolUse", by_a_subagent("make")).await;
     let agent = conn.agent(id).await;
     assert_eq!(agent.state, AgentState::Ready);
     assert_eq!(agent.detail.pending, None);
-    conn.hook(id, "PostToolUse", by_a_subagent("make")).await;
-    assert_eq!(conn.agent(id).await.state, AgentState::Ready);
 
-    // Asked during the turn: still there once it is over, and answerable.
+    // Asked during the turn, it waits past its end, and through the turn
+    // another subagent's end starts, until it is refused.
     conn.hook(id, "UserPromptSubmit", json!({ "prompt": "again" }))
         .await;
-    let mut hook = world.permission(id, by_a_subagent("make install")).await;
-    events.agent_updated(id, |a| a.detail.ask.is_some()).await;
-    conn.hook(id, "Stop", json!({ "last_assistant_message": "It asks." }))
+    let asked = by_a_subagent("make install");
+    conn.hook(id, "PermissionRequest", asked.clone()).await;
+    let both = [("a2", "Read the docs"), (SUBAGENT, "Install it")];
+    conn.hook(id, "Stop", stop("They run.", &both)).await;
+    assert_eq!(conn.agent(id).await.state, AgentState::Blocked);
+    let ended = "<task-notification>\n<task-id>a2</task-id>\n</task-notification>";
+    conn.hook(id, "UserPromptSubmit", json!({ "prompt": ended }))
+        .await;
+    conn.hook(id, "Stop", stop("One is done.", &both[1..]))
         .await;
     let agent = conn.agent(id).await;
     assert_eq!(agent.state, AgentState::Blocked);
-    let deny = Request::Answer {
-        agent: id.into(),
-        ask: agent.detail.ask.expect("still answerable").id,
-        answer: AskAnswer::Deny { reason: None },
-        from: None,
-    };
-    conn.ok(&deny).await;
-    let told = hook.response().await;
-    assert!(matches!(told, Response::HookOutput { .. }), "{told:?}");
+    assert_eq!(agent.detail.pending.unwrap().summary, "make install");
+    conn.hook(id, "SubagentStop", asked).await;
     assert_eq!(conn.agent(id).await.state, AgentState::Ready);
 }

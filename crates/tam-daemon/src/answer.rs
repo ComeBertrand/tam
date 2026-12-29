@@ -15,18 +15,24 @@
 //! A request is over without an answer from tam, and its hook released
 //! (it prints nothing: Claude keeps to its own dialog), when:
 //! - the hook goes away: the user said no in the terminal (Claude kills the
-//!   hook), or it timed out;
+//!   hook), or it timed out ([`timed_out`]: the dialog is still there);
 //! - its tool ran (`PostToolUse`): the user said yes in the terminal, which
 //!   leaves the hook running;
-//! - a newer request comes, or a turn ends or starts (the agent's turn ends
-//!   without its subagents': their request stays);
+//! - a newer request comes, or a turn ends or starts;
 //! - the agent exits (its hooks outlive it).
+//!
+//! A subagent's request is never held: Claude (seen with 2.1.358) shows the
+//! dialog of a subagent in the background only once the hook is done, so one
+//! that waited would keep the user from answering.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tam_proto::{Ask, AskAnswer, AskKind, AskOption, AskQuestion, QuestionAnswer};
 use tokio::sync::oneshot;
+
+use crate::provider::CLAUDE_PERMISSION_TIMEOUT;
 
 /// Longest input or plan an `Ask` carries, in characters (every
 /// `AgentInfo` of the agent carries it).
@@ -60,8 +66,6 @@ pub struct Delivery {
 /// A request a hook waits on.
 struct Waiting {
     ask: Ask,
-    /// Whether a subagent asks: it goes on once the agent's turn is over.
-    subagent: bool,
     /// Tells this registration from a later one of the same agent.
     token: u64,
     /// The tool's input, as the hook sent it.
@@ -83,12 +87,16 @@ impl Asks {
     /// Register the request of a `PermissionRequest` hook's `payload` for
     /// `agent`, releasing an older one. Returns the request as clients see
     /// it, the registration's token, and where its answer comes; `None` when
-    /// it is not one a client can answer (no tool, unreadable questions).
+    /// it is not one a client can answer (a subagent's, no tool, unreadable
+    /// questions).
     pub fn register(
         &mut self,
         agent: &str,
         payload: &Value,
     ) -> Option<(Ask, u64, oneshot::Receiver<Delivery>)> {
+        if payload.get("agent_id").is_some_and(Value::is_string) {
+            return None;
+        }
         let tool = payload.get("tool_name")?.as_str()?.to_string();
         let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
         let kind = ask_kind(&tool, &input)?;
@@ -107,7 +115,6 @@ impl Asks {
             agent.to_string(),
             Waiting {
                 ask: ask.clone(),
-                subagent: payload.get("agent_id").is_some_and(Value::is_string),
                 token,
                 input,
                 tx,
@@ -118,13 +125,12 @@ impl Asks {
     }
 
     /// The hook of `agent`'s request registered as `token` went away:
-    /// forget the request. Returns `false` when a newer one replaced it.
-    pub fn unregister(&mut self, agent: &str, token: u64) -> bool {
-        if self.waiting.get(agent).is_some_and(|w| w.token == token) {
-            self.waiting.remove(agent);
-            return true;
-        }
-        false
+    /// forget the request. Returns its id and for how long it waited; `None`
+    /// when it waits no more (answered, released, or a newer one came).
+    pub fn unregister(&mut self, agent: &str, token: u64) -> Option<(String, Duration)> {
+        self.waiting.get(agent).filter(|w| w.token == token)?;
+        let waiting = self.waiting.remove(agent)?;
+        Some((waiting.ask.id, waiting.opened.elapsed()))
     }
 
     /// The id of the request `agent` waits on, and for how long.
@@ -152,8 +158,7 @@ impl Asks {
                     && p.get("tool_input")
                         .is_some_and(|input| same_input(input, &waiting.input))
             }),
-            "Stop" => !waiting.subagent,
-            "PermissionRequest" | "UserPromptSubmit" | "StopFailure" | "SessionStart"
+            "PermissionRequest" | "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionStart"
             | "SessionEnd" => true,
             _ => false,
         }
@@ -192,6 +197,13 @@ impl Asks {
             .map_err(|_| gone())?;
         Ok(rx)
     }
+}
+
+/// Whether a hook that went away after it `waited` that long ran out of time,
+/// rather than was killed as the user said no.
+pub fn timed_out(waited: Duration) -> bool {
+    // It started a little before its wait.
+    waited + Duration::from_secs(60) >= Duration::from_secs(CLAUDE_PERMISSION_TIMEOUT)
 }
 
 /// What a request asks for, from its tool and input: `None` for questions
@@ -762,7 +774,7 @@ mod tests {
         );
         // Answered: there is nothing left to answer.
         assert!(asks.answer("m-1", &second.id, &AskAnswer::Allow).is_err());
-        assert!(!asks.unregister("m-1", token));
+        assert!(asks.unregister("m-1", token).is_none());
     }
 
     #[test]
@@ -770,9 +782,9 @@ mod tests {
         let mut asks = Asks::default();
         let (_, old, _old_rx) = asks.register("m-1", &request("Bash", json!({}))).unwrap();
         let (ask, new, _rx) = asks.register("m-1", &request("Bash", json!({}))).unwrap();
-        assert!(!asks.unregister("m-1", old));
+        assert!(asks.unregister("m-1", old).is_none());
         assert!(asks.ended_by("m-1", "Stop", None));
-        assert!(asks.unregister("m-1", new));
+        assert_eq!(asks.unregister("m-1", new).unwrap().0, ask.id);
         let gone = asks.answer("m-1", &ask.id, &AskAnswer::Allow).unwrap_err();
         assert!(gone.contains("nothing was sent"), "{gone}");
         assert!(!asks.release("m-1"));
@@ -835,11 +847,16 @@ mod tests {
         assert!(asks.release("m-1"));
         assert!(!asks.ended_by("m-1", "Stop", None));
 
-        // A subagent's stays when the agent's turn ends.
         let mut asked = request("Bash", json!({"command": "make"}));
         asked["agent_id"] = json!("a1");
-        asks.register("m-1", &asked).unwrap();
-        assert!(!asks.ended_by("m-1", "Stop", None));
-        assert!(asks.ended_by("m-1", "UserPromptSubmit", None));
+        assert!(asks.register("m-1", &asked).is_none());
+    }
+
+    #[test]
+    fn a_hook_that_goes_before_its_time_was_told_no() {
+        let day = Duration::from_secs(CLAUDE_PERMISSION_TIMEOUT);
+        assert!(!timed_out(Duration::from_secs(3)));
+        assert!(!timed_out(day / 2));
+        assert!(timed_out(day - Duration::from_secs(1)));
     }
 }

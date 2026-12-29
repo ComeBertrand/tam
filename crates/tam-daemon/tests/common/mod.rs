@@ -18,11 +18,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tam_daemon::daemon::Daemon;
 use tam_proto::{
-    AgentEnv, AgentInfo, ChatInfo, Event, MemberInfo, MessageInfo, NewMember, Request, Response,
-    ServerMessage, SessionChoice, TaskInfo,
+    AgentEnv, AgentInfo, Ask, ChatInfo, Event, MemberInfo, MessageInfo, NewMember, Request,
+    Response, ServerMessage, SessionChoice, TaskInfo,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+
+/// How long what must happen may take, on a machine busy with other tests.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The session the played hooks are of.
 pub const SESSION: &str = "0b7d4c1e-5a1f-4c37-9d0e-6f2a8b9c0d11";
@@ -191,14 +194,15 @@ impl World {
 
     /// Wait until the user was notified `count` times about agent `id`.
     pub async fn notifications(&self, id: &str, count: usize) -> Vec<String> {
-        for _ in 0..60 {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
             let notified = self.notified(id);
             if notified.len() >= count {
                 return notified;
             }
+            assert!(Instant::now() < deadline, "notified of {notified:?} only");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("notified of {:?} only", self.notified(id));
     }
 
     /// Create a task with a member per name in `repos`, in plain
@@ -461,6 +465,18 @@ impl Conn {
         }
     }
 
+    /// The request agent `id` waits on, once its hook waits for the answer.
+    pub async fn ask(&mut self, id: &str) -> Ask {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(ask) = self.agent(id).await.detail.ask {
+                return ask;
+            }
+            assert!(Instant::now() < deadline, "{id} asks nothing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub async fn messages(&mut self) -> Vec<MessageInfo> {
         match self.request(&Request::ListMessages { task: None }).await {
             Response::Messages { messages } => messages,
@@ -470,7 +486,7 @@ impl Conn {
 
     /// The text an inbox hook ([`World::waits_for_messages`]) is handed.
     pub async fn inbox(&mut self) -> String {
-        let handed = tokio::time::timeout(Duration::from_secs(8), self.response()).await;
+        let handed = tokio::time::timeout(PATIENCE, self.response()).await;
         match handed.expect("no message came") {
             Response::Inbox { text, .. } => text,
             other => panic!("expected Inbox, got {other:?}"),
@@ -551,7 +567,7 @@ impl Conn {
             let event = self.events.remove(i);
             return pred(&event).expect("taken above");
         }
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 if let Some(ServerMessage::Event(event)) = self.read().await {
                     if let Some(found) = pred(&event) {

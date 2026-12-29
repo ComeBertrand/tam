@@ -136,7 +136,7 @@ async fn who_views_an_agent_sees_its_result() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_seen_before_its_background_work_is_over_is_not_notified() {
-    let world = World::with(|daemon| daemon.background_hold(Duration::from_secs(2))).await;
+    let world = World::with(|daemon| daemon.background_hold(Duration::from_secs(5))).await;
     let mut conn = world.conn().await;
     let mut events = world.events().await;
     let task = world.task(&mut conn, "fix", &["api", "web"]).await;

@@ -314,8 +314,9 @@ impl Env {
 
     /// The agent stays at its prompt, message `message` shown no more (a
     /// message given to pi again at each settle would start a turn at once,
-    /// too short for states to show).
+    /// too short for states to show). Its reply quotes the message.
     fn stays_ready(&self, id: &str, message: &str) {
+        self.until_shown(id, &format!("reply to: Message {message}"));
         let shown = self.scrollback(id).matches(message).count();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) {

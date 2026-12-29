@@ -12,8 +12,9 @@ use tam_proto::{
     SeenResponse,
 };
 
-/// How long after a turn ended these daemons tell of it.
-const SETTLE: Duration = Duration::from_millis(100);
+/// How long after a turn ended these daemons tell of it: long enough for
+/// what comes next, short enough for `a_look_later`.
+const SETTLE: Duration = Duration::from_millis(400);
 
 async fn world() -> World {
     World::with(|daemon| daemon.report_after(SETTLE)).await
@@ -139,7 +140,7 @@ async fn a_starter_is_told_what_its_task_did() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_is_told_once_it_is_one() {
-    let hold = Duration::from_secs(3);
+    let hold = Duration::from_secs(6);
     let world = World::with(|daemon| daemon.report_after(SETTLE).background_hold(hold)).await;
     let mut conn = world.conn().await;
     let mut events = world.events().await;
@@ -359,7 +360,7 @@ async fn a_question_is_told_while_it_is_one() {
         { "question": "Which zone?", "options": [{ "label": "a" }, { "label": "b" }] } ] } });
     let mut asking = world.permission(&fix.id, input).await;
     let told = report(&mut events).await;
-    let ask = conn.agent(&fix.id).await.detail.ask.expect("an ask");
+    let ask = conn.ask(&fix.id).await;
     conn.ok(&Request::Answer {
         agent: fix.id.clone(),
         ask: ask.id,
@@ -393,14 +394,17 @@ async fn a_question_is_told_while_it_is_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_its_starter_reads_is_not_told() {
-    let world = world().await;
+    // Short: the report of a turn its starter waited for is held 30 times as
+    // long.
+    let settle = Duration::from_millis(150);
+    let world = World::with(|daemon| daemon.report_after(settle)).await;
     let mut conn = world.conn().await;
     let mut events = world.events().await;
     let (chat, fix) = started(&world, &mut conn).await;
     let wait = |from: &str| Request::WaitAgents {
         members: vec!["fix".into()],
         until: Vec::new(),
-        timeout_secs: Some(5),
+        timeout_secs: Some(60),
         from: Some(from.into()),
     };
     let seen = |at: Option<u64>, from: Option<&str>| Request::Seen {
@@ -428,7 +432,7 @@ async fn a_result_its_starter_reads_is_not_told() {
     conn.ok(&seen(at, None)).await;
     conn.ok(&seen(Some(1), Some(&chat))).await;
     conn.ok(&seen(at, Some(&chat))).await;
-    tokio::time::sleep(SETTLE * 30).await;
+    tokio::time::sleep(settle * 30).await;
     a_look_later().await;
     assert!(reports(&mut conn).await.is_empty());
     // It has its result: the user goes on alone.

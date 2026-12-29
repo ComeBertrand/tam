@@ -144,9 +144,9 @@ async fn a_snooze_ends_when_its_time_is_up() {
     let chat = world.chat(&mut conn, &world.repo("api"), "deploy").await;
     assert!(chat.closes_at.is_some());
 
-    conn.task(&snooze("fix", Some(now() + 2))).await;
+    conn.task(&snooze("fix", Some(now() + 3))).await;
     // A chat by its name; autoclean leaves it alone meanwhile.
-    let asleep = conn.chat(&snooze("deploy", Some(now() + 2))).await;
+    let asleep = conn.chat(&snooze("deploy", Some(now() + 3))).await;
     assert_eq!(asleep.closes_at, None);
     events.task_updated("fix", |t| t.snooze.is_some()).await;
     events.task_updated("fix", |t| t.snooze.is_none()).await;
@@ -161,10 +161,10 @@ async fn a_snooze_ends_when_its_time_is_up() {
 
     // Kept by the ledger, and over at start when its time passed meanwhile.
     conn.chat(&snooze(&chat.id, None)).await;
-    conn.task(&snooze("fix", Some(now() + 2))).await;
+    conn.task(&snooze("fix", Some(now() + 3))).await;
     drop((conn, events));
     world.stop().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     world.start(|daemon| daemon).await;
     let mut conn = world.conn().await;
     assert_eq!(conn.get_task("fix").await.snooze, None);

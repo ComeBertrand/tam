@@ -49,7 +49,7 @@ fn summaries(background: &Option<Background>) -> Vec<&str> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_is_not_done_while_its_work_goes_on() {
-    let world = World::with(|daemon| daemon.background_hold(Duration::from_secs(3))).await;
+    let world = World::with(|daemon| daemon.background_hold(Duration::from_secs(6))).await;
     let mut conn = world.conn().await;
     let mut events = world.events().await;
     let task = world.task(&mut conn, "fix", &["api"]).await;
@@ -128,8 +128,8 @@ async fn a_turn_is_not_done_while_its_work_goes_on() {
 async fn a_chat_at_work_in_the_background_is_not_closed() {
     let world = World::with(|daemon| {
         daemon
-            .background_hold(Duration::from_secs(4))
-            .close_chats_after(Some(Duration::from_secs(1)))
+            .background_hold(Duration::from_secs(600))
+            .close_chats_after(Some(Duration::from_secs(3)))
             .autoclean_every(Duration::from_millis(100))
     })
     .await;
@@ -142,10 +142,14 @@ async fn a_chat_at_work_in_the_background_is_not_closed() {
     conn.hook(&chat.id, "Stop", stop("On it.", &[("b1", "Deploy")]))
         .await;
     // Past its time, but not done: not closed (`get_chat` would panic).
-    a_look_later().await;
-    a_look_later().await;
     let due = conn.get_chat(&chat.id).await.closes_at.unwrap();
-    assert!(due <= common::now(), "{due}");
+    while common::now() < due {
+        a_look_later().await;
+    }
+    a_look_later().await;
+    conn.get_chat(&chat.id).await;
+    let ended = "<task-notification>b1: exit 0</task-notification>";
+    conn.turn(&chat.id, ended, "Deployed.").await;
     events
         .event(|e| matches!(e, Event::ChatClosed { id } if *id == chat.id).then_some(()))
         .await;

@@ -175,7 +175,7 @@ fn repository(repo: Option<&str>) -> Result<PathBuf> {
     match repo {
         None => crate::repos::main_checkout(&std::fs::canonicalize(".")?).map_err(|_| {
             anyhow::anyhow!(
-                "not inside a git repository: run this from within a project, or name one \
+                "not inside a git repository: run this from within one, or name one \
                  (tam chat REPO)"
             )
         }),

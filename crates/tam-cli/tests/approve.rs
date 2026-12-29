@@ -61,7 +61,7 @@ fn commit_commands(repo: &Path, commands: &str) {
 /// terminal.
 async fn approve(root: &Path) {
     let repo = root.join("api");
-    let commands = tam_worktree::init::load_project_config(&repo)
+    let commands = tam_worktree::init::load_repo_config(&repo)
         .unwrap()
         .commands;
     std::env::set_var("XDG_DATA_HOME", root.join("data"));

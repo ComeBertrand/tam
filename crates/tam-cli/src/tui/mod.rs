@@ -142,7 +142,7 @@ enum Action {
     },
     /// Open the repository picker, for a new task or chat, or where a new
     /// shell opens.
-    PickProject(Purpose),
+    PickRepo(Purpose),
     /// The sessions a new chat in this repository (its main checkout) can
     /// start from.
     ChatHistory {
@@ -440,8 +440,8 @@ async fn run_loop(
     app.spin = Some(0);
     // What git said of a member's worktree (looked at off this thread).
     let (branch_tx, mut branch_rx) = tokio::sync::mpsc::unbounded_channel();
-    // The projects found under $HOME (looked for off this thread).
-    let (projects_tx, mut projects_rx) = tokio::sync::mpsc::unbounded_channel();
+    // The repositories found under $HOME (looked for off this thread).
+    let (repos_tx, mut repos_rx) = tokio::sync::mpsc::unbounded_channel();
     // New worktrees set up (`.tam.toml`, run off this thread).
     let (setup_tx, mut setup_rx) = tokio::sync::mpsc::unbounded_channel();
     // The agent's screen changed, or the pane scrolled: fetch it again.
@@ -528,8 +528,8 @@ async fn run_loop(
                 app.set_branch(id, state);
                 Vec::new()
             }
-            Some(projects) = projects_rx.recv() => {
-                app.set_projects(projects);
+            Some(repos) = repos_rx.recv() => {
+                app.set_repos(repos);
                 Vec::new()
             }
             Some(setup) = setup_rx.recv() => {
@@ -697,13 +697,13 @@ async fn run_loop(
                         drop_task(client, app, &name, &label, force, delete_branch).await;
                         screen_moved = true;
                     }
-                    Action::PickProject(purpose) => {
-                        start_pick_project(app, purpose);
+                    Action::PickRepo(purpose) => {
+                        start_pick_repo(app, purpose);
                         if !app.discovering {
                             app.discovering = true;
-                            let tx = projects_tx.clone();
+                            let tx = repos_tx.clone();
                             std::thread::spawn(move || {
-                                let _ = tx.send(discover_projects());
+                                let _ = tx.send(discover_repos());
                             });
                         }
                     }
@@ -886,7 +886,7 @@ fn handle_key_event(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             app.mode = Mode::Normal;
             Action::None
         }
-        Mode::PickProject(..) => handle_picker_key(key, app, config),
+        Mode::PickRepo(..) => handle_picker_key(key, app, config),
         Mode::PickSession(_) => handle_session_key(key, app),
         Mode::Snooze(_) => handle_snooze_key(key, app),
         Mode::Move(_) => moves::handle_key(key, app),
@@ -909,7 +909,7 @@ fn paste_into_prompt(text: &str, app: &mut App, config: &Config) {
     let prompt = app.filter_active
         || matches!(
             app.mode,
-            Mode::PickProject(..)
+            Mode::PickRepo(..)
                 | Mode::PickSession(_)
                 | Mode::Snooze(_)
                 | Mode::Move(_)
@@ -1091,11 +1091,11 @@ fn handle_normal_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
             (Some(agent), ScrollMode::Nvim | ScrollMode::NvimPlain) => Action::OpenEditor { agent },
             (None, _) => Action::None,
         },
-        (KeyCode::Char('t'), _) => Action::PickProject(Purpose::Task),
-        (KeyCode::Char('c'), _) => Action::PickProject(Purpose::Chat),
+        (KeyCode::Char('t'), _) => Action::PickRepo(Purpose::Task),
+        (KeyCode::Char('c'), _) => Action::PickRepo(Purpose::Chat),
         // A shell: where the selection is (the picker's first item, its
         // name in the filter: `s` `enter`), or anywhere else.
-        (KeyCode::Char('s'), _) => Action::PickProject(Purpose::Shell),
+        (KeyCode::Char('s'), _) => Action::PickRepo(Purpose::Shell),
         (KeyCode::Char('x' | 'd'), _) if close_shell.is_some() => {
             app.mode = close_shell.expect("a shell");
             Action::None
@@ -1461,7 +1461,7 @@ fn handle_picker_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
         }
         KeyCode::Enter => return handle_picker_enter(app, config),
         // Several repositories make one task; a chat is in one.
-        KeyCode::Tab if matches!(app.mode, Mode::PickProject(_, Purpose::Task)) => {
+        KeyCode::Tab if matches!(app.mode, Mode::PickRepo(_, Purpose::Task)) => {
             picker_mut(app, PickerState::toggle_mark)
         }
         KeyCode::Tab => {}
@@ -1473,7 +1473,7 @@ fn handle_picker_key(key: KeyEvent, app: &mut App, config: &Config) -> Action {
 }
 
 fn handle_new_task_name_key(key: KeyEvent, app: &mut App) -> Action {
-    let Mode::NewTaskEnterName { name, project_dirs } = &mut app.mode else {
+    let Mode::NewTaskEnterName { name, repo_dirs } = &mut app.mode else {
         return Action::None;
     };
     match key.code {
@@ -1481,7 +1481,7 @@ fn handle_new_task_name_key(key: KeyEvent, app: &mut App) -> Action {
         KeyCode::Enter if !name.is_empty() => {
             let action = Action::DoNewTask {
                 name: name.value().to_string(),
-                dirs: std::mem::take(project_dirs),
+                dirs: std::mem::take(repo_dirs),
             };
             app.mode = Mode::Normal;
             return action;
@@ -1523,7 +1523,7 @@ fn handle_enter_path_key(key: KeyEvent, app: &mut App) -> Action {
             match (repository(&dir), purpose) {
                 (Ok(root), Purpose::Task) => {
                     app.mode = Mode::NewTaskEnterName {
-                        project_dirs: vec![root],
+                        repo_dirs: vec![root],
                         name: TextInput::default(),
                     }
                 }
@@ -1578,7 +1578,7 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App) -> Action {
             app.mode = Mode::Normal;
             return Action::None;
         }
-        Mode::PickProject(picker, _) | Mode::PickSession(SessionPicker { picker, .. }) => {
+        Mode::PickRepo(picker, _) | Mode::PickSession(SessionPicker { picker, .. }) => {
             match (mouse.kind, app.hits.picker) {
                 (MouseEventKind::ScrollDown, _) => picker.select_next(),
                 (MouseEventKind::ScrollUp, _) => picker.select_prev(),
@@ -2058,8 +2058,7 @@ fn handle_answer_key(key: KeyEvent, app: &mut App) -> Action {
 /// Apply `f` to the open picker (the repositories', or a new chat's
 /// sessions).
 fn picker_mut(app: &mut App, f: impl FnOnce(&mut PickerState)) {
-    if let Mode::PickProject(p, _) | Mode::PickSession(SessionPicker { picker: p, .. }) =
-        &mut app.mode
+    if let Mode::PickRepo(p, _) | Mode::PickSession(SessionPicker { picker: p, .. }) = &mut app.mode
     {
         f(p)
     }
@@ -2106,11 +2105,11 @@ fn handle_session_key(key: KeyEvent, app: &mut App) -> Action {
 // New task flow
 // ---------------------------------------------------------------------------
 
-/// Open the repository picker at once (the projects found last time, while
+/// Open the repository picker at once (the repositories found last time, while
 /// they are looked for again), for a new task or chat. For a shell, the
 /// first item is where the selection is, its name in the filter (see
 /// [`PickerState::prefill`]: `s` `enter` opens a shell there), then home.
-fn start_pick_project(app: &mut App, purpose: Purpose) {
+fn start_pick_repo(app: &mut App, purpose: Purpose) {
     let cwd = std::env::current_dir().ok();
     let cwd_display = cwd
         .as_ref()
@@ -2129,7 +2128,7 @@ fn start_pick_project(app: &mut App, purpose: Purpose) {
             id: HERE.into(),
         });
     }
-    // An action's id (`__`): the projects found keep it.
+    // Its id starts with `__`, so `App::set_repos` keeps it.
     if purpose == Purpose::Shell && home.is_some() {
         items.push(PickerItem {
             display: "~ (home)".into(),
@@ -2148,9 +2147,9 @@ fn start_pick_project(app: &mut App, purpose: Purpose) {
         id: "__enter_path__".into(),
     });
     // Those found last time, while they are looked for again.
-    items.extend(app.projects.iter().flatten().cloned());
+    items.extend(app.repos.iter().flatten().cloned());
     let title = match purpose {
-        Purpose::Task => "Pick project",
+        Purpose::Task => "Pick repository",
         Purpose::Chat => "New chat · pick a repository",
         Purpose::Shell => "New shell · where",
     };
@@ -2160,12 +2159,12 @@ fn start_pick_project(app: &mut App, purpose: Purpose) {
         picker.here = Some(on);
         picker.prefill(&label);
     }
-    app.mode = Mode::PickProject(picker, purpose);
+    app.mode = Mode::PickRepo(picker, purpose);
 }
 
-/// The projects under `$HOME` (`tam ls`'s discovery): it walks the
+/// The repositories under `$HOME` (`tam ls`'s discovery): it walks the
 /// directories, so not on the UI thread.
-fn discover_projects() -> Vec<PickerItem> {
+fn discover_repos() -> Vec<PickerItem> {
     let Ok(wt_config) = tam_worktree::config::load_config() else {
         return Vec::new();
     };
@@ -2185,10 +2184,10 @@ fn discover_projects() -> Vec<PickerItem> {
         .collect()
 }
 
-/// Enter in the project picker: the projects picked with tab, else the
+/// Enter in the repository picker: the repositories picked with tab, else the
 /// highlighted one (or the path entry).
 fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
-    let Mode::PickProject(picker, purpose) = &app.mode else {
+    let Mode::PickRepo(picker, purpose) = &app.mode else {
         return Action::None;
     };
     let purpose = *purpose;
@@ -2237,7 +2236,7 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
         Purpose::Task => {}
     }
     app.mode = Mode::NewTaskEnterName {
-        project_dirs: roots,
+        repo_dirs: roots,
         name: TextInput::default(),
     };
     Action::None
@@ -2248,11 +2247,11 @@ fn handle_picker_enter(app: &mut App, _config: &Config) -> Action {
 /// is, else with its repository's main checkout, else on its own), or the
 /// path to type.
 fn shell_picked(app: &mut App) -> Action {
-    let Mode::PickProject(picker, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+    let Mode::PickRepo(picker, _) = std::mem::replace(&mut app.mode, Mode::Normal) else {
         return Action::None;
     };
     let Some(id) = picker.selected_item().map(|item| item.id.clone()) else {
-        app.mode = Mode::PickProject(picker, Purpose::Shell);
+        app.mode = Mode::PickRepo(picker, Purpose::Shell);
         return Action::None;
     };
     let on = match id.as_str() {
@@ -3155,7 +3154,7 @@ async fn build_lists(client: &mut Client) -> Result<(Vec<Task>, Vec<Chat>, Vec<S
     Ok((tasks, chats, shells))
 }
 
-/// Recreate the task's gone worktrees that can be (running the project's
+/// Recreate the task's gone worktrees that can be (running the repository's
 /// worktree init when configured, as for a new task). The task list follows
 /// the daemon's events.
 async fn repair_task(client: &mut Client, app: &mut App, name: &str, setups: &SetupSender) {
@@ -5376,10 +5375,10 @@ mod tests {
 
         assert!(matches!(
             handle_key_event(press('c'), &mut app, &config),
-            Action::PickProject(Purpose::Chat)
+            Action::PickRepo(Purpose::Chat)
         ));
-        start_pick_project(&mut app, Purpose::Chat);
-        let Mode::PickProject(picker, Purpose::Chat) = &mut app.mode else {
+        start_pick_repo(&mut app, Purpose::Chat);
+        let Mode::PickRepo(picker, Purpose::Chat) = &mut app.mode else {
             panic!("not picking");
         };
         assert_eq!(picker.title, "New chat · pick a repository");
@@ -5400,7 +5399,7 @@ mod tests {
         // repository's main checkout.
         handle_key_event(key(KeyCode::Down), &mut app, &config);
         handle_key_event(key(KeyCode::Tab), &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert!(picker.marked.is_empty());
@@ -5415,7 +5414,7 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
 
         // Or a path typed (the picker's second item).
-        start_pick_project(&mut app, Purpose::Chat);
+        start_pick_repo(&mut app, Purpose::Chat);
         handle_key_event(key(KeyCode::Down), &mut app, &config);
         handle_key_event(key(KeyCode::Enter), &mut app, &config);
         assert!(matches!(app.mode, Mode::SpawnEnterPath(_, Purpose::Chat)));
@@ -6062,10 +6061,10 @@ mod tests {
     fn s_enter(app: &mut App, config: &Config) -> Option<(String, ShellPlace)> {
         assert!(matches!(
             handle_key_event(press('s'), app, config),
-            Action::PickProject(Purpose::Shell)
+            Action::PickRepo(Purpose::Shell)
         ));
-        start_pick_project(app, Purpose::Shell);
-        let Mode::PickProject(picker, Purpose::Shell) = &app.mode else {
+        start_pick_repo(app, Purpose::Shell);
+        let Mode::PickRepo(picker, Purpose::Shell) = &app.mode else {
             panic!("not picking");
         };
         let filter = picker.filter.value().to_string();
@@ -6112,8 +6111,8 @@ mod tests {
         // Nothing selected: no first item, nothing in the filter.
         let mut empty = App::new();
         handle_key_event(press('s'), &mut empty, &config);
-        start_pick_project(&mut empty, Purpose::Shell);
-        let Mode::PickProject(picker, _) = &empty.mode else {
+        start_pick_repo(&mut empty, Purpose::Shell);
+        let Mode::PickRepo(picker, _) = &empty.mode else {
             panic!("not picking");
         };
         assert!(picker.filter.is_empty() && !picker.prefilled);
@@ -6184,10 +6183,10 @@ mod tests {
         select(&mut app, Pick::Task("feat".into()));
         assert!(matches!(
             handle_key_event(press('s'), &mut app, &config),
-            Action::PickProject(Purpose::Shell)
+            Action::PickRepo(Purpose::Shell)
         ));
-        start_pick_project(&mut app, Purpose::Shell);
-        let Mode::PickProject(picker, Purpose::Shell) = &mut app.mode else {
+        start_pick_repo(&mut app, Purpose::Shell);
+        let Mode::PickRepo(picker, Purpose::Shell) = &mut app.mode else {
             panic!("not picking");
         };
         assert_eq!(picker.title, "New shell · where");
@@ -6209,14 +6208,14 @@ mod tests {
             display: display.into(),
             id: id.to_str().unwrap().into(),
         };
-        // The projects found replace those of last time: the first item
+        // The repositories found replace those of last time: the first item
         // stays highlighted, home stays.
-        app.set_projects(vec![
+        app.set_repos(vec![
             item("api", &api),
             item("x @web", &web_wt),
             item("feat @app", Path::new("/w/app--feat")),
         ]);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!(
@@ -6239,21 +6238,21 @@ mod tests {
 
         // Typing replaces the name put there: one key away from any other.
         handle_key_event(press('x'), &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!((picker.filter.value(), picker.prefilled), ("x", false));
         // Then it is a filter like any: backspace takes a character.
         handle_key_event(press('w'), &mut app, &config);
         handle_key_event(key(KeyCode::Backspace), &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!(picker.filter.value(), "x");
         // One directory: tab picks nothing; a worktree is opened in, the
         // daemon puts the shell where it belongs.
         handle_key_event(key(KeyCode::Tab), &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert!(picker.marked.is_empty());
@@ -6269,9 +6268,9 @@ mod tests {
 
         // The first backspace takes the whole name away; home is a
         // directory like any.
-        start_pick_project(&mut app, Purpose::Shell);
+        start_pick_repo(&mut app, Purpose::Shell);
         handle_key_event(key(KeyCode::Backspace), &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!((picker.filter.value(), picker.prefilled), ("", false));
@@ -6283,24 +6282,24 @@ mod tests {
         ));
 
         // A key that moves the cursor keeps the name, to edit it.
-        start_pick_project(&mut app, Purpose::Shell);
+        start_pick_repo(&mut app, Purpose::Shell);
         handle_key_event(key(KeyCode::Left), &mut app, &config);
         handle_key_event(press('X'), &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!(picker.filter.value(), "feat/apXp");
         // A paste replaces it too.
-        start_pick_project(&mut app, Purpose::Shell);
+        start_pick_repo(&mut app, Purpose::Shell);
         paste_into_prompt("api", &mut app, &config);
-        let Mode::PickProject(picker, _) = &app.mode else {
+        let Mode::PickRepo(picker, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!(picker.filter.value(), "api");
         app.mode = Mode::Normal;
 
         // Or a path typed, `~` for home: any directory.
-        start_pick_project(&mut app, Purpose::Shell);
+        start_pick_repo(&mut app, Purpose::Shell);
         handle_key_event(key(KeyCode::Backspace), &mut app, &config);
         for c in "enter path".chars() {
             handle_key_event(press(c), &mut app, &config);
@@ -6627,7 +6626,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_picks_several_projects_in_order() {
+    fn tab_picks_several_repositories_in_order() {
         let tmp = tempfile::TempDir::new().unwrap();
         let git = |dir: &std::path::Path, args: &[&str]| {
             let out = tam_worktree::git::command()
@@ -6667,7 +6666,7 @@ mod tests {
             id: id.into(),
         };
         let picker = PickerState::new(
-            "Pick project",
+            "Pick repository",
             vec![
                 item("enter path...", "__enter_path__"),
                 item("api", api.to_str().unwrap()),
@@ -6676,13 +6675,13 @@ mod tests {
             ],
         );
         let mut app = App::new();
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let config = Config::default();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
-        // The path entry is an action, not a project: tab skips it.
+        // The path entry is an action, not a repository: tab skips it.
         handle_picker_key(key(KeyCode::Tab), &mut app, &config);
-        let Mode::PickProject(p, _) = &app.mode else {
+        let Mode::PickRepo(p, _) = &app.mode else {
             panic!("still picking");
         };
         assert!(p.marked.is_empty());
@@ -6697,7 +6696,7 @@ mod tests {
         keys(&mut app, &[KeyCode::Up, KeyCode::Up, KeyCode::Tab]);
         // Tab again unpicks.
         keys(&mut app, &[KeyCode::Up, KeyCode::Tab]);
-        let Mode::PickProject(p, _) = &app.mode else {
+        let Mode::PickRepo(p, _) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!(p.marked, [web.to_str().unwrap()]);
@@ -6705,11 +6704,11 @@ mod tests {
         // web's worktree too: web once.
         keys(&mut app, &[KeyCode::Down, KeyCode::Tab]);
         handle_picker_key(key(KeyCode::Enter), &mut app, &config);
-        let Mode::NewTaskEnterName { project_dirs, .. } = &app.mode else {
+        let Mode::NewTaskEnterName { repo_dirs, .. } = &app.mode else {
             panic!("expected the name input");
         };
         let expected = [web.canonicalize().unwrap(), api.canonicalize().unwrap()];
-        assert_eq!(project_dirs, &expected);
+        assert_eq!(repo_dirs, &expected);
 
         // Typed, then entered: one action with both.
         for c in "feat".chars() {
@@ -6876,7 +6875,7 @@ mod tests {
         let config = Config::default();
         let mut app = App::new();
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: vec![PathBuf::from("/src/api")],
+            repo_dirs: vec![PathBuf::from("/src/api")],
             name: TextInput::from("feat-x"),
         };
         // ctrl-u clears (it typed a `u` before), ← then a character inserts.
@@ -7157,22 +7156,22 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_opens_at_once_and_takes_the_projects_when_found() {
+    fn the_picker_opens_at_once_and_takes_the_repositories_when_found() {
         let item = |name: &str| PickerItem {
             display: name.into(),
             id: format!("/src/{name}"),
         };
         let mut app = App::new();
-        start_pick_project(&mut app, Purpose::Task);
-        let Mode::PickProject(picker, Purpose::Task) = &mut app.mode else {
+        start_pick_repo(&mut app, Purpose::Task);
+        let Mode::PickRepo(picker, Purpose::Task) = &mut app.mode else {
             panic!("the picker opens without waiting");
         };
         assert!(picker.loading);
         assert_eq!(picker.items.len(), 2, "the current directory and a path");
-        // Highlight the path entry and pick nothing yet; the projects come.
+        // Highlight the path entry and pick nothing yet; the repositories come.
         picker.select_next();
-        app.set_projects(vec![item("api"), item("web")]);
-        let Mode::PickProject(picker, Purpose::Task) = &mut app.mode else {
+        app.set_repos(vec![item("api"), item("web")]);
+        let Mode::PickRepo(picker, Purpose::Task) = &mut app.mode else {
             panic!("still picking");
         };
         assert!(!picker.loading);
@@ -7193,7 +7192,7 @@ mod tests {
             &mut app,
         );
         handle_mouse(mouse(MouseEventKind::ScrollUp, 0, 0), &mut app);
-        let Mode::PickProject(picker, Purpose::Task) = &app.mode else {
+        let Mode::PickRepo(picker, Purpose::Task) = &app.mode else {
             panic!("still picking");
         };
         assert_eq!(picker.selected_item().unwrap().id, "/src/api");
@@ -7201,9 +7200,9 @@ mod tests {
         // The next time, those found are there from the start; found after
         // the picker closed, they are kept for it.
         app.mode = Mode::Normal;
-        app.set_projects(vec![item("docs")]);
-        start_pick_project(&mut app, Purpose::Task);
-        let Mode::PickProject(picker, Purpose::Task) = &app.mode else {
+        app.set_repos(vec![item("docs")]);
+        start_pick_repo(&mut app, Purpose::Task);
+        let Mode::PickRepo(picker, Purpose::Task) = &app.mode else {
             panic!("picking");
         };
         assert_eq!(picker.items.last().unwrap().id, "/src/docs");

@@ -94,7 +94,7 @@ NAME is a task name, or TASK/MEMBER for one member of the task.
 
 ## Creating a task
 
-`tam new` names a repository by a path to it (or to any directory in it), or by its project name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two projects share a name). A new branch starts from the repository's default branch, as `origin` has it (tam fetches first) when your local one is only behind; when your local one has commits `origin` does not, it starts from yours, and `tam new` says so if `origin` has others too. `-s REF` starts it elsewhere. It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
+`tam new` names a repository by a path to it (or to any directory in it), or by its name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two repositories share a name). A new branch starts from the repository's default branch, as `origin` has it (tam fetches first) when your local one is only behind; when your local one has commits `origin` does not, it starts from yours, and `tam new` says so if `origin` has others too. `-s REF` starts it elsewhere. It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
 
 With `auto_init`, the commands of a `.tam.toml` tracked by git must be approved first, or nothing is created: see [Approving the commands](configuration.md#approving-the-commands).
 
@@ -164,10 +164,10 @@ tam ps                         Chats, shells on main checkouts, then the task ta
                                snoozed, and when it comes back (WAKES)
 tam ps --json                  Machine-readable output
 
-tam ls                         Discover projects and worktrees
+tam ls                         Discover repositories and worktrees
 tam ls PATH                    Discover under a specific directory
 
-tam pick                       Fuzzy project picker (prints selected path)
+tam pick                       Fuzzy repository picker (prints selected path)
 tam pick -F "dmenu -l 20"     Use a custom finder instead of fzf
 ```
 

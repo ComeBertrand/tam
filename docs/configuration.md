@@ -100,7 +100,7 @@ The notify command runs with `sh -c` on state changes, except while you are atta
 
 ## Per-repository setup: .tam.toml
 
-Per-repo worktree initialization is configured via `.tam.toml` at the project root. With `auto_init = true` in `[worktree]` (it is off by default), when `tam new NAME` creates a worktree (or `tam repair` recreates one), it copies files matching `include` globs from the main checkout (useful for untracked secrets or editor config) and runs `commands` inside the new worktree:
+Per-repo worktree initialization is configured via `.tam.toml` at the repository's root. With `auto_init = true` in `[worktree]` (it is off by default), when `tam new NAME` creates a worktree (or `tam repair` recreates one), it copies files matching `include` globs from the main checkout (useful for untracked secrets or editor config) and runs `commands` inside the new worktree:
 
 ```toml
 [init]

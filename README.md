@@ -145,7 +145,7 @@ tam never stores a status. It derives it every time from the agent, git and rece
 tam new checkout-v2 -r api -r web -p "Add the checkout v2 endpoint and its page"
 ```
 
-Each repository gets a worktree on branch `checkout-v2` and an agent of its own. Each agent is told about the others when it starts (their repository, their worktree, how to reach them), can read their worktrees, and can message them, so a backend agent and a frontend agent agree on an API without you relaying. `-r` takes a path, or a project name as `tam ls` shows it. tam attaches you to the first agent; reach the other from the dashboard or with `tam attach checkout-v2/web`. See [Tasks](docs/tasks.md) and [Agents working together](docs/collaboration.md).
+Each repository gets a worktree on branch `checkout-v2` and an agent of its own. Each agent is told about the others when it starts (their repository, their worktree, how to reach them), can read their worktrees, and can message them, so a backend agent and a frontend agent agree on an API without you relaying. `-r` takes a path, or a repository's name as `tam ls` shows it. tam attaches you to the first agent; reach the other from the dashboard or with `tam attach checkout-v2/web`. See [Tasks](docs/tasks.md) and [Agents working together](docs/collaboration.md).
 
 ### Messages
 

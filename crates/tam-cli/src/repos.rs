@@ -1,6 +1,6 @@
 //! The repositories `tam new` creates worktrees in, as named on the command
-//! line: a path to (a directory in) the repository, or its project name as
-//! `tam ls` and `tam pick` show it.
+//! line: a path to (a directory in) the repository, or its name as `tam ls`
+//! and `tam pick` show it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use tam_worktree::pretty::PrettyEntry;
 ///
 /// An argument is a path (relative to `cwd`) when it exists: the repository
 /// containing it (a worktree stands for its repository). Else it is a
-/// project name, exactly as `tam ls --porcelain` prints it, among the
-/// projects `discover` finds. `discover` runs only then, at most once.
+/// repository's name, exactly as `tam ls --porcelain` prints it, among those
+/// `discover` finds. `discover` runs only then, at most once.
 pub fn resolve(
     args: &[String],
     cwd: &Path,
@@ -23,13 +23,13 @@ pub fn resolve(
     if args.is_empty() {
         let root = main_checkout(cwd).map_err(|_| {
             anyhow::anyhow!(
-                "not inside a git repository: run this from within a project, or name \
+                "not inside a git repository: run this from within one, or name \
                  repositories with --repo"
             )
         })?;
         return Ok(vec![root]);
     }
-    let mut projects = Projects {
+    let mut repos = Repos {
         discover: Some(discover),
         entries: None,
     };
@@ -39,7 +39,7 @@ pub fn resolve(
         let dir = if path.exists() {
             path
         } else {
-            projects.find(arg)?
+            repos.find(arg)?
         };
         let root = main_checkout(&dir).with_context(|| format!("'{arg}'"))?;
         if let Some((other, _)) = roots.iter().find(|(_, r)| *r == root) {
@@ -53,9 +53,8 @@ pub fn resolve(
     Ok(roots.into_iter().map(|(_, root)| root).collect())
 }
 
-/// The main checkout of the one repository `repo` names (as `tam new -r`
-/// takes it: a path from the current directory, else a project name), for
-/// `tam chat REPO` and `tam shell -r REPO`.
+/// The main checkout of the one repository `repo` names, as `tam new -r`
+/// takes it: a path from the current directory, else its name.
 pub fn named(repo: &str) -> Result<PathBuf> {
     let cwd = std::fs::canonicalize(".")?;
     let wt_config = tam_worktree::config::load_config()?;
@@ -63,7 +62,7 @@ pub fn named(repo: &str) -> Result<PathBuf> {
     roots.into_iter().next().context("no repository found")
 }
 
-/// The projects `tam ls` and `tam pick` show: git checkouts under the home
+/// The repositories `tam ls` and `tam pick` show: git checkouts under the home
 /// directory, as the worktree config's discovery settings find them.
 pub fn discover(config: &tam_worktree::config::Config) -> Result<Vec<PathBuf>> {
     let root = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -210,35 +209,35 @@ pub fn main_checkout(dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("cannot resolve {}", root.display()))
 }
 
-/// Discovered projects, found when first needed.
-struct Projects<F> {
+/// Discovered repositories, found when first needed.
+struct Repos<F> {
     discover: Option<F>,
     entries: Option<Vec<PrettyEntry>>,
 }
 
-impl<F: FnOnce() -> Result<Vec<PathBuf>>> Projects<F> {
-    /// The project named `name` (its pretty name).
+impl<F: FnOnce() -> Result<Vec<PathBuf>>> Repos<F> {
+    /// The repository named `name` (its pretty name).
     fn find(&mut self, name: &str) -> Result<PathBuf> {
         if self.entries.is_none() {
             let discover = self.discover.take().expect("discovered once");
-            let paths = discover().context("cannot list the projects")?;
+            let paths = discover().context("cannot list the repositories")?;
             self.entries = Some(tam_worktree::pretty::build_pretty_names(&paths));
         }
         let entries = self.entries.as_deref().unwrap_or_default();
         if let Some(entry) = entries.iter().find(|e| e.display_name == name) {
             return Ok(entry.path.clone());
         }
-        // A short name shared by several projects: say what they are called.
+        // A short name shared by several repositories: say what they are called.
         let near: Vec<String> = entries
             .iter()
             .filter(|e| e.base_name == name)
             .map(|e| format!("'{}'", e.display_name))
             .collect();
         if near.is_empty() {
-            bail!("no directory or project named '{name}' (tam ls lists the projects)");
+            bail!("no directory or repository named '{name}' (tam ls lists the repositories)");
         }
         bail!(
-            "no project is named '{name}' exactly: did you mean {}?",
+            "no repository is named '{name}' exactly: did you mean {}?",
             near.join(" or ")
         )
     }
@@ -387,11 +386,11 @@ mod tests {
         let api = repo(&tmp.path().join("src/api"));
         let mnemo_a = repo(&tmp.path().join("work/mnemo"));
         let mnemo_b = repo(&tmp.path().join("perso/mnemo"));
-        let projects = vec![api.clone(), mnemo_a.clone(), mnemo_b.clone()];
+        let found = vec![api.clone(), mnemo_a.clone(), mnemo_b.clone()];
         let cwd = tmp.path().join("elsewhere");
         std::fs::create_dir_all(&cwd).unwrap();
 
-        let discovered = || Ok(projects.clone());
+        let discovered = || Ok(found.clone());
         let roots = resolve(&args(&["api", "mnemo (work)"]), &cwd, discovered).unwrap();
         assert_eq!(roots, [api, mnemo_a]);
 
@@ -399,12 +398,12 @@ mod tests {
         let mut calls = 0;
         let counting = || {
             calls += 1;
-            Ok(projects.clone())
+            Ok(found.clone())
         };
         resolve(&args(&["mnemo (perso)", "mnemo (work)"]), &cwd, counting).unwrap();
         assert_eq!(calls, 1);
 
-        let err = resolve(&args(&["mnemo"]), &cwd, || Ok(projects.clone()))
+        let err = resolve(&args(&["mnemo"]), &cwd, || Ok(found.clone()))
             .unwrap_err()
             .to_string();
         assert!(err.contains("did you mean"), "{err}");
@@ -412,11 +411,11 @@ mod tests {
             err.contains("'mnemo (perso)'") && err.contains("'mnemo (work)'"),
             "{err}"
         );
-        let err = resolve(&args(&["nope"]), &cwd, || Ok(projects.clone()))
+        let err = resolve(&args(&["nope"]), &cwd, || Ok(found.clone()))
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("no directory or project named 'nope'"),
+            err.contains("no directory or repository named 'nope'"),
             "{err}"
         );
     }

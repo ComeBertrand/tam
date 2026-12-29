@@ -24,7 +24,7 @@ real work: a change to the hooks tam reads may need one there too.
 - `tam-proto`    — wire protocol types (daemon <-> client)
 - `tam-daemon`   — daemon: PTY management, agent screens, agent lifecycle, state detection, task ledger, task drop,
   worktree reconciliation (member health, repair, adopt), chats, shells
-- `tam-worktree` — library: git ops, worktree CRUD, project discovery, pretty names, init,
+- `tam-worktree` — library: git ops, worktree CRUD, repository discovery, pretty names, init,
   where tam's config and data live (`xdg`, `config::config_path`)
 - `tam-cli`      — binary `tam`: CLI, TUI, bridges worktrees and agents
 
@@ -889,7 +889,7 @@ adopt). `tam-cli` depends on all three.
   (`Pending::lines`), and never logged by the dashboard. Clients only: the
   daemon runs no init.
 - **`include` stays in the worktree (#115)** — `init.rs`:
-  `load_project_config` refuses a pattern that is absolute or has `..`
+  `load_repo_config` refuses a pattern that is absolute or has `..`
   (tracked file or not), so every caller of `approval::pending` does before
   it creates anything; `copy_include_files` skips a file that a symlink of
   the branch leads out of the worktree (`lands_inside`, dangling links too:
@@ -924,7 +924,7 @@ adopt). `tam-cli` depends on all three.
   hooks and filters such as git-lfs see the caller's `PATH`; `RepairMember`
   too). Never recorded or logged. The daemon never fetches: the client does first. `tam new NAME [-r REPO]...
   [--join]` resolves each REPO in `tam-cli/src/repos.rs`: an existing path
-  (any directory in the repository), else a project name exactly as `tam ls
+  (any directory in the repository), else a repository's name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree
   directories come from `worktree::target_dir` (`<root>/<repo>--<name>`);
   `.tam.toml` init runs after the task is recorded. NAME may be left out with
@@ -935,7 +935,7 @@ adopt). `tam-cli` depends on all three.
   `script::start_detached` gets the new members only (`--json`: no text from
   `new_members`, the receipt lists them). `tam run`/`attach` of a
   multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `t`
-  flow does the same (`do_new_task`): `tab` picks several projects
+  flow does the same (`do_new_task`): `tab` picks several repositories
   (`PickerState::marked`, in order), and the name of an existing task adds
   them to it (the name popup says so). `CreateTask` (record worktrees made
   otherwise) is only for tests now. Tests: `crates/tam-daemon/tests/create.rs`,
@@ -1080,9 +1080,9 @@ adopt). `tam-cli` depends on all three.
   names it (`Mode::RenameShell`, `RenameShell`; empty: its number again; a
   refusal opens a notice). `s` is the one key that opens a shell (`!`
   was the other, gone: the owner wanted one): the picker
-  (`Mode::PickProject(_, Purpose::Shell)`, `start_pick_project`) whose first
+  (`Mode::PickRepo(_, Purpose::Shell)`, `start_pick_repo`) whose first
   item (`app::HERE`, kept first whenever it matches, and kept by
-  `set_projects` as `__` items are) is `shell_here`: the focused member's
+  `set_repos` as `__` items are) is `shell_here`: the focused member's
   worktree (`Member(id)`), a chat's main checkout (`Checkout`), where the
   selected shell runs (its member, else `Dir` of its directory); its
   label (`fix-api`, `api`, `~`) is in the filter, `PickerState::prefill`ed:
@@ -1091,7 +1091,7 @@ adopt). `tam-cli` depends on all three.
   edit (`PickerState::edit`, `prefilled`), so `s` `enter` opens one there
   and `s` then typing is one key from anywhere else. Then `~ (home)`, `.`
   (the dashboard's cwd, unless it is home), `enter path...` (any
-  directory, `~/` expanded: `expand_home`), the projects. Every other pick
+  directory, `~/` expanded: `expand_home`), the repositories. Every other pick
   is `ShellPlace::Dir(path)` (`shell_picked`): the daemon decides where it
   belongs. All are `Action::OpenShell`: `open_shell` sends
   `OpenShell` (`Client::open_shell`: `repos::agent_env` and `[spawn]
@@ -1169,13 +1169,13 @@ adopt). `tam-cli` depends on all three.
   or key (`handle_key_event`) takes the selection away. Input events are
   handled in batches (all those queued, then one draw); the screen is
   fetched again once per batch (`screen_moved`). `t` opens the picker at
-  once (`start_pick_project`, with `App::projects` from last time);
-  `discover_projects` runs on a thread, `App::set_projects` merges its
+  once (`start_pick_repo`, with `App::repos` from last time);
+  `discover_repos` runs on a thread, `App::set_repos` merges its
   result, keeping the filter, picks and highlighted item. The picker is
-  `Mode::PickProject(picker, Purpose)` (and the path prompt
+  `Mode::PickRepo(picker, Purpose)` (and the path prompt
   `SpawnEnterPath(_, Purpose)`): `t`'s for a task, `c`'s for a chat (see
   Chats in the dashboard), `s`'s for a shell (see Shells in the
-  dashboard), one mode so that pastes, the mouse and the projects found
+  dashboard), one mode so that pastes, the mouse and the repositories found
   reach all three.
 - **Brief and task directory (#25)** — one brief per task: a reference the
   user gave (URL, ticket id, path; tam never fetches or reads it), recorded
@@ -1959,7 +1959,7 @@ cargo test
   `ShellUpdated`, in `ListShells` too). The CLI's
   `shells.rs` (one test, the real `tam` with `SHELL=/bin/sh`, a worktree
   `tam new` made): `tam shell -d --json` from a worktree, on a task, with
-  `-r` (a project name), from a directory in a main checkout (the id on
+  `-r` (a repository's name), from a directory in a main checkout (the id on
   stdout); refused in a worktree no task has, outside any repository, for
   an unknown task or repository; `ps` (the table, the rows below the
   task) and `ps --json`; `run`, `msg`, `wait`, `result`, `history`,

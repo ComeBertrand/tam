@@ -227,8 +227,8 @@ pub enum Commands {
     /// dashboard ask too. Without a terminal, or from an agent, tam new and
     /// tam repair refuse and create nothing.
     Approve {
-        /// Repository: a path, or a project name as tam ls shows it
-        /// (default: the current one)
+        /// Repository: a path, or its name as tam ls shows it (default: the
+        /// current one)
         repo: Option<String>,
     },
 
@@ -246,7 +246,7 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Discover projects and worktrees
+    /// Discover repositories and worktrees
     Ls {
         /// Directory to search (default: discovery roots)
         path: Option<PathBuf>,
@@ -264,7 +264,7 @@ pub enum Commands {
         porcelain: bool,
     },
 
-    /// Fuzzy project picker
+    /// Fuzzy repository picker
     Pick {
         /// Finder command (overrides config finder, e.g. fzf, "dmenu -l 20")
         #[arg(short = 'F', long)]

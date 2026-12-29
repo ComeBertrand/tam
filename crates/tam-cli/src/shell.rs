@@ -231,7 +231,7 @@ fn checkout_here(cwd: &Path) -> Result<PathBuf> {
         script::error(
             ErrorKind::NotFound,
             "no task or repository in the current directory: run this from a task's worktree \
-             or a project, or name one (tam shell TASK, tam shell -r REPO)",
+             or a repository, or name one (tam shell TASK, tam shell -r REPO)",
         )
     };
     let root = crate::repos::main_checkout(cwd).map_err(|_| none())?;

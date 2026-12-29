@@ -289,9 +289,9 @@ pub fn mode_name(app: &App) -> &'static str {
     }
     match &app.mode {
         Mode::Normal => "normal",
-        Mode::PickProject(_, Purpose::Task) => "pick_repo.task",
-        Mode::PickProject(_, Purpose::Chat) => "pick_repo.chat",
-        Mode::PickProject(_, Purpose::Shell) => "pick_repo.shell",
+        Mode::PickRepo(_, Purpose::Task) => "pick_repo.task",
+        Mode::PickRepo(_, Purpose::Chat) => "pick_repo.chat",
+        Mode::PickRepo(_, Purpose::Shell) => "pick_repo.shell",
         Mode::NewTaskEnterName { .. } => "task_name",
         Mode::SpawnEnterPath(..) => "enter_path",
         Mode::PickSession(_) => "pick_session",
@@ -446,7 +446,7 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
             "drop",
             json!({ "target": name, "force": force, "delete_branch": delete_branch }),
         ),
-        Action::PickProject(purpose) => (
+        Action::PickRepo(purpose) => (
             "pick_repo",
             json!({ "purpose": format!("{purpose:?}").to_lowercase() }),
         ),

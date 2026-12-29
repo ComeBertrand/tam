@@ -1,4 +1,4 @@
-//! Fuzzy matching for the task filter and the project picker: the query's
+//! Fuzzy matching for the list's filter and the pickers: the query's
 //! characters in order in the text, not necessarily together. A match
 //! scores more for runs of them and for starting words (`tam` in
 //! `tam-cli`, `fe` in `fix-everything`); the best alignment is kept, with

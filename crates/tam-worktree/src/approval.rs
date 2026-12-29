@@ -32,7 +32,7 @@ pub struct Pending {
 /// approval before [`init::run`] runs them; `None`: no command, a file git
 /// does not track, or commands approved already.
 pub fn pending(repo: &Path) -> Result<Option<Pending>> {
-    pending_in(repo, init::load_project_config(repo)?.commands, dir())
+    pending_in(repo, init::load_repo_config(repo)?.commands, dir())
 }
 
 /// [`pending`] for `commands` as already read, so that what is checked is
@@ -157,7 +157,7 @@ mod tests {
     }
 
     fn check(repo: &Path, approvals: &Path) -> Option<Pending> {
-        let commands = init::load_project_config(repo).unwrap().commands;
+        let commands = init::load_repo_config(repo).unwrap().commands;
         pending_in(repo, commands, Some(approvals.into())).unwrap()
     }
 

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use crate::{approval, git};
 
 #[derive(Debug, Deserialize, Default)]
-struct ProjectConfigFile {
+struct RepoConfigFile {
     init: Option<InitConfig>,
 }
 
@@ -34,25 +34,25 @@ const OUTPUT_WINDOW: u64 = 16 * 1024;
 
 /// Parsed `.tam.toml` configuration for initializing new worktrees.
 #[derive(Debug, Default)]
-pub struct ProjectInit {
+pub struct RepoInit {
     /// File globs to copy from the main checkout (e.g. `[".env", ".claude/**"]`).
     pub include: Vec<String>,
     /// Shell commands to run in the new worktree (e.g. `["npm install"]`).
     pub commands: Vec<String>,
 }
 
-/// Load project init config from `.tam.toml`. Refused when an `include`
+/// Load a repository's init config from `.tam.toml`. Refused when an `include`
 /// names something outside the repository.
-pub fn load_project_config(repo_root: &Path) -> Result<ProjectInit> {
+pub fn load_repo_config(repo_root: &Path) -> Result<RepoInit> {
     let config_path = repo_root.join(".tam.toml");
 
     if !config_path.exists() {
-        return Ok(ProjectInit::default());
+        return Ok(RepoInit::default());
     }
 
     let content = fs::read_to_string(&config_path)
         .with_context(|| format!("failed to read {}", config_path.display()))?;
-    let file: ProjectConfigFile = toml::from_str(&content)
+    let file: RepoConfigFile = toml::from_str(&content)
         .with_context(|| format!("failed to parse {}", config_path.display()))?;
 
     let init = file.init.unwrap_or_default();
@@ -64,7 +64,7 @@ pub fn load_project_config(repo_root: &Path) -> Result<ProjectInit> {
             config_path.display()
         );
     }
-    Ok(ProjectInit {
+    Ok(RepoInit {
         include,
         commands: init.commands.unwrap_or_default(),
     })
@@ -327,7 +327,7 @@ pub fn run_quietly(target: &Path) -> Result<()> {
 fn init(target: &Path, report: Report) -> Result<()> {
     let toplevel = git::toplevel(target).context("not inside a git repository")?;
     let repo_root = git::repo_root(target).context("not inside a git repository")?;
-    let config = load_project_config(&repo_root)?;
+    let config = load_repo_config(&repo_root)?;
 
     if config.include.is_empty() && config.commands.is_empty() {
         if report == Report::Stderr {
@@ -388,12 +388,12 @@ mod tests {
         let _ = git_cmd(path, &["branch", "-M", "main"]);
     }
 
-    // --- load_project_config tests ---
+    // --- load_repo_config tests ---
 
     #[test]
     fn test_load_no_config_file() {
         let tmp = TempDir::new().unwrap();
-        let config = load_project_config(tmp.path()).unwrap();
+        let config = load_repo_config(tmp.path()).unwrap();
         assert!(config.include.is_empty());
         assert!(config.commands.is_empty());
     }
@@ -402,7 +402,7 @@ mod tests {
     fn test_load_empty_config() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join(".tam.toml"), "").unwrap();
-        let config = load_project_config(tmp.path()).unwrap();
+        let config = load_repo_config(tmp.path()).unwrap();
         assert!(config.include.is_empty());
         assert!(config.commands.is_empty());
     }
@@ -415,7 +415,7 @@ mod tests {
             "[init]\ninclude = [\".env\", \"config/*.toml\"]\n",
         )
         .unwrap();
-        let config = load_project_config(tmp.path()).unwrap();
+        let config = load_repo_config(tmp.path()).unwrap();
         assert_eq!(config.include, vec![".env", "config/*.toml"]);
         assert!(config.commands.is_empty());
     }
@@ -428,7 +428,7 @@ mod tests {
             "[init]\ncommands = [\"npm install\"]\n",
         )
         .unwrap();
-        let config = load_project_config(tmp.path()).unwrap();
+        let config = load_repo_config(tmp.path()).unwrap();
         assert!(config.include.is_empty());
         assert_eq!(config.commands, vec!["npm install"]);
     }
@@ -441,7 +441,7 @@ mod tests {
             "[init]\ninclude = [\".env\"]\ncommands = [\"npm install\", \"cargo build\"]\n",
         )
         .unwrap();
-        let config = load_project_config(tmp.path()).unwrap();
+        let config = load_repo_config(tmp.path()).unwrap();
         assert_eq!(config.include, vec![".env"]);
         assert_eq!(config.commands, vec!["npm install", "cargo build"]);
     }
@@ -450,7 +450,7 @@ mod tests {
     fn test_load_invalid_toml() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join(".tam.toml"), "{{invalid").unwrap();
-        assert!(load_project_config(tmp.path()).is_err());
+        assert!(load_repo_config(tmp.path()).is_err());
     }
 
     #[test]
@@ -466,7 +466,7 @@ mod tests {
             "[init]\ninclude = [\".env\"]\n",
         )
         .unwrap();
-        let config = load_project_config(tmp.path()).unwrap();
+        let config = load_repo_config(tmp.path()).unwrap();
         assert!(config.include.is_empty());
     }
 
@@ -508,7 +508,7 @@ mod tests {
         let load = |pattern: &str| {
             let config = format!("[init]\ninclude = ['ok', '{pattern}']\n");
             fs::write(tmp.path().join(".tam.toml"), config).unwrap();
-            load_project_config(tmp.path())
+            load_repo_config(tmp.path())
         };
         for pattern in ["/home/me/.bashrc", "/etc/*", "../x", "a/../../x", "*/../x"] {
             let error = load(pattern).unwrap_err().to_string();

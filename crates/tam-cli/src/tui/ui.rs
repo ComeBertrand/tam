@@ -78,7 +78,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         frame.buffer_mut().set_style(header_area.union(body), dim);
     }
     app.hits.picker = match &mut app.mode {
-        Mode::PickProject(picker, _) => Some(render_picker_popup(frame, picker)),
+        Mode::PickRepo(picker, _) => Some(render_picker_popup(frame, picker)),
         Mode::PickSession(sessions) => Some(render_session_popup(frame, sessions)),
         Mode::Snooze(dialog) => Some((snooze::render(frame, dialog, Clock::system()), 0)),
         _ => None,
@@ -96,7 +96,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         | Mode::Scroll { .. }
         | Mode::Editor { .. }
         | Mode::ConfirmCommands(_)
-        | Mode::PickProject(..)
+        | Mode::PickRepo(..)
         | Mode::PickSession(_)
         | Mode::Snooze(_)
         | Mode::Answer(_) => {}
@@ -120,9 +120,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             let hint = format!("{label}; empty: Shell #{number}");
             render_rename_popup(frame, " Rename Shell ", name, &hint);
         }
-        Mode::NewTaskEnterName { name, project_dirs } => {
+        Mode::NewTaskEnterName { name, repo_dirs } => {
             let joins = app.tasks.iter().any(|t| t.name == name.value());
-            render_new_task_popup(frame, name, project_dirs, joins);
+            render_new_task_popup(frame, name, repo_dirs, joins);
         }
         Mode::SpawnEnterPath(path, _) => {
             render_enter_path_popup(frame, path);
@@ -306,7 +306,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("esc", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
-            Mode::PickProject(_, Purpose::Task) => vec![
+            Mode::PickRepo(_, Purpose::Task) => vec![
                 Span::styled(" enter", Style::new().bold()),
                 Span::raw(":select  "),
                 Span::styled("tab", Style::new().bold()),
@@ -978,8 +978,8 @@ fn render_screen(frame: &mut Frame, area: Rect, peek: &mut Peek, typing: bool) {
     frame.render_widget(Paragraph::new(message).fg(theme::get().muted), area);
 }
 
-/// The project picker; returns where its items are and the first one
-/// shown (for the mouse).
+/// A picker, of repositories or of projects; returns where its items are and
+/// the first one shown (for the mouse).
 fn render_picker_popup(frame: &mut Frame, picker: &mut PickerState) -> (Rect, usize) {
     let area = frame
         .area()
@@ -987,7 +987,7 @@ fn render_picker_popup(frame: &mut Frame, picker: &mut PickerState) -> (Rect, us
     frame.render_widget(Clear, area);
 
     let title = if picker.loading {
-        format!(" {} · looking for projects… ", picker.title)
+        format!(" {} · looking for repositories… ", picker.title)
     } else {
         format!(" {} ", picker.title)
     };
@@ -2898,7 +2898,7 @@ mod tests {
             std::path::PathBuf::from("/src/docs"),
         ];
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: dirs.clone(),
+            repo_dirs: dirs.clone(),
             name: "other".into(),
         };
         let s = screen(&mut app, 100, 30);
@@ -2907,7 +2907,7 @@ mod tests {
 
         // An existing task's name: they join it.
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: dirs,
+            repo_dirs: dirs,
             name: "feat".into(),
         };
         let s = screen(&mut app, 100, 30);
@@ -2915,17 +2915,19 @@ mod tests {
     }
 
     #[test]
-    fn picked_projects_show_in_the_order_picked() {
+    fn picked_repositories_show_in_the_order_picked() {
         use super::super::app::PickerItem;
         let item = |name: &str| PickerItem {
             display: name.into(),
             id: format!("/src/{name}"),
         };
-        let mut picker =
-            PickerState::new("Pick project", vec![item("api"), item("web"), item("docs")]);
+        let mut picker = PickerState::new(
+            "Pick repository",
+            vec![item("api"), item("web"), item("docs")],
+        );
         picker.marked = vec!["/src/web".into(), "/src/api".into()];
         let mut app = App::new();
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let s = screen(&mut app, 80, 24);
         if std::env::var_os("TAM_SHOW_SCREEN").is_some() {
             println!("{s}");
@@ -4359,7 +4361,7 @@ mod tests {
             ],
         );
         picker.prefill("fix-allotment-rounding");
-        app.mode = Mode::PickProject(picker, Purpose::Shell);
+        app.mode = Mode::PickRepo(picker, Purpose::Shell);
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -4811,7 +4813,7 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: vec!["/src/api".into()],
+            repo_dirs: vec!["/src/api".into()],
             name,
         };
         let (s, cursor) = screen_and_cursor(&mut app, 80, 24);
@@ -4832,7 +4834,7 @@ mod tests {
             id: format!("/src/{name}"),
         };
         let mut picker = PickerState::new(
-            "Pick project",
+            "Pick repository",
             vec![
                 item("rustpallet"),
                 item("backend"),
@@ -4842,31 +4844,31 @@ mod tests {
         );
         picker.filter = TextInput::from("tw");
         picker.loading = true;
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let (s, cursor) = screen_and_cursor(&mut app, 80, 24);
         show("picker tw", &s);
-        assert!(s.contains("looking for projects…"), "{s}");
+        assert!(s.contains("looking for repositories…"), "{s}");
         assert!(s.contains("│ tam-web"), "{s}");
         assert!(!s.contains("backend"), "{s}");
         assert!(cursor.is_some());
     }
 
     #[test]
-    fn a_long_picker_scrolls_to_the_highlighted_project() {
+    fn a_long_picker_scrolls_to_the_highlighted_repository() {
         use super::super::app::PickerItem;
         let items = (0..40)
             .map(|i| PickerItem {
-                display: format!("project-{i:02}"),
+                display: format!("repository-{i:02}"),
                 id: format!("/src/p{i}"),
             })
             .collect();
-        let mut picker = PickerState::new("Pick project", items);
+        let mut picker = PickerState::new("Pick repository", items);
         picker.selected = 30;
         let mut app = App::new();
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let s = screen(&mut app, 80, 24);
-        assert!(s.contains("project-30"), "{s}");
-        assert!(!s.contains("project-00"), "{s}");
+        assert!(s.contains("repository-30"), "{s}");
+        assert!(!s.contains("repository-00"), "{s}");
         let (area, first) = app.hits.picker.unwrap();
         assert!(first > 0 && first <= 30 && 30 < first + area.height as usize);
     }
@@ -5097,12 +5099,12 @@ mod tests {
                 Mode::Terminal {
                     agent: "m-5".into(),
                 },
-                Mode::PickProject(
-                    PickerState::new("Pick project", vec![item("api"), item("web")]),
+                Mode::PickRepo(
+                    PickerState::new("Pick repository", vec![item("api"), item("web")]),
                     Purpose::Task,
                 ),
                 Mode::NewTaskEnterName {
-                    project_dirs: vec!["/src/api".into()],
+                    repo_dirs: vec!["/src/api".into()],
                     name: TextInput::from("a-rather-long-task-name-for-a-narrow-popup"),
                 },
                 Mode::SpawnEnterPath(TextInput::from("~/src"), Purpose::Task),

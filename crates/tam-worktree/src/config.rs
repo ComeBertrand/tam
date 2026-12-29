@@ -14,7 +14,7 @@ pub struct ConfigFile {
 /// TOML `[discovery]` section.
 #[derive(Debug, Deserialize)]
 pub struct DiscoveryConfig {
-    /// Maximum directory depth when scanning for git projects.
+    /// Maximum directory depth when scanning for git repositories.
     pub max_depth: Option<usize>,
     /// Glob patterns for directories to skip during discovery.
     pub ignore: Option<Vec<String>>,
@@ -32,7 +32,7 @@ pub struct WorktreeConfig {
 /// Resolved configuration with defaults applied.
 #[derive(Debug)]
 pub struct Config {
-    /// Maximum directory depth when scanning for git projects.
+    /// Maximum directory depth when scanning for git repositories.
     pub max_depth: usize,
     /// Glob patterns for directories to skip during discovery.
     pub ignore: Vec<String>,

@@ -12,9 +12,10 @@ pub fn build_ignore_set(patterns: &[String]) -> Result<GlobSet> {
     Ok(builder.build()?)
 }
 
-/// Recursively discover git projects under `root`.
+/// Recursively discover git repositories under `root`.
 ///
-/// A git project is any directory containing a `.git` entry (file or directory).
+/// A repository is any directory containing a `.git` entry: a directory, or
+/// the file of a linked worktree.
 /// Directories matching `ignore_set` patterns are skipped (matched against the
 /// directory name only), except `.git` itself which is never descended into but
 /// is used for detection. Discovery stops at `max_depth` levels deep.
@@ -42,7 +43,7 @@ fn discover_recursive(
     let git_entry = dir.join(".git");
     if git_entry.exists() {
         results.push(dir.to_path_buf());
-        // Don't recurse into git projects — they're leaves
+        // Don't recurse into repositories — they're leaves
         return Ok(());
     }
 
@@ -141,11 +142,10 @@ mod tests {
     }
 
     #[test]
-    fn test_discover_does_not_recurse_into_git_project() {
+    fn test_discover_does_not_recurse_into_a_repository() {
         let tmp = TempDir::new().unwrap();
         let parent = tmp.path().join("parent");
         make_git_repo(&parent);
-        // This nested repo should NOT be found since parent is already a git project
         make_git_repo(&parent.join("child"));
 
         let results = discover(tmp.path(), &default_ignore(), 5).unwrap();
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn test_discover_worktree_detected_as_project() {
+    fn test_discover_worktree_detected_as_repository() {
         let tmp = TempDir::new().unwrap();
         let main_repo = tmp.path().join("main-repo");
         make_git_repo(&main_repo);

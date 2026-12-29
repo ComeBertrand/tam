@@ -32,11 +32,11 @@ pub enum Mode {
     Normal,
     /// The repositories of a new task (several with tab), the one of a
     /// new chat, or where a new shell opens.
-    PickProject(PickerState, Purpose),
+    PickRepo(PickerState, Purpose),
     /// The task's name, for worktrees in these repositories (main
     /// checkouts). The name of an existing task adds them to it.
     NewTaskEnterName {
-        project_dirs: Vec<PathBuf>,
+        repo_dirs: Vec<PathBuf>,
         name: TextInput,
     },
     /// A repository's path, for a new task or chat.
@@ -522,7 +522,7 @@ pub struct PickerState {
     pub selected: usize,
     /// Ids of the items picked with tab, in the order picked.
     pub marked: Vec<String>,
-    /// More items are on their way (projects being discovered).
+    /// More items are on their way (repositories being discovered).
     pub loading: bool,
     /// The first item on screen (kept between draws).
     pub offset: usize,
@@ -718,10 +718,10 @@ pub struct App {
     /// The first row of the task list on screen (kept between draws, so
     /// the list scrolls only when the selection would leave it).
     pub table_offset: usize,
-    /// The projects found under `$HOME` last time (for the picker, while
+    /// The repositories found under `$HOME` last time (for the picker, while
     /// they are looked for again).
-    pub projects: Option<Vec<PickerItem>>,
-    /// Projects are being looked for.
+    pub repos: Option<Vec<PickerItem>>,
+    /// Repositories are being looked for.
     pub discovering: bool,
     pub hits: Hits,
     /// The agent of this member or chat was just started for the pane to type into:
@@ -770,7 +770,7 @@ impl App {
             order: Order::default(),
             snoozed_open: false,
             table_offset: 0,
-            projects: None,
+            repos: None,
             discovering: false,
             hits: Hits::default(),
             starting: None,
@@ -1119,22 +1119,22 @@ impl App {
         }
     }
 
-    /// The project list was looked for: keep it, and show it in the picker
+    /// The repository list was looked for: keep it, and show it in the picker
     /// if it is open.
-    pub fn set_projects(&mut self, projects: Vec<PickerItem>) {
+    pub fn set_repos(&mut self, repos: Vec<PickerItem>) {
         self.discovering = false;
-        if let Mode::PickProject(picker, _) = &mut self.mode {
+        if let Mode::PickRepo(picker, _) = &mut self.mode {
             let mut items: Vec<PickerItem> = picker
                 .items
                 .iter()
                 .filter(|item| item.id.starts_with("__"))
                 .cloned()
                 .collect();
-            items.extend(projects.iter().cloned());
+            items.extend(repos.iter().cloned());
             picker.set_items(items);
             picker.loading = false;
         }
-        self.projects = Some(projects);
+        self.repos = Some(repos);
     }
 
     /// Select the visible entry at `index` (e.g. clicked), focusing

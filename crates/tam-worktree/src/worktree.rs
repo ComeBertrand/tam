@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::{git, losses};
 
-/// Create a worktree for the current project.
-///
-/// Returns the path to the created worktree.
+/// Fetch, then create a worktree on branch `name` of the repository `cwd` is
+/// in. Returns its path.
 pub fn create(name: &str, source: Option<&str>, config: &Config, cwd: &Path) -> Result<PathBuf> {
-    let main_root = git::repo_root(cwd)
-        .context("not inside a git repository — run this from within a project")?;
+    let main_root =
+        git::repo_root(cwd).context("not inside a git repository — run this from within one")?;
     let target = target_dir(config, &main_root, name);
 
     if target.exists() {

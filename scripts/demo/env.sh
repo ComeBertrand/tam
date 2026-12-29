@@ -3,7 +3,7 @@
 #   . scripts/demo/env.sh
 #
 # tam, its daemon, its config and data, Claude's files, git's config and
-# the projects tam discovers then all live under $TAM_DEMO (default
+# the repositories tam discovers then all live under $TAM_DEMO (default
 # /tmp/tam-demo): nothing of yours shows, and your own daemon is not
 # touched. Leave by closing the shell.
 

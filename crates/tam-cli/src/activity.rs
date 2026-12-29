@@ -330,9 +330,15 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                 "from": from,
             }),
         ),
-        Commands::Merge { into, from, json } => {
-            ("merge", json!({ "into": into, "from": from, "json": json }))
-        }
+        Commands::Merge {
+            into,
+            from,
+            name,
+            json,
+        } => (
+            "merge",
+            json!({ "into": into, "from": from, "name": name, "json": json }),
+        ),
         Commands::Split { member, name, json } => (
             "split",
             json!({ "member": member, "task": name, "json": json }),

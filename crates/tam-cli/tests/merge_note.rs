@@ -140,6 +140,7 @@ async fn hook_notify_prints_the_change_at_the_next_step() {
     let merge = Request::MergeTasks {
         into: "back".into(),
         from: vec!["front".into()],
+        name: None,
     };
     assert!(matches!(
         send(&mut stream, &merge).await,

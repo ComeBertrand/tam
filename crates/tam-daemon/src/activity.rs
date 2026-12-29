@@ -598,9 +598,11 @@ pub fn describe(request: &Request) -> Described {
             false,
             json!({ "task": task, "local": brief.is_none() }),
         ),
-        Request::MergeTasks { into, from } => {
-            ("merge_tasks", false, json!({ "into": into, "from": from }))
-        }
+        Request::MergeTasks { into, from, name } => (
+            "merge_tasks",
+            false,
+            json!({ "into": into, "from": from, "name": name }),
+        ),
         Request::SplitMember { member, name } => (
             "split_member",
             false,

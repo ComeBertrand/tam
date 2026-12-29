@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Protocol version. Increment on any breaking wire format change.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// What an agent is doing right now.
 /// Agents that exit (successfully or with error) are cleaned up immediately —
@@ -1090,6 +1090,10 @@ pub enum Request {
     MergeTasks {
         into: String,
         from: Vec<String>,
+        /// The name the merged task has from then on: a free one, or that of
+        /// one of these tasks. `None`: `into` keeps its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Move one member (`<task>/<member>` or a member id) out of its task
     /// into a new task `name`, by default named after the member's branch
@@ -1512,8 +1516,8 @@ pub enum Response {
     /// adds to its context (Claude: `additionalContext`). Replied to the
     /// `SessionStart` of a member's or a chat's agent (what it is, its task,
     /// the other members), to its next `UserPromptSubmit` or `PostToolUse`
-    /// after a merge or split changed them, and to the `PostToolUse` of a
-    /// question that the agent that started it answered.
+    /// after a member joined its task or a merge or split changed it, and to
+    /// the `PostToolUse` of a question that the agent that started it answered.
     HookContext {
         context: String,
     },
@@ -1608,10 +1612,13 @@ pub enum Event {
         id: String,
         info: AgentInfo,
     },
+    /// A task is there. Members another task had moved to it (a merge under
+    /// another name, a split): the events that take them from there follow.
     TaskCreated {
         task: TaskInfo,
     },
-    /// A task's summary changed (e.g. a run started or ended).
+    /// A task's summary changed (e.g. a run started or ended), or its members:
+    /// those of the tasks merged into it, whose `TaskDropped` follow.
     TaskUpdated {
         task: TaskInfo,
     },
@@ -3066,11 +3073,21 @@ mod tests {
         let json = serde_json::to_string(&Request::MergeTasks {
             into: "feat".into(),
             from: vec!["ui".into()],
+            name: None,
         })
         .unwrap();
         assert_eq!(
             json,
             r#"{"type":"merge_tasks","into":"feat","from":["ui"]}"#
+        );
+        let json = serde_json::to_string(&Request::MergeTasks {
+            into: "feat".into(),
+            from: vec!["ui".into()],
+            name: Some("all".into()),
+        });
+        assert_eq!(
+            json.unwrap(),
+            r#"{"type":"merge_tasks","into":"feat","from":["ui"],"name":"all"}"#
         );
         let json = serde_json::to_string(&Request::SplitMember {
             member: "feat/web".into(),

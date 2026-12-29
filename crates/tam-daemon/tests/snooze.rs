@@ -212,6 +212,7 @@ async fn what_a_snooze_is_for() {
         .request(&Request::MergeTasks {
             into: "one".into(),
             from: vec!["two".into()],
+            name: None,
         })
         .await;
     let Response::Moved { tasks, .. } = merged else {

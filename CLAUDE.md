@@ -1185,16 +1185,23 @@ adopt). `tam-cli` depends on all three.
   module only, expand a typed brief and give `tam new` its start prompt
   unless `-p`; a typed path that exists is made absolute. Every member gets
   the same start prompt: its own part comes from the note (its repo, its
-  peers) and the brief, or `tam msg`. Merging tasks (#27): the target keeps
-  its brief; the sources' references go with them, their directories stay
-  in `tasks/` (see Merge and split). Still open: moving a source's
-  directory to the target's `scratch/from-<source>/`, a differing reference
-  written there and reported, nothing deleted.
-- **Merge and split** — `MergeTasks { into, from }` (`tam merge INTO FROM...`)
+  peers) and the brief, or `tam msg`. Merging tasks (`brief::merged`, #122):
+  the target keeps its brief; the directory of each source goes, whole, to the
+  target's `scratch/from-<source>/` (without its marker; its reference, if it
+  had one, as `reference.txt`; one that holds only what tam put there is
+  removed), then the target's own follows the merged task's name. A drop keeps
+  the `brief.md`s written in there too (`retire`, at any depth: `from-*` in
+  `from-*`). A directory without a marker was made by hand before the task first
+  needed it: the task's.
+- **Merge and split** — `MergeTasks { into, from, name }` (`tam merge INTO FROM...
+  [--name NAME]`; `name` is #122's, protocol 8)
   and `SplitMember { member, name }` (`tam split TASK/MEMBER [NAME]`, by default
   named after the member's branch) move members between tasks: one ledger
   append (`Ledger::merge_tasks`: a `MemberMoved` per member of each `from` task,
-  then its `TaskDropped`; `Ledger::split_member`: `TaskCreated`, `MemberMoved`),
+  then its `TaskDropped`, then `TaskRenamed` for another name than INTO's: a new
+  one, or a `from` task's, free by then; `State::rename_task` rewrites the kept
+  events, so compaction writes the new name only and no rename;
+  `Ledger::split_member`: `TaskCreated`, `MemberMoved`),
   no git, agents keep running. A moved member joins last: no member already in
   the task is renamed. Compaction must fold a member whose first task is gone:
   `State::move_member` rewrites its kept `MemberAdded` to name its current task,
@@ -1204,25 +1211,32 @@ adopt). `tam-cli` depends on all three.
   sort first at equal order). The handlers (end of `daemon.rs`) refuse an
   unknown task, a task in `dropping` (at once, then again under the worktree
   lock, taken so that a creation or drop under way ends first), a task's only
-  member, a taken or empty name. Events: the source's `TaskDropped` (split: its
-  `TaskUpdated`), the target's `TaskUpdated` (`TaskCreated`), then `AgentUpdated`
-  for each moved running agent (clients rebuild a member new to a task without
-  its agent). Reply `Moved` (tasks, moved ids, labels before, members told; JSON
+  member, a taken or empty name. Events: the target's `TaskUpdated` (split, or a new name:
+  `TaskCreated`), `AgentUpdated` for each moved running agent (under another name,
+  for all), then the `TaskDropped` of each name that is gone (split: the source's
+  `TaskUpdated`): to clients a name is the task. In that order, so that the
+  dashboard finds a member where it went before its old task goes
+  (`App::take_moved`: it leaves the other task and takes its agent along), and
+  the selection, the pane and the keyboard follow the member shown
+  (`App::follow`).
+  Reply `Moved` (tasks, moved ids, labels before, members told; JSON
   `schema::Moved`). Running Claude agents of the members involved are told
   without being woken: `DaemonState::peer_changes` keeps what changed
-  (`peers::merged_in`, `merged_away`, `split_away`, `split_off`), and their next
+  (`peers::Merge`: `here`, `away`; `split_away`, `split_off`), and their next
   `UserPromptSubmit` or `PostToolUse` (not a subagent's: payload `agent_id`) gets
   `HookContext` with it and `peers::session_note` (`peers::change_note`); a
   `SessionStart` or the agent's exit forgets it. A member that joins
   (`CreateMembers { join }`, `AdoptWorktree { join }`) is told of the same way to
   the agents of the members before it (#122: `note_joined`, `peers::joined`). Names through a merged task stop resolving; member ids do not. Briefs
   (#25): the target keeps its brief, a source's `BriefSet` goes with its task,
-  and a task split off starts with the local brief. The sources' directories
-  stay in `tasks/` (a later task of that name moves one aside: `brief::ensure`).
-  The target's or new task's directory is made at once (`ensure_moved_dirs`):
-  the note names it. A moved Claude agent keeps what its spawn granted (task
-  directory, readable worktrees: `Agent::readable`, which `change_note` passes
-  on, so the note says which peers it can read) until its next start. A drop
+  and a task split off starts with the local brief. The directories move at once
+  (`merge_task_dirs`: see Brief and task directory), the new task's is made
+  (`ensure_moved_dirs`): the note names it, and where a source's went. A Claude
+  agent keeps what its spawn granted (task directory, readable worktrees:
+  `Agent::readable`, which `change_note` passes on, so the note says which peers
+  it can read) until its next start: known limit, it asks before it uses the
+  directory of the task it moved to, or its own task's under another name (a
+  link left at the old path would not help: Claude resolves it). A drop
   of one member checks under its claim that the member is still in the task it
   claimed.
 - **Chats (#63, tracking #70)** — an agent session on a repository's main
@@ -1746,6 +1760,12 @@ cargo test
   from the current directory, exit statuses, refusals, SIGINT and SIGHUP while
   git runs). The pager on a
   terminal: by hand.
+- Merge under a name (#122): `ledger.rs`
+  (the name across compaction, one taken, one of the tasks merged),
+  `brief.rs` (what goes to `from-<task>`, what a drop keeps, a brief written by
+  hand first), the daemon's `merge_name.rs` (`World`: the reply, the
+  events in order, the snooze, agent, session, brief and shells that follow,
+  the note, a restart), the CLI's `merge_split.rs`.
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,

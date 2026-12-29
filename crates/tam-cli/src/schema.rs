@@ -680,6 +680,8 @@ pub struct Moved {
     pub task: String,
     /// The tasks merged into it (gone now), or the task split from.
     pub from: Vec<String>,
+    /// The name the task had before, when the merge gave it another.
+    pub renamed_from: Option<String>,
     /// The merged task's members; the member split out, then those left in
     /// the task it came from.
     pub members: Vec<MovedMember>,

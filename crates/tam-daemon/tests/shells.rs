@@ -1290,6 +1290,7 @@ async fn a_merge_keeps_a_shell_with_its_member() {
         .request(&Request::MergeTasks {
             into: "web-fix".into(),
             from: vec!["api-fix".into()],
+            name: None,
         })
         .await
     {

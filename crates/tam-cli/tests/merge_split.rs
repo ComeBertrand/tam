@@ -81,29 +81,33 @@ async fn daemon_with_tasks(root: &Path, names: &[&str]) -> UnixStream {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     for name in names {
-        let dir = root.join("work").join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        let request = Request::CreateTask {
-            name: name.to_string(),
-            members: vec![tam_proto::NewMember {
-                repo_root: PathBuf::from("/src").join(name),
-                branch: name.to_string(),
-                dir,
-            }],
-        };
-        assert!(matches!(
-            send(&mut stream, &request).await,
-            Response::Task { .. }
-        ));
+        create(&mut stream, root, name).await;
     }
     stream
+}
+
+async fn create(stream: &mut UnixStream, root: &Path, name: &str) {
+    let dir = root.join("work").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let request = Request::CreateTask {
+        name: name.to_string(),
+        members: vec![tam_proto::NewMember {
+            repo_root: PathBuf::from("/src").join(name),
+            branch: name.to_string(),
+            dir,
+        }],
+    };
+    assert!(matches!(
+        send(stream, &request).await,
+        Response::Task { .. }
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merge_and_split_report_what_moved() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let _daemon = daemon_with_tasks(root, &["back", "front"]).await;
+    let mut daemon = daemon_with_tasks(root, &["back", "front"]).await;
 
     // Unknown tasks exit 3; a refused merge 1. Nothing changes.
     let out = output({
@@ -134,7 +138,7 @@ async fn merge_and_split_report_what_moved() {
     assert_eq!(doc["schema_version"], 1);
     assert_eq!(doc["task"], "back");
     assert_eq!(doc["from"], serde_json::json!(["front"]));
-    assert!(doc["error"].is_null());
+    assert!(doc["error"].is_null() && doc["renamed_from"].is_null());
     let members = doc["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0]["label"], "back/back");
@@ -186,4 +190,40 @@ async fn merge_and_split_report_what_moved() {
     let message = doc["error"]["message"].as_str().unwrap();
     assert!(message.contains("only member of task 'back'"), "{message}");
     assert_eq!(doc["error"]["kind"], "failed");
+
+    // Under another name: a taken one is refused, that of the task merged
+    // into it is not.
+    let merge = |args: &[&str]| {
+        let mut cmd = tam(root);
+        cmd.args(["merge", "back", "front", "--name"]).args(args);
+        output(cmd)
+    };
+    create(&mut daemon, root, "taken").await;
+    let out = merge(&["taken", "--json"]).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let doc = json(&out);
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(message.contains("task 'taken' already exists"), "{message}");
+    let out = merge(&["items"]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "Merged front into back, now named items:\n  items/back   was back\n  \
+         items/front  was front\n"
+    );
+    let out = output({
+        let mut cmd = tam(root);
+        cmd.args(["merge", "taken", "items", "--name", "items", "--json"]);
+        cmd
+    })
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let doc = json(&out);
+    assert_eq!(
+        (&doc["task"], &doc["renamed_from"]),
+        (&"items".into(), &"taken".into())
+    );
+    assert_eq!(doc["from"], serde_json::json!(["items"]));
+    assert_eq!(doc["members"][0]["label"], "items/taken");
+    assert_eq!(doc["members"][1]["previous_label"], "items/back");
 }

@@ -77,7 +77,9 @@ tam adopt PATH --join TASK     ... or a new member of an existing task
 tam repair NAME                Recreate a worktree deleted outside tam
 tam approve [REPO]             Approve the commands REPO's .tam.toml runs in new worktrees
 
-tam merge INTO FROM...         Move the members of tasks FROM into task INTO (FROM tasks go)
+tam merge INTO FROM... [--name NAME]
+                               Move the members of tasks FROM into task INTO (FROM tasks go),
+                               named NAME from then on
 tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (default: its branch)
 
 tam snooze NAME [WHEN]         Put the task (or a chat) out of the list for a time
@@ -118,7 +120,11 @@ The daemon checks every task's worktree against git (`git worktree list`) when i
 
 ## Merging and splitting tasks
 
-`tam merge` and `tam split` change which task a member belongs to, and nothing else: worktrees, branches, sessions, run history, messages and running agents stay as they are. Started as two tasks, a backend and a frontend become one with `tam merge backend frontend`: the members of `frontend` join `backend` after its own, and `frontend` is gone. A member keeps its short name (its repository) unless the task has one by that name already; it is then `<repo>-<branch>`. Names through a task merged away (`frontend`, `frontend/web`) no longer resolve; member ids still do. `tam split backend/web` is the inverse: the member goes to a new task named after its branch, or NAME when a task has that name already. The only member of a task cannot be split out of it. Neither runs while one of the tasks is being dropped. Running agents of the members involved learn of it at their next prompt or tool call: what changed, then their task and peers as they are now (an idle agent is not woken for it). Other agents are not told; `tam peers` shows their peers. The merged task keeps its [brief](collaboration.md#brief), and a task split off starts with the local `brief.md`; the directories of the tasks merged away stay in `~/.local/share/tam/tasks/`.
+`tam merge` and `tam split` change which task a member belongs to, and nothing else: worktrees, branches, sessions, run history, messages and running agents stay as they are. Started as two tasks, a backend and a frontend become one with `tam merge backend frontend`: the members of `frontend` join `backend` after its own, and `frontend` is gone. A member keeps its short name (its repository) unless the task has one by that name already; it is then `<repo>-<branch>`. Names through a task merged away (`frontend`, `frontend/web`) no longer resolve; member ids still do. `tam split backend/web` is the inverse: the member goes to a new task named after its branch, or NAME when a task has that name already. The only member of a task cannot be split out of it. Neither runs while one of the tasks is being dropped. Running agents of the members involved learn of it at their next prompt or tool call: what changed, then their task and peers as they are now (an idle agent is not woken for it). Other agents are not told; `tam peers` shows their peers. A task split off starts with the local `brief.md`.
+
+The merged task has the name of INTO, or the one `--name` gives: a new one, or that of one of the tasks merged (`tam merge backend frontend --name checkout`). Another task's name is refused. The name is the task's alone: worktrees and branches keep theirs.
+
+The merged task keeps INTO's [brief](collaboration.md#brief) and directory. The directory of each task merged into it is moved in its scratch directory, as `scratch/from-<task>/`: the `brief.md` its members wrote, their notes, and in `reference.txt` the brief you had given it, if it had one. A directory nothing was written in is removed. Under another name, the task's directory moves with it, and the agents are told the new path. A Claude agent that runs then has to ask before it reads or writes there, until its next start: Claude Code takes the directories an agent may use when it starts.
 
 ## Snoozing
 

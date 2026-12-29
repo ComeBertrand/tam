@@ -627,7 +627,12 @@ async fn run(cli: Cli) -> Result<()> {
             from,
         } => brief::brief(name, set, local, json, from).await?,
 
-        Commands::Merge { into, from, json } => moves::merge(&into, &from, json).await?,
+        Commands::Merge {
+            into,
+            from,
+            name,
+            json,
+        } => moves::merge(&into, &from, name.as_deref(), json).await?,
         Commands::Chat {
             repo,
             name,

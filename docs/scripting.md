@@ -16,7 +16,7 @@ tam output SHELL --json        The last lines a shell shows
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
 tam ask answer NAME ANSWER     Answer the question an agent waits on (tam ask: list them)
 tam snooze NAME WHEN --json    Put a task or a chat out of the list for a time (tam wake: back)
-tam merge INTO FROM --json     Merge tasks; print who moved where
+tam merge INTO FROM --json     Merge tasks (--name NAME: under that name); print who moved where
 tam split TASK/MEMBER --json   Split a member out; print who moved where
 ```
 
@@ -361,13 +361,14 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam merge, tam split
 
-`tam merge --json` and `tam split --json`: `task` is the merged task, or the new one; `from` the tasks merged into it (gone now), or the task split from. `members` are the merged task's members, or the member split out followed by those left in its task. `previous_label` is how a member was named before (names that went with it no longer resolve), `moved` whether it changed task, `agent` its running agent (it keeps running), `notified` whether that agent is told at its next prompt or tool call.
+`tam merge --json` and `tam split --json`: `task` is the merged task, or the new one; `from` the tasks merged into it (gone now), or the task split from. `renamed_from` is INTO's name when `--name` gave the merged task another one, else `null`. `members` are the merged task's members, or the member split out followed by those left in its task. `previous_label` is how a member was named before (names that went with it no longer resolve), `moved` whether it changed task, `agent` its running agent (it keeps running), `notified` whether that agent is told at its next prompt or tool call.
 
 ```json
 {
   "schema_version": 1,
   "task": "backend",
   "from": ["frontend"],
+  "renamed_from": null,
   "members": [
     {
       "id": "m-1a2b3c4d",

@@ -172,6 +172,14 @@ pub enum LedgerEvent {
         task: String,
         timestamp: u64,
     },
+    /// The task has another name (`tam merge --name`); all else of it stays.
+    /// Gone at the next compaction, which writes the task's other events under
+    /// the new name.
+    TaskRenamed {
+        task: String,
+        name: String,
+        timestamp: u64,
+    },
     /// A chat on the repository whose main checkout is `dir`.
     ChatCreated {
         /// Stable chat id (`c-…`), its agent's id.
@@ -1341,6 +1349,7 @@ impl State {
                 let (member, task) = (member.clone(), task.clone());
                 self.move_member(seq, &member, &task, event);
             }
+            LedgerEvent::TaskRenamed { task, name, .. } => self.rename_task(task, name),
             LedgerEvent::ChatCreated {
                 chat,
                 dir,
@@ -2190,13 +2199,19 @@ impl Ledger {
 /// no worktree, branch or agent touched.
 impl Ledger {
     /// Move the members of tasks `from` into task `into` (they join it last,
-    /// task by task, in join order), then forget the `from` tasks. Returns
-    /// the merged task.
+    /// task by task, in join order), then forget the `from` tasks. With
+    /// `name`, the merged task has that name from then on: a free one, or
+    /// that of one of these tasks. Returns the merged task.
     ///
     /// Briefs (#25): `into` keeps its brief; a `from` task's reference goes
-    /// with its `TaskDropped`. Recording it with `into` instead would be
-    /// one more event in this append, before that `TaskDropped`.
-    pub fn merge_tasks(&mut self, into: &str, from: &[String]) -> Result<TaskInfo> {
+    /// with its `TaskDropped` (the daemon keeps it as a file in the merged
+    /// task's scratch: `brief::merged`).
+    pub fn merge_tasks(
+        &mut self,
+        into: &str,
+        from: &[String],
+        name: Option<&str>,
+    ) -> Result<TaskInfo> {
         self.require(into)?;
         if from.is_empty() {
             bail!("no task to merge into '{}'", into);
@@ -2224,8 +2239,22 @@ impl Ledger {
             });
         }
         events.extend(self.merged_snooze(into, from, timestamp));
+        let name = name.unwrap_or(into);
+        if name != into {
+            if name.trim().is_empty() {
+                bail!("a task needs a name");
+            }
+            if self.state.tasks.contains_key(name) && !from.iter().any(|t| t == name) {
+                bail!("task '{}' already exists", name);
+            }
+            events.push(LedgerEvent::TaskRenamed {
+                task: into.into(),
+                name: name.into(),
+                timestamp,
+            });
+        }
         self.append_all(events)?;
-        Ok(self.task(into).expect("task exists"))
+        Ok(self.task(name).expect("task exists"))
     }
 
     /// What merging tasks `from` into `into` does to its snooze: it stays
@@ -2283,6 +2312,42 @@ impl Ledger {
 }
 
 impl State {
+    /// Fold a `TaskRenamed`: the task and its members are under `name`, and
+    /// so are the events kept of them. Ignored for an unknown task or a name
+    /// another has.
+    fn rename_task(&mut self, task: &str, name: &str) {
+        if self.tasks.contains_key(name) {
+            return;
+        }
+        let Some(mut record) = self.tasks.remove(task) else {
+            return;
+        };
+        record.name = name.to_string();
+        for (_, event) in &mut record.events {
+            match event {
+                LedgerEvent::TaskCreated { name: task, .. }
+                | LedgerEvent::WorktreeDeleted { task, .. }
+                | LedgerEvent::BriefSet { task, .. }
+                | LedgerEvent::TaskSnoozed { task, .. } => *task = name.to_string(),
+                _ => {}
+            }
+        }
+        for id in &record.members {
+            let Some(member) = self.members.get_mut(id) else {
+                continue;
+            };
+            member.task = name.to_string();
+            for (_, event) in &mut member.history.events {
+                match event {
+                    LedgerEvent::MemberAdded { task, .. }
+                    | LedgerEvent::MemberMoved { task, .. } => *task = name.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        self.tasks.insert(name.to_string(), record);
+    }
+
     /// Fold a `MemberMoved`: the member leaves its task and joins `task`
     /// last. Ignored for an unknown member or task.
     ///
@@ -4049,7 +4114,7 @@ mod tests {
         let read = ledger.send_message(None, &web, "hi", 0, None).unwrap();
         ledger.message_delivered(&read.id).unwrap();
 
-        let task = ledger.merge_tasks("feat", &["ui".into()]).unwrap();
+        let task = ledger.merge_tasks("feat", &["ui".into()], None).unwrap();
         assert_eq!(names(&task), ["backend", "frontend"]);
         assert_eq!(task.run_count, 2);
         assert!(ledger.task("ui").is_none());
@@ -4114,7 +4179,7 @@ mod tests {
         // takes `<repo>-<branch>`, and no member already there is renamed.
         let a = create(&mut ledger, "a", "/w/app--a");
         let b = create(&mut ledger, "b", "/w/app--b");
-        let task = ledger.merge_tasks("b", &["a".into()]).unwrap();
+        let task = ledger.merge_tasks("b", &["a".into()], None).unwrap();
         assert_eq!(names(&task), ["app", "app-a"]);
         assert_eq!(task.members[0].id, b);
         let expected = folded(&ledger);
@@ -4127,7 +4192,7 @@ mod tests {
         assert_eq!(split.members[0].id, a);
         assert_eq!(names(&split), ["app"]);
         assert_eq!(names(&ledger.task("b").unwrap()), ["app"]);
-        let task = ledger.merge_tasks("a2", &["b".into()]).unwrap();
+        let task = ledger.merge_tasks("a2", &["b".into()], None).unwrap();
         assert_eq!(names(&task), ["app", "app-b"]);
         assert_eq!(task.members[1].id, b);
         let c = ledger
@@ -4210,11 +4275,11 @@ mod tests {
         create(&mut ledger, "b", "/w/app--b");
         let before = event_types(&path);
         let refused = |r: Result<TaskInfo>| r.unwrap_err().to_string();
-        assert!(refused(ledger.merge_tasks("nope", &["a".into()])).contains("not found"));
-        assert!(refused(ledger.merge_tasks("a", &["nope".into()])).contains("not found"));
-        assert!(refused(ledger.merge_tasks("a", &[])).contains("no task"));
-        assert!(refused(ledger.merge_tasks("a", &["a".into()])).contains("itself"));
-        let twice = ledger.merge_tasks("a", &["b".into(), "b".into()]);
+        assert!(refused(ledger.merge_tasks("nope", &["a".into()], None)).contains("not found"));
+        assert!(refused(ledger.merge_tasks("a", &["nope".into()], None)).contains("not found"));
+        assert!(refused(ledger.merge_tasks("a", &[], None)).contains("no task"));
+        assert!(refused(ledger.merge_tasks("a", &["a".into()], None)).contains("itself"));
+        let twice = ledger.merge_tasks("a", &["b".into(), "b".into()], None);
         assert!(refused(twice).contains("twice"));
         assert!(refused(ledger.split_member(&a, "c")).contains("only member"));
         assert!(refused(ledger.split_member("m-nope", "c")).contains("not found"));
@@ -4236,7 +4301,7 @@ mod tests {
         let mut ledger = Ledger::open(&path).unwrap().0;
         let myapp = ledger.task("feat").unwrap().members[0].id.clone();
         // `fix/x` was created after `feat`'s member, which has an open run.
-        let task = ledger.merge_tasks("fix/x", &["feat".into()]).unwrap();
+        let task = ledger.merge_tasks("fix/x", &["feat".into()], None).unwrap();
         assert_eq!(names(&task), ["api", "myapp"]);
         assert_eq!(task.run_count, 2);
         assert!(task.members.iter().all(|m| m.repo_root.is_none()));
@@ -4271,7 +4336,7 @@ mod tests {
             .send_message(Some(&web), &api, "done?", 1, None)
             .unwrap();
 
-        ledger.merge_tasks("back", &["front".into()]).unwrap();
+        ledger.merge_tasks("back", &["front".into()], None).unwrap();
         // The default name `tam split` gives: the member's branch, free
         // again once its task was merged away.
         let split = ledger.split_member(&web, "front").unwrap();
@@ -4300,7 +4365,7 @@ mod tests {
         ledger.set_brief("front", Some("CS-2")).unwrap();
 
         // The target's brief stays; the source's goes with the source.
-        ledger.merge_tasks("back", &["front".into()]).unwrap();
+        ledger.merge_tasks("back", &["front".into()], None).unwrap();
         assert_eq!(ledger.brief("back").as_deref(), Some("CS-1"));
         assert_eq!(ledger.brief("front"), None);
         let expected = folded(&ledger);
@@ -4319,6 +4384,71 @@ mod tests {
         let ledger = reopen_keeps(&path, &expected);
         assert_eq!(ledger.brief("front"), None);
         assert_eq!(ledger.brief("back").as_deref(), Some("CS-1"));
+    }
+
+    #[test]
+    fn a_merged_task_can_have_another_name() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let mut ledger = Ledger::open(&path).unwrap().0;
+        for name in ["back", "front", "other"] {
+            create(&mut ledger, name, &format!("/w/app--{name}"));
+        }
+        let ids = |ledger: &Ledger, task: &str| ledger.member_ids(task);
+        let (api, web) = (ids(&ledger, "back"), ids(&ledger, "front"));
+        ledger.set_brief("back", Some("CS-1")).unwrap();
+        let session = Some("s-1".to_string());
+        ledger.run_started(&api[0], "claude", session).unwrap();
+        for task in ["back", "front"] {
+            ledger.snooze(&Entry::Task(task.into()), None).unwrap();
+        }
+        let created_at = ledger.task("back").unwrap().created_at;
+
+        // Refused, and nothing recorded: another task's name, none.
+        let before = (folded(&ledger), fs::read_to_string(&path).unwrap());
+        let front = ["front".to_string()];
+        for (name, why) in [("other", "already exists"), (" ", "needs a name")] {
+            let refused = ledger.merge_tasks("back", &front, Some(name)).unwrap_err();
+            assert!(refused.to_string().contains(why), "{refused}");
+        }
+        assert_eq!(before.0, folded(&ledger));
+        assert_eq!(before.1, fs::read_to_string(&path).unwrap());
+
+        // A new name: all that was the target's is under it.
+        let task = ledger.merge_tasks("back", &front, Some("feat")).unwrap();
+        assert_eq!((task.name.as_str(), task.created_at), ("feat", created_at));
+        assert_eq!(ids(&ledger, "feat"), [api[0].clone(), web[0].clone()]);
+        let check = |ledger: &Ledger, name: &str| {
+            assert_eq!(ledger.brief(name).as_deref(), Some("CS-1"));
+            assert!(ledger.snoozed(&Entry::Task(name.into())).is_some());
+            assert_eq!(ledger.member_task(&web[0]), Some(name));
+            assert_eq!(ledger.runs(name).len(), 1);
+            assert!(ledger.task("back").is_none());
+        };
+        check(&ledger, "feat");
+        let expected = folded(&ledger);
+        drop(ledger);
+        let mut ledger = reopen_keeps(&path, &expected);
+        check(&ledger, "feat");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("task_renamed"), "{text}");
+        for key in ["task", "name"] {
+            assert!(!text.contains(&format!("\"{key}\":\"back\"")), "{text}");
+        }
+
+        // That of the task merged into it; the name it had is free again.
+        ledger.snooze(&Entry::Task("other".into()), None).unwrap();
+        ledger
+            .merge_tasks("feat", &["other".into()], Some("other"))
+            .unwrap();
+        check(&ledger, "other");
+        assert_eq!(ids(&ledger, "other").len(), 3);
+        create(&mut ledger, "feat", "/w/app--again");
+        let expected = folded(&ledger);
+        drop(ledger);
+        let ledger = reopen_keeps(&path, &expected);
+        check(&ledger, "other");
+        assert_eq!(ids(&ledger, "feat").len(), 1);
     }
 
     fn chat_created(chat: &str, dir: &str, session: Option<&str>, ts: u64) -> LedgerEvent {
@@ -4823,7 +4953,7 @@ mod tests {
                 }
             }
             ledger
-                .merge_tasks("into", &["a".to_string(), "b".to_string()])
+                .merge_tasks("into", &["a".to_string(), "b".to_string()], None)
                 .unwrap();
             let snooze = |ledger: &Ledger| ledger.task("into").unwrap().snooze.map(|s| s.until);
             assert_eq!(snooze(&ledger), after, "{into:?} {from:?}");

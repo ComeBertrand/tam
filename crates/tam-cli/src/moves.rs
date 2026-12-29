@@ -8,8 +8,8 @@ use tam_proto::AgentInfo;
 use crate::client::{Client, Moved};
 use crate::schema::{self, MovedMember, SCHEMA_VERSION};
 
-/// `tam merge INTO FROM...`
-pub async fn merge(into: &str, from: &[String], json: bool) -> Result<()> {
+/// `tam merge INTO FROM... [--name NAME]`
+pub async fn merge(into: &str, from: &[String], name: Option<&str>, json: bool) -> Result<()> {
     let mut client = Client::connect().await?;
     // An unknown task exits 3, as elsewhere; the daemon checks again.
     for name in std::iter::once(into).chain(from.iter().map(String::as_str)) {
@@ -19,13 +19,21 @@ pub async fn merge(into: &str, from: &[String], json: bool) -> Result<()> {
                 .unwrap_or(e));
         }
     }
-    let moved = client.merge_tasks(into, from).await?;
+    let moved = client.merge_tasks(into, from, name).await?;
     let agents = client.list_agents().await.unwrap_or_default();
     let doc = document(&moved, from.to_vec(), &agents);
     if json {
         return print_json(&doc);
     }
-    println!("Merged {} into {}:", from.join(", "), into);
+    match &moved.renamed_from {
+        Some(_) => println!(
+            "Merged {} into {}, now named {}:",
+            from.join(", "),
+            into,
+            doc.task
+        ),
+        None => println!("Merged {} into {}:", from.join(", "), into),
+    }
     print_members(&doc);
     Ok(())
 }
@@ -85,6 +93,7 @@ fn document(moved: &Moved, from: Vec<String>, agents: &[AgentInfo]) -> schema::M
             .map(|t| t.name.clone())
             .unwrap_or_default(),
         from,
+        renamed_from: moved.renamed_from.clone(),
         members,
         error: None,
     }

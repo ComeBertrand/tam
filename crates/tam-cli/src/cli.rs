@@ -488,12 +488,16 @@ pub enum Commands {
     /// their next prompt or tool call. Exit status: 0 merged, 1 refused, 3 no
     /// such task, 5 daemon unreachable.
     Merge {
-        /// The task that stays, with its name
+        /// The task that stays, with its name unless --name
         into: String,
 
         /// The tasks merged into it
         #[arg(required = true)]
         from: Vec<String>,
+
+        /// Name the merged task: a new name, or that of one of the tasks
+        #[arg(long)]
+        name: Option<String>,
 
         /// Output as JSON (see README, Scripting)
         #[arg(long)]

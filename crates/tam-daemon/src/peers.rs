@@ -16,7 +16,7 @@
 //! agent works with: the agents of the members involved are told at their next
 //! prompt or tool call (`change_note`), with the note as it is then.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tam_proto::{ChatInfo, MemberInfo, TaskBrief, TaskInfo};
 
@@ -269,27 +269,81 @@ pub fn joined(task: &str, new: &[(String, &MemberInfo)]) -> String {
     out
 }
 
-/// What a member of task `into` is told when tasks `from` are merged into
-/// it.
-pub fn merged_in(into: &str, from: &[String]) -> String {
-    match from {
-        [one] => {
-            format!("[tam] Task {one} was merged into this task ({into}): its members joined it.")
-        }
-        several => format!(
-            "[tam] Tasks {} were merged into this task ({into}): their members joined it.",
-            several.join(", ")
-        ),
-    }
+/// A merge of tasks `from` into task `into`, which is then named `name`
+/// (`into` when it keeps its own), as the agents of the members involved are
+/// told of it.
+pub struct Merge<'a> {
+    pub into: &'a str,
+    pub from: &'a [String],
+    pub name: &'a str,
 }
 
-/// What a member of task `from` is told when `from` is merged into task
-/// `into`: it was `before`, it is `now`.
-pub fn merged_away(from: &str, into: &str, before: &str, now: &str) -> String {
-    format!(
-        "[tam] Task {from} was merged into task {into}: this member, {before} until now, is \
-         {now}. Names through task {from} no longer resolve; member ids still do."
-    )
+impl Merge<'_> {
+    /// To a member of `into`: its label was `before`, it is `now`.
+    pub fn here(&self, before: &str, now: &str) -> String {
+        let Merge { into, from, name } = self;
+        let (tasks, were) = match from {
+            [one] => (format!("Task {one}"), "was"),
+            several => (format!("Tasks {}", several.join(", ")), "were"),
+        };
+        if name == into {
+            return format!(
+                "[tam] {tasks} {were} merged into this task ({into}): {} members joined it.",
+                match from.len() {
+                    1 => "its",
+                    _ => "their",
+                }
+            );
+        }
+        format!(
+            "[tam] {tasks} {were} merged into this task, which is now named {name} ({into} until \
+             now): this member, {before} until now, is now {now}. {} The task's directory (brief, \
+             scratch) moved with its name, as below: do not write under its old path.",
+            self.names()
+        )
+    }
+
+    /// To a member of `origin`, one of `from`. `kept`: where what that task's
+    /// directory held is now.
+    pub fn away(&self, origin: &str, before: &str, now: &str, kept: Option<&Path>) -> String {
+        let Merge { into, name, .. } = self;
+        let mut out = match name == into {
+            true => format!("[tam] Task {origin} was merged into task {into}"),
+            false => format!("[tam] Tasks {origin} and {into} were merged into one, {name}"),
+        };
+        out.push_str(&format!(
+            ": this member, {before} until now, is {now}. {}",
+            self.names()
+        ));
+        if let Some(kept) = kept {
+            let old_path = match origin == *name {
+                true => "its old path is the merged task's directory, as below",
+                false => "do not write under its old path",
+            };
+            out.push_str(&format!(
+                " What the directory of {origin} held (brief, scratch) is now in {}: {old_path}.",
+                kept.display()
+            ));
+        }
+        out
+    }
+
+    /// Which names no longer lead to a member.
+    fn names(&self) -> String {
+        let all = self.from.iter().map(String::as_str);
+        let gone: Vec<&str> = all
+            .chain([self.into])
+            .filter(|task| *task != self.name)
+            .collect();
+        format!(
+            "Names through {} {} no longer resolve; member ids still do.",
+            match gone.len() {
+                1 => "task",
+                _ => "tasks",
+            },
+            gone.join(", ")
+        )
+    }
 }
 
 /// What a member (`before`) is told when it is split out of task `from`
@@ -551,22 +605,60 @@ mod tests {
 
     #[test]
     fn merges_and_splits_say_what_changed() {
+        let (one, two) = (["ui".to_string()], ["ui".to_string(), "docs".to_string()]);
+        let merge = |from, name| Merge {
+            into: "feat",
+            from,
+            name,
+        };
         assert_eq!(
-            merged_in("feat", &["ui".into()]),
+            merge(&one, "feat").here("feat", "feat/api"),
             "[tam] Task ui was merged into this task (feat): its members joined it."
         );
         assert_eq!(
-            merged_in("feat", &["ui".into(), "docs".into()]),
+            merge(&two, "feat").here("feat", "feat/api"),
             "[tam] Tasks ui, docs were merged into this task (feat): their members joined it."
         );
-        let away = merged_away("ui", "feat", "ui", "feat/web");
+        assert_eq!(
+            merge(&two, "feat").away("ui", "ui", "feat/web", None),
+            "[tam] Task ui was merged into task feat: this member, ui until now, is feat/web. \
+             Names through tasks ui, docs no longer resolve; member ids still do."
+        );
+        let kept = Path::new("/d/tasks/feat/scratch/from-ui");
+        let away = merge(&one, "feat").away("ui", "ui", "feat/web", Some(kept));
         assert!(
-            away.starts_with(
-                "[tam] Task ui was merged into task feat: this member, ui until now, is feat/web."
+            away.ends_with(
+                "Names through task ui no longer resolve; member ids still do. What the \
+                 directory of ui held (brief, scratch) is now in /d/tasks/feat/scratch/from-ui: \
+                 do not write under its old path."
             ),
             "{away}"
         );
-        assert!(away.contains("member ids still do"), "{away}");
+
+        // Under another name, a merged task's too.
+        assert_eq!(
+            merge(&one, "all").here("feat", "all/api"),
+            "[tam] Task ui was merged into this task, which is now named all (feat until now): \
+             this member, feat until now, is now all/api. Names through tasks ui, feat no longer \
+             resolve; member ids still do. The task's directory (brief, scratch) moved with its \
+             name, as below: do not write under its old path."
+        );
+        assert_eq!(
+            merge(&one, "ui").away("ui", "ui", "ui/web", None),
+            "[tam] Tasks ui and feat were merged into one, ui: this member, ui until now, is \
+             ui/web. Names through task feat no longer resolve; member ids still do."
+        );
+        // Its old path is where it is to write now.
+        let kept = Path::new("/d/tasks/ui/scratch/from-ui");
+        let away = merge(&one, "ui").away("ui", "ui", "ui/web", Some(kept));
+        assert!(
+            away.ends_with(
+                "What the directory of ui held (brief, scratch) is now in \
+                 /d/tasks/ui/scratch/from-ui: its old path is the merged task's directory, as \
+                 below."
+            ),
+            "{away}"
+        );
         let split = split_away("feat/web", "feat", "web");
         assert!(
             split.contains("split out of task feat into a task of its own: web."),

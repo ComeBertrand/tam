@@ -58,6 +58,19 @@ impl ErrorKind {
     }
 }
 
+/// Refuse what was given to `tam COMMAND` as clap refuses an argument: a
+/// usage error (exit status 2).
+pub fn usage_error(
+    command: &str,
+    kind: clap::error::ErrorKind,
+    message: impl std::fmt::Display,
+) -> clap::Error {
+    let mut tam = <crate::cli::Cli as clap::CommandFactory>::command();
+    tam.build();
+    let command = tam.find_subcommand_mut(command).expect("a command");
+    command.error(kind, message)
+}
+
 /// An error of a known kind, anywhere in an `anyhow::Error`'s chain.
 #[derive(Debug)]
 pub struct CliError {

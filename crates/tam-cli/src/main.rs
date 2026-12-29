@@ -36,6 +36,7 @@ mod diff;
 mod drop_report;
 mod health;
 mod hook;
+mod join;
 mod moves;
 mod msg;
 mod peers;
@@ -57,7 +58,10 @@ use tam_proto::{MemberInfo, RunInfo, SessionChoice, TaskInfo};
 
 #[tokio::main]
 async fn main() {
-    let cli = match Cli::try_parse().and_then(snooze::check) {
+    let cli = match Cli::try_parse()
+        .and_then(snooze::check)
+        .and_then(join::check)
+    {
         Ok(cli) => cli,
         Err(e) => {
             activity::usage_error(e.kind());
@@ -126,6 +130,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let prompt = prompt.or_else(|| brief.as_ref().and_then(|b| b.prompt.clone()));
             let mut client = client::Client::connect().await?;
+            let name = join::task_name(&mut client, name).await?;
             // A task owns its worktrees: branch NAME of each repository.
             let (task, members) =
                 new_members(&mut client, &name, source.as_deref(), &repo, join, json).await?;

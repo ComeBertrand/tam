@@ -901,7 +901,9 @@ adopt). `tam-cli` depends on all three.
   (any directory in the repository), else a project name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree
   directories come from `worktree::target_dir` (`<root>/<repo>--<name>`);
-  `.tam.toml` init runs after the task is recorded. With several members `tam
+  `.tam.toml` init runs after the task is recorded. NAME may be left out with
+  `--join` from a member's agent (`join.rs`: `check`, a usage error from anywhere
+  else, on what clap parsed; `task_name`, the daemon's word on `$TAM_AGENT_ID`). With several members `tam
   new` starts one agent each (`-p`: the same prompt) and, when attaching
   (`script::attaching`), attaches to the first (`start_members`); else
   `script::start_detached` gets the new members only (`--json`: no text from
@@ -1211,7 +1213,9 @@ adopt). `tam-cli` depends on all three.
   (`peers::merged_in`, `merged_away`, `split_away`, `split_off`), and their next
   `UserPromptSubmit` or `PostToolUse` (not a subagent's: payload `agent_id`) gets
   `HookContext` with it and `peers::session_note` (`peers::change_note`); a
-  `SessionStart` or the agent's exit forgets it. Names through a merged task stop resolving; member ids do not. Briefs
+  `SessionStart` or the agent's exit forgets it. A member that joins
+  (`CreateMembers { join }`, `AdoptWorktree { join }`) is told of the same way to
+  the agents of the members before it (#122: `note_joined`, `peers::joined`). Names through a merged task stop resolving; member ids do not. Briefs
   (#25): the target keeps its brief, a source's `BriefSet` goes with its task,
   and a task split off starts with the local brief. The sources' directories
   stay in `tasks/` (a later task of that name moves one aside: `brief::ensure`).
@@ -1686,6 +1690,10 @@ cargo test
 - Who started a member: `ledger.rs` (kept across compaction, a split, its
   starter gone), `peers.rs` (the notes), the daemon's and the CLI's
   `starter.rs` (`tam new` from a chat's agent and from a member's).
+- A member that joins (#122): `peers.rs`, the daemon's `tests/join.rs` (`World`: at
+  the next tool call or prompt, not a subagent's, forgotten at a `SessionStart`;
+  adopted too), the CLI's `new_task.rs` (an `sh` agent joining its own task
+  without a name; refused without one elsewhere).
 - Reports to the starter: `daemon/reports.rs` (what they say), `ledger.rs` (one
   taken back, what is owed), the daemon's `reports.rs` (`World`, fake
   `claude`s: a turn told once it is over and its background work too, the

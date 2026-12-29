@@ -94,8 +94,8 @@ struct DaemonState {
     reports: Reports,
     /// The members' turns kept for `tam diff --turn`.
     turns: Turns,
-    /// What changed in a member's task since its agent last heard (merge,
-    /// split), by member id: told at its next prompt or tool call.
+    /// What changed in a member's task since its agent last heard (a member
+    /// that joined, merge, split), by member id: told at its next prompt or tool call.
     peer_changes: HashMap<String, Vec<String>>,
     /// The answers other agents gave, by the agent that asked, until it is
     /// told whose they are.
@@ -2769,6 +2769,7 @@ async fn handle_adopt_worktree(
     info!(task = %task.name, member = %id, dir = %member.dir.display(), "worktree adopted");
     if join.is_some() {
         state.broadcast(Event::TaskUpdated { task: task.clone() });
+        state.note_joined(&task, &[id]);
     } else {
         state.broadcast(Event::TaskCreated { task: task.clone() });
     }
@@ -2913,6 +2914,7 @@ async fn create_members(
     }
     if join {
         state.broadcast(Event::TaskUpdated { task: info.clone() });
+        state.note_joined(&info, &ids);
     } else {
         info!(task = %task, "task created");
         state.broadcast(Event::TaskCreated { task: info.clone() });
@@ -3691,7 +3693,7 @@ impl DaemonState {
     }
 
     /// Keep what changed for the running agents of members that have hooks
-    /// (Claude): `(member, change)`. Returns the members told.
+    /// (Claude, pi): `(member, change)`. Returns the members told.
     fn note_peer_changes(&mut self, changes: Vec<(String, String)>) -> Vec<String> {
         let mut told = Vec::new();
         for (member, change) in changes {
@@ -3710,6 +3712,24 @@ impl DaemonState {
             told.push(member);
         }
         told
+    }
+
+    /// Keep, for the agents of the members `task` had before, that `new`
+    /// ones (by id) joined it.
+    fn note_joined(&mut self, task: &TaskInfo, new: &[String]) {
+        let (joined, before): (Vec<_>, Vec<_>) =
+            task.members.iter().partition(|m| new.contains(&m.id));
+        let changes = before
+            .iter()
+            .map(|m| {
+                let joined: Vec<_> = joined
+                    .iter()
+                    .map(|new| (self.ledger.address(&m.id, task, new), *new))
+                    .collect();
+                (m.id.clone(), crate::peers::joined(&task.name, &joined))
+            })
+            .collect();
+        self.note_peer_changes(changes);
     }
 
     /// What agent `agent_id` is told at this hook of changes to its task:

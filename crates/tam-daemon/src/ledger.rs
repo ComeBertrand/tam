@@ -2359,7 +2359,7 @@ fn new_chat_id(taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// Whether `s` has the shape of a chat id.
-fn is_chat_id(s: &str) -> bool {
+pub fn is_chat_id(s: &str) -> bool {
     s.strip_prefix("c-")
         .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }

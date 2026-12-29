@@ -63,8 +63,10 @@ pub enum Commands {
     /// before it are removed again. With several repositories, the agent of
     /// the first one is attached; name the others as NAME/<repo>.
     New {
-        /// Task name, also the name of its branch
-        name: String,
+        /// Task name, also the name of its branch (with --join, an agent can
+        /// leave it out: its own task)
+        #[arg(required_unless_present = "join")]
+        name: Option<String>,
 
         /// Branch from a specific ref (default: the repository's default branch,
         /// origin's when the local one is only behind it)
@@ -93,7 +95,8 @@ pub enum Commands {
         #[arg(short, long = "repo", value_name = "REPO")]
         repo: Vec<String>,
 
-        /// Add the worktrees to the existing task NAME instead
+        /// Add the worktrees to the existing task NAME instead (the agents
+        /// already in it are told who joined)
         #[arg(long)]
         join: bool,
 

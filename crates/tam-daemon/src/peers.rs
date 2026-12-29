@@ -12,8 +12,8 @@
 //! started itself (`tam new`). What changes by the second (what the peers'
 //! agents are doing) and changes in between are for `tam peers`.
 //!
-//! Except merges and splits, which change an agent's task or most of its
-//! peers at once: the agents of the members involved are told at their next
+//! Except when a member joins, or tasks merge or split, which changes who an
+//! agent works with: the agents of the members involved are told at their next
 //! prompt or tool call (`change_note`), with the note as it is then.
 
 use std::path::PathBuf;
@@ -209,8 +209,8 @@ fn note(task: &TaskInfo, member: &MemberInfo, peers: &[(String, &MemberInfo)]) -
     out
 }
 
-/// What the agent of member `id` is told after merges or splits changed
-/// its task or peers: what changed (`changes`, oldest first), then its note
+/// What the agent of member `id` is told after joins, merges or splits
+/// changed its task or peers: what changed (`changes`, oldest first), then its note
 /// as the ledger is now (`readable`: as `session_note` takes it). `None`
 /// for an unknown member.
 pub fn change_note(
@@ -230,6 +230,31 @@ pub fn change_note(
 /// of `by`, which started it: Claude shows it as the user's.
 pub fn answered_by(by: &str) -> String {
     format!("[tam] This answer is from the agent of {by}, which started you, not from the user.")
+}
+
+/// What a member of `task` is told when `new` members join it (`tam new
+/// --join`, `tam adopt --join`), each with the name to give `tam msg` from
+/// there. It cannot read their worktrees yet: what an agent may read is set
+/// when it starts.
+pub fn joined(task: &str, new: &[(String, &MemberInfo)]) -> String {
+    let mut out = format!("[tam] New in this task ({task}):");
+    for (address, member) in new {
+        out.push_str(&member_line(address, member));
+    }
+    let Some((example, _)) = new.first() else {
+        return out;
+    };
+    let its = if new.len() == 1 {
+        "its worktree"
+    } else {
+        "their worktrees"
+    };
+    out.push_str(&format!(
+        "\nTo message {}: tam msg {example} \"<text>\". You can read {its} once your agent is \
+         started again, not before.",
+        if new.len() == 1 { "it" } else { "one" }
+    ));
+    out
 }
 
 /// What a member of task `into` is told when tasks `from` are merged into
@@ -490,6 +515,23 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("tam msg r1 "), "{note}");
+    }
+
+    #[test]
+    fn a_member_that_joins_is_announced() {
+        let docs = member("m-3", "docs", "docs");
+        let web = member("m-2", "web", "frontend");
+        assert_eq!(
+            joined("feat", &[("docs".into(), &docs)]),
+            "[tam] New in this task (feat):\n\
+             - docs (m-3): repo docs, branch feat, worktree /w/docs--feat\n\
+             To message it: tam msg docs \"<text>\". You can read its worktree once your agent \
+             is started again, not before."
+        );
+        let both = joined("feat", &[("docs".into(), &docs), ("feat/web".into(), &web)]);
+        assert!(both.contains("\n- feat/web (m-2): repo frontend"), "{both}");
+        assert!(both.contains("To message one: tam msg docs"), "{both}");
+        assert!(both.contains("You can read their worktrees once"), "{both}");
     }
 
     #[test]

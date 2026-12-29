@@ -300,6 +300,28 @@ adopt). `tam-cli` depends on all three.
   outlives the agent's turns: over at its next tool or `SubagentStop` (a no),
   or, stopped (no hook says so), at the prompt that names it (its
   `<task-notification>`), else the first `Stop` that no longer lists it.
+- **The tam skill (#122)** — `tam-daemon/claude-plugin/`: a Claude Code plugin
+  named `tam` (`.claude-plugin/plugin.json`, `skills/tam/SKILL.md`), in the
+  daemon's crate since each crate is published alone, embedded by `skill.rs`.
+  The manifest in the repository has no version: `skill::files` gives it the
+  binary's. `skill::written` writes it to `agents/claude-<hash>/` next to the
+  ledger (`skill::agents_dir`; named after what it holds, as pi's extension),
+  only what is missing or different, before the state lock (`Prepared::new`);
+  `ClaudeProvider` passes `--plugin-dir` after `--settings` (one value: the
+  prompt stays the prompt), for members and chats. A failure is logged and the
+  agent starts without. Not for pi, nor a test's plain program. `tam skill
+  install [--replace]` (`tam-cli/src/skill.rs`, `skill::install`; no daemon) is
+  for the sessions tam does not start: the same files in `<claude
+  dir>/skills/tam`, a skills-directory plugin, with a stamp (`.tam-installed`:
+  the digest of what was written), so that it updates its own copy and refuses
+  one that is not as it left it (edited, added to, a link, made by hand);
+  `--replace` moves that one to `<claude dir>/tam-skill-replaced`. Claude takes
+  the plugin of `--plugin-dir` over the installed one of its name. The skill is
+  public and generic: it says what a session needs to delegate, not what the
+  start note says already, and has no way around something tam lacks (fix tam).
+  A command or flag it names must exist: a test walks `clap`'s commands. **A
+  change to a command it names, or a new one agents should use, changes
+  `SKILL.md` too.**
 - **pi** — the same daemon, one provider down. pi has no hooks: tam writes
   `tam-daemon/src/pi_extension.js` (a `pi` extension, `include_str!`'d,
   with the `<exe> hook-notify` command in it) to
@@ -1964,6 +1986,14 @@ cargo test
   settings and the ledger's path follow `$XDG_CONFIG_HOME`/`$XDG_DATA_HOME`, else `~/.config` and
   `~/.local/share`, an empty or relative value ignored, a config in
   `~/Library/Application Support` never read (it tells on macOS CI only).
+- The tam skill: `skill.rs` (written once, again when changed; installed,
+  updated, refused, replaced, a link), `provider.rs` (`--plugin-dir`, without
+  it when it cannot be written), the daemon's `brief.rs` and `chat_claude.rs`
+  (what a fake `claude` gets), the CLI's `skill.rs` (every `tam` command and
+  flag `SKILL.md` names, against `clap`) and `tests/skill_install.rs`. That
+  Claude Code loads it, given or installed: by hand, with a temporary
+  `CLAUDE_CONFIG_DIR` (`claude plugin validate DIR`, `claude [--plugin-dir DIR]
+  plugin list`).
 - `agent_env.rs`, in both crates: the daemon's runs an agent found only on
   the `PATH` sent with `RunAgent` and looks for a sentinel variable (name and
   value) in replies, events, errors and every file next to the ledger,

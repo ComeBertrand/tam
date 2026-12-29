@@ -1627,7 +1627,8 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
                 }
                 _ => dir.clone(),
             };
-            provider::Prepared::new(&provider, &dir, resume_session.as_deref())
+            let agents = crate::skill::agents_dir(state.lock().await.ledger.path());
+            provider::Prepared::new(&provider, &dir, resume_session.as_deref(), &agents)
         }
     };
     let mut state = state.lock().await;
@@ -1830,8 +1831,9 @@ async fn handle_run_agent(state: &Arc<Mutex<DaemonState>>, spec: RunSpec) -> Res
         SessionChoice::Current => current.filter(|_| agent.reports_sessions()),
     };
     // Outside the lock: it reads the provider's files (and writes pi's
-    // extension).
-    let prepared = provider::Prepared::new(&provider, &dir, resume_session.as_deref());
+    // extension, or tam's skill for Claude).
+    let agents = crate::skill::agents_dir(state.lock().await.ledger.path());
+    let prepared = provider::Prepared::new(&provider, &dir, resume_session.as_deref(), &agents);
     if let (SessionChoice::Current, Some(id)) = (&session, &resume_session) {
         if !prepared.session_exists(&dir, id) {
             let hint = if chat {

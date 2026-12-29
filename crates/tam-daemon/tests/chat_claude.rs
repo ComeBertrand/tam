@@ -312,6 +312,10 @@ async fn a_chats_claude_agent() {
     let settings: Value = serde_json::from_str(&started[at + 1]).unwrap();
     assert!(settings["hooks"]["SessionStart"].is_array(), "{settings}");
     assert!(settings.get("permissions").is_none(), "{settings}");
+    // And tam's skill, as a member's Claude agent does.
+    let at = started.iter().position(|a| a == "--plugin-dir");
+    let plugin = Path::new(&started[at.expect("the skill") + 1]);
+    assert!(plugin.join("skills/tam/SKILL.md").is_file(), "{started:?}");
 
     // Its start note says what it is. Its hooks say where its transcript
     // is (here, in a Claude directory of the agent's own): its title is read

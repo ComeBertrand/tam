@@ -160,9 +160,9 @@ prompt = "/implement-task {brief}"
     assert_eq!(ids.len(), 2, "{ps}");
     for id in &ids {
         let args = claude_args(root, id).await;
-        assert_eq!(args.len(), 3, "{args:?}");
-        assert_eq!(args[0], "--settings");
-        assert_eq!(args[2], format!("/implement-task {url}"));
+        assert_eq!(args.len(), 5, "{args:?}");
+        assert_eq!((&*args[0], &*args[2]), ("--settings", "--plugin-dir"));
+        assert_eq!(args[4], format!("/implement-task {url}"));
         let settings: Value = serde_json::from_str(&args[1]).unwrap();
         let dirs = settings["permissions"]["additionalDirectories"].clone();
         assert_eq!(dirs[0], tasks_dir.join("feat").to_str().unwrap());

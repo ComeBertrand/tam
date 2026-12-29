@@ -234,6 +234,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam approve` | Approve the commands a repository's `.tam.toml` runs in new worktrees |
 | `tam merge`, `tam split` | Move members between tasks |
 | `tam snooze NAME [WHEN]` | Put a task or a chat out of the list for a time (`tam wake` brings it back) |
+| `tam skill install` | Teach the Claude Code sessions you start yourself [to delegate with tam](docs/claude-code.md#the-tam-skill) (those tam starts know) |
 
 NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `run`, `stop` and `attach` act on the task whose worktree you are in. `tam help COMMAND` gives the details.
 
@@ -248,7 +249,7 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 | [Agents working together](docs/collaboration.md) | Messages, peers, questions, and the task's brief |
 | [Scripting](docs/scripting.md) | Running without a terminal, exit statuses, JSON output |
 | [Configuration](docs/configuration.md) | Every option, notifications, per-repository setup |
-| [How tam runs Claude Code](docs/claude-code.md) | Hooks, environment, dev-environment wrapper, sessions |
+| [How tam runs Claude Code](docs/claude-code.md) | Hooks, the skill that delegates with tam, environment, dev-environment wrapper, sessions |
 | [Activity log](docs/activity-log.md) | What tam did, when and how long it took |
 | [pi](docs/pi.md) | Running pi instead of Claude Code: what tam adds, what differs |
 

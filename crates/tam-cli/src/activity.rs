@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity};
 
-use crate::cli::{AskCommand, Commands};
+use crate::cli::{AskCommand, Commands, SkillCommand};
 use crate::script;
 
 /// This process's log, once [`start`] ran (else off).
@@ -240,6 +240,9 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             ("adopt", json!({ "path": path, "task": name, "join": join }))
         }
         Commands::Approve { repo } => ("approve", json!({ "repo": repo })),
+        Commands::Skill { command } => match command {
+            SkillCommand::Install { replace } => ("skill install", json!({ "replace": replace })),
+        },
         Commands::Repair { name } => ("repair", json!({ "target": name })),
         Commands::Ps { json } => ("ps", json!({ "json": json })),
         Commands::Ls {

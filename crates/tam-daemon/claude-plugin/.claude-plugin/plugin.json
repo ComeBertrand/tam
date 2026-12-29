@@ -1,0 +1,7 @@
+{
+  "name": "tam",
+  "description": "Delegate work to parallel agents in git worktrees with tam, the terminal agent multiplexer",
+  "homepage": "https://github.com/ComeBertrand/tam",
+  "repository": "https://github.com/ComeBertrand/tam",
+  "license": "MIT"
+}

@@ -205,6 +205,8 @@ pub struct ClaudeProvider {
     inbox_command: Option<String>,
     /// Directories the agent may reach outside its worktree.
     access: Option<TaskAccess>,
+    /// The directory of the plugin that has tam's skill (see `skill`).
+    plugin: Option<PathBuf>,
 }
 
 /// How long a working Claude agent's PTY may stay silent before the turn is
@@ -226,6 +228,7 @@ impl ClaudeProvider {
             hook_command,
             inbox_command: None,
             access: None,
+            plugin: None,
         }
     }
 
@@ -357,6 +360,10 @@ impl Provider for ClaudeProvider {
             .map(|hook_command| claude_settings(hook_command, self.inbox_command.as_deref()));
         if let Some(settings) = claude_access_settings(settings, self.access.as_ref()) {
             cmd.arg("--settings").arg(settings);
+        }
+        if let Some(plugin) = &self.plugin {
+            // It takes one value: the prompt after it stays the prompt.
+            cmd.arg("--plugin-dir").arg(plugin);
         }
         if let Some(id) = resume_session {
             cmd.arg("--resume").arg(id);
@@ -1210,18 +1217,21 @@ fn flat(s: &str) -> String {
 /// none writes again, where one shared file would change under the agents
 /// of another as each daemon starts one.
 fn pi_extension_path(agents: &Path, js: &str) -> PathBuf {
-    // FNV-1a: stable from one build to the next, unlike std's hasher.
-    let hash = js.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    agents.join(format!("pi-{hash:016x}.js"))
+    agents.join(format!("pi-{:016x}.js", fnv(js.as_bytes())))
+}
+
+/// FNV-1a: stable from one build to the next, unlike std's hasher.
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// Write `contents` to `path` so that a reader sees the old file or the new
 /// one, never half of either: another spawn's `pi` may load it meanwhile.
 /// Through a temporary file of this writer's own, so that two writers (two
 /// daemons) never write into one.
-fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -1318,35 +1328,36 @@ pub fn grants_access(name: &str) -> bool {
     matches!(name, "claude" | "pi")
 }
 
-/// Like [`resolve`], for the agent of a member that may reach `access`
-/// (see [`grants_access`]). pi's is [`Prepared::provider`]: its start is
-/// prepared first.
-fn resolve_with(name: &str, access: Option<TaskAccess>) -> Box<dyn Provider> {
-    match name {
-        "claude" => Box::new(ClaudeProvider {
-            access,
-            ..ClaudeProvider::with_current_exe()
-        }),
-        other => resolve(other),
-    }
-}
-
 /// An agent's start, prepared before the daemon's state lock is taken
 /// (`handle_run_agent`, `handle_spawn`): what it does on disk is done here,
-/// never under the lock. A pi agent's extension is written and the file of
-/// the session it resumes found; the access a member's agent gets is added
-/// at the spawn ([`Prepared::provider`]: known under the lock), and touches
-/// no file.
+/// never under the lock. For a Claude agent, the plugin with tam's skill is
+/// written; for a pi agent, its extension is written and the file of the
+/// session it resumes is found. The access a member's agent gets is added at
+/// the spawn ([`Prepared::provider`]: known under the lock), and touches no
+/// file.
 pub struct Prepared {
     name: String,
     pi: Option<PiProvider>,
+    plugin: Option<PathBuf>,
 }
 
 impl Prepared {
-    pub fn new(name: &str, dir: &Path, resume_session: Option<&str>) -> Self {
+    /// `agents`: where tam keeps what it gives to Claude agents
+    /// (`skill::agents_dir`).
+    pub fn new(name: &str, dir: &Path, resume_session: Option<&str>, agents: &Path) -> Self {
+        let plugin = (name == "claude").then(|| {
+            crate::skill::written(agents).inspect_err(|e| {
+                tracing::warn!(
+                    path = %agents.display(),
+                    error = %e,
+                    "cannot write tam's skill: this agent does without"
+                );
+            })
+        });
         Self {
             name: name.to_string(),
             pi: (name == "pi").then(|| PiProvider::with_current_exe().prepare(dir, resume_session)),
+            plugin: plugin.and_then(Result::ok),
         }
     }
 
@@ -1362,12 +1373,17 @@ impl Prepared {
     /// The provider the agent runs with, for a member that may reach
     /// `access` (see [`grants_access`]).
     pub fn provider(self, access: Option<TaskAccess>) -> Box<dyn Provider> {
-        match self.pi {
-            Some(pi) => Box::new(PiProvider {
+        match (self.pi, self.name.as_str()) {
+            (Some(pi), _) => Box::new(PiProvider {
                 read_only: access.map(|a| a.read_only).unwrap_or_default(),
                 ..pi
             }),
-            None => resolve_with(&self.name, access),
+            (None, "claude") => Box::new(ClaudeProvider {
+                access,
+                plugin: self.plugin,
+                ..ClaudeProvider::with_current_exe()
+            }),
+            (None, other) => resolve(other),
         }
     }
 }
@@ -1501,6 +1517,7 @@ mod tests {
         let prepared = Prepared {
             name: "pi".into(),
             pi: Some(pi.prepare(Path::new("/tmp"), None)),
+            plugin: None,
         };
         let access = TaskAccess {
             dirs: vec![],
@@ -2079,6 +2096,38 @@ mod tests {
             tool_summary(Some("Mcp"), &serde_json::json!({"a": 1})),
             r#"{"a":1}"#
         );
+    }
+
+    #[test]
+    fn claude_is_given_tam_s_skill() {
+        let ledger = tempfile::tempdir().unwrap();
+        let agents = crate::skill::agents_dir(&ledger.path().join("ledger.jsonl"));
+        let args = |name: &str, agents: &Path| -> Vec<String> {
+            let prepared = Prepared::new(name, Path::new("/tmp"), Some("abc"), agents);
+            let cmd = prepared.provider(None).build_command(
+                Path::new("/tmp"),
+                &[],
+                Some("abc"),
+                Some("go"),
+            );
+            let args = cmd.get_args();
+            args.map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let given = args("claude", &agents);
+        assert_eq!((&*given[0], &*given[2]), ("--settings", "--plugin-dir"));
+        assert_eq!(given[4..], ["--resume", "abc", "go"]);
+        let plugin = Path::new(&given[3]);
+        assert!(plugin.join(".claude-plugin/plugin.json").is_file());
+
+        // It cannot be written: the agent starts all the same, without.
+        let taken = ledger.path().join("file");
+        std::fs::write(&taken, "").unwrap();
+        assert_eq!(args("claude", &taken)[2..], ["--resume", "abc", "go"]);
+
+        // Not a test's plain program.
+        std::fs::remove_dir_all(&agents).unwrap();
+        assert!(!args("sleep", &agents).contains(&"--plugin-dir".into()));
+        assert!(!agents.exists());
     }
 
     #[test]

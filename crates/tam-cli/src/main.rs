@@ -42,6 +42,7 @@ mod msg;
 mod peers;
 mod repos;
 mod shell;
+mod skill;
 mod snooze;
 mod task;
 mod tui;
@@ -521,6 +522,8 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", path.display());
             }
         }
+
+        Commands::Skill { command } => skill::run(command)?,
 
         Commands::Init { agent } => {
             config::remove_legacy_hooks(&agent)?;

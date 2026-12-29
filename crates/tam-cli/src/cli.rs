@@ -13,6 +13,22 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+pub enum SkillCommand {
+    /// Install the skill for the sessions tam does not start, or update it
+    ///
+    /// In Claude Code's directory ($CLAUDE_CONFIG_DIR, else ~/.claude), as a
+    /// plugin among its skills: skills/tam. Run it again after an upgrade of
+    /// tam. A skill you made there, or changed, is left alone, unless
+    /// --replace.
+    Install {
+        /// Put tam's in place of a skill made or changed by hand, which is
+        /// kept next to Claude Code's skills
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum AskCommand {
     /// List the questions agents wait on, the oldest first
     List {
@@ -253,6 +269,14 @@ pub enum Commands {
         /// Finder command (overrides config finder, e.g. fzf, "dmenu -l 20")
         #[arg(short = 'F', long)]
         finder: Option<String>,
+    },
+
+    /// The Claude Code skill that delegates work to agents with tam
+    ///
+    /// The Claude agents tam starts have it already.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
     },
 
     /// Remove the agent hooks older versions of tam installed globally

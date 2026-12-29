@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity, Phases};
 
 use super::app::{App, Mode, Purpose};
+use super::moves::Move;
 use super::Action;
 
 /// A redraw that took this long is logged (`tui.slow`).
@@ -295,6 +296,10 @@ pub fn mode_name(app: &App) -> &'static str {
         Mode::SpawnEnterPath(..) => "enter_path",
         Mode::PickSession(_) => "pick_session",
         Mode::Snooze(_) => "snooze",
+        Mode::Move(dialog) => match dialog.what {
+            Move::Merge { .. } => "merge",
+            Move::Split { .. } => "split",
+        },
         Mode::ConfirmDropTask { .. } => "confirm_drop",
         Mode::ConfirmForceDrop { .. } => "confirm_force_drop",
         Mode::Notice { .. } => "notice",
@@ -324,6 +329,8 @@ fn typed_into_prompt(mode: &str, key: &KeyEvent) -> bool {
             | "enter_path"
             | "pick_session"
             | "snooze"
+            | "merge"
+            | "split"
             | "chat_name"
             | "shell_name"
             | "answer"
@@ -419,6 +426,13 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
             ("snooze", json!({ "target": target, "until": until }))
         }
         Action::Wake { target, .. } => ("wake", json!({ "target": target })),
+        Action::Move { what, name } => match what {
+            Move::Merge { into, from } => (
+                "merge",
+                json!({ "target": into, "from": from, "name": name }),
+            ),
+            Move::Split { member, .. } => ("split", json!({ "target": member, "name": name })),
+        },
         Action::RenameShell { id, name, .. } => {
             ("rename_shell", json!({ "target": id, "name": name }))
         }

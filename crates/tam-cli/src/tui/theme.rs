@@ -27,6 +27,8 @@ pub struct Theme {
     pub popup_bg: Color,
     /// The selected row.
     pub selection: Style,
+    /// The row of a task marked with `space`.
+    pub marked: Style,
     pub ok: Color,
     pub warn: Color,
     pub bad: Color,
@@ -56,6 +58,7 @@ pub static DARK: Theme = Theme {
     bar_bg: rgb(0x1f2335),
     popup_bg: rgb(0x1f2335),
     selection: Style::new().bg(rgb(0x2e3c64)).add_modifier(Modifier::BOLD),
+    marked: Style::new().bg(rgb(0x24424a)),
     ok: rgb(0x9ece6a),
     warn: rgb(0xe0af68),
     bad: rgb(0xf7768e),
@@ -76,6 +79,7 @@ pub static UNICORN: Theme = Theme {
     bar_bg: rgb(0x2f2b45),
     popup_bg: rgb(0x282a36),
     selection: Style::new().bg(rgb(0x4a3f73)).add_modifier(Modifier::BOLD),
+    marked: Style::new().bg(rgb(0x5a3350)),
     ok: rgb(0x50fa7b),
     warn: rgb(0xf1fa8c),
     bad: rgb(0xff5555),
@@ -95,6 +99,7 @@ pub static ANSI: Theme = Theme {
     bar_bg: Color::Reset,
     popup_bg: Color::Reset,
     selection: Style::new().add_modifier(Modifier::REVERSED),
+    marked: Style::new().fg(Color::Cyan),
     ok: Color::Green,
     warn: Color::Yellow,
     bad: Color::Red,

@@ -1009,7 +1009,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x` and `z` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x`, `z`, `space`, `M` and `S` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it but the agents' hooks and
   inbox, run before it), the key runs the
@@ -1101,7 +1101,7 @@ adopt). `tam-cli` depends on all three.
   `warn`'s), never typing's `accent`, nor `warn` where the palette has
   another. Tests draw in another theme on their own thread only
   (`theme::in_theme`: tests run side by side). Backgrounds only on the
-  header and footer bars, the selected row, chips and dialogs: never
+  header and footer bars, the selected row, marked ones, chips and dialogs: never
   behind the agent's screen (`peek.rs` keeps the agent's colours). Dialogs draw over a dimmed dashboard
   (`ui::render`, not the footer: it has their keys). A working agent's mark
   is a spinner (`App::spin`, `None` in tests; the loop ticks every 120 ms
@@ -1459,6 +1459,24 @@ adopt). `tam-cli` depends on all three.
   selection goes to the entry now in its place (`take_snoozed`), not along
   with it. `App::reveal` unfolds them for an entry that must show (a shell
   opened there, the one selected when the filter is emptied).
+- **Merge and split in the dashboard (#122)** — `tui/moves.rs`. `space` marks
+  the selected task (`App::marked`: names, in marking order; `mark`), or says
+  marks are for tasks; `esc` in the list (so the leave key too) takes them all
+  off, `remove_task` and `set_tasks` those of tasks gone. A marked row has `✓`
+  before its name and the theme's `marked` style (`table::render`: the task's
+  own row only). `M` (`ask_merge`: the marked ones but the selected task, into
+  it) and `S` (`ask_split`: `App::focused_member`) open `Mode::Move`
+  (`MoveDialog { what: Move::Merge | Split, name, refused }`), the name
+  prefilled with the task's the key was pressed on (the owner's choice: a split
+  has to change it), or say in the status line why not: nothing marked, an
+  only member, a task in `App::setting_up`. `enter` refuses an empty name or
+  another task's there (`handle_key`), else `Action::Move` (`run`); what the
+  daemon refuses is said in the dialog too, which stays open. Done, the marks
+  go (a merge) and the task it made is selected: `App::await_task` waits for
+  the list to have it with those members (`take_arrived`, at each task event;
+  no longer once the user moves the selection),
+  since the reply may come before the events, while a task merged away still
+  has the name. In the log: `merge`, `split`, as actions and modes.
 - **Shells (#81, tracking #80)** — the user's `$SHELL` on a PTY the daemon
   owns, in a task member's worktree, a repository's main checkout or any
   directory (`tam-daemon/src/shell.rs`, handlers at the end of
@@ -1760,12 +1778,15 @@ cargo test
   from the current directory, exit statuses, refusals, SIGINT and SIGHUP while
   git runs). The pager on a
   terminal: by hand.
-- Merge under a name (#122): `ledger.rs`
+- Merge under a name, merge and split in the dashboard (#122): `ledger.rs`
   (the name across compaction, one taken, one of the tasks merged),
   `brief.rs` (what goes to `from-<task>`, what a drop keeps, a brief written by
   hand first), the daemon's `merge_name.rs` (`World`: the reply, the
   events in order, the snooze, agent, session, brief and shells that follow,
-  the note, a restart), the CLI's `merge_split.rs`.
+  the note, a restart), the CLI's `merge_split.rs`; `tui/moves.rs` (marks, both
+  dialogs, their refusals, the selection before and after the events, a member
+  typed into followed through a merge or a split, keys taken), `ui.rs` (a marked row, its hints, the dialogs, every mode). The
+  dashboard against a live daemon: by hand in the sandbox.
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,

@@ -126,6 +126,8 @@ The merged task has the name of INTO, or the one `--name` gives: a new one, or t
 
 The merged task keeps INTO's [brief](collaboration.md#brief) and directory. The directory of each task merged into it is moved in its scratch directory, as `scratch/from-<task>/`: the `brief.md` its members wrote, their notes, and in `reference.txt` the brief you had given it, if it had one. A directory nothing was written in is removed. Under another name, the task's directory moves with it, and the agents are told the new path. A Claude agent that runs then has to ask before it reads or writes there, until its next start: Claude Code takes the directories an agent may use when it starts.
 
+In the [dashboard](dashboard.md#merging-and-splitting), mark tasks with `space`, then `M` on the one they join; `S` splits off the member the pane shows.
+
 ## Snoozing
 
 `tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task or a [chat](chats.md) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:

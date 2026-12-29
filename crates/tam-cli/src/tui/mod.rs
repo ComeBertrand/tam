@@ -24,7 +24,10 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen,
+    LeaveAlternateScreen,
+};
 use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -393,6 +396,25 @@ impl InputReader {
     }
 }
 
+/// Draw a frame, shown by the terminal once it is whole (a synchronized
+/// update, `?2026`; a terminal without it ignores the markers). A frame
+/// leaves in several writes, the cursor moving through every cell that
+/// changed: while one types it is shown, and a terminal drawing between two
+/// writes would have it on the pane's border, or anywhere else.
+fn draw_frame<W: std::io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    app: &mut App,
+) -> std::io::Result<()> {
+    crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let drawn = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
+    // Also when it failed: the terminal would show nothing until it gives up.
+    let ended = terminal
+        .backend_mut()
+        .execute(EndSynchronizedUpdate)
+        .map(|_| ());
+    drawn.and(ended)
+}
+
 /// What the event loop does after an input's action.
 enum Flow {
     Next,
@@ -473,7 +495,7 @@ async fn run_loop(
                 let _ = tx.send((id, branch::observe(&dir)));
             });
         }
-        terminal.draw(|frame| ui::render(frame, app))?;
+        draw_frame(terminal, app)?;
         phases.mark("draw");
         rec.frame(&phases);
         // The editor takes the pane's size (its screen follows).
@@ -6921,6 +6943,38 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui::render(f, app)).unwrap();
+    }
+
+    #[test]
+    fn a_frame_is_one_synchronized_update() {
+        let mut app = App::new();
+        // A prompt: its cursor is shown, as the agent's is while typing.
+        app.filter_active = true;
+        let mut out = Vec::new();
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(&mut out),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        draw_frame(&mut terminal, &mut app).unwrap();
+        app.filter.handle(press('x'));
+        draw_frame(&mut terminal, &mut app).unwrap();
+        drop(terminal);
+
+        let out = String::from_utf8(out).unwrap();
+        let frames: Vec<&str> = out.split_inclusive("\x1b[?2026l").collect();
+        assert_eq!(frames.len(), 2, "{out:?}");
+        for frame in frames {
+            // Nothing out of it: neither the cells nor the cursor, shown
+            // then put in its place.
+            assert!(frame.starts_with("\x1b[?2026h"), "{frame:?}");
+            assert!(frame.ends_with("\x1b[?2026l"), "{frame:?}");
+            assert_eq!(frame.matches("\x1b[?2026h").count(), 1, "{frame:?}");
+            assert!(frame.contains("\x1b[?25h"), "{frame:?}");
+        }
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {

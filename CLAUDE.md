@@ -761,7 +761,11 @@ adopt). `tam-cli` depends on all three.
   when the current one can no longer be resumed. Keys the dashboard had
   (`n`, `r`, `R`, `T`) say what replaced them (`former_key`), unless a
   custom command took them.
-  The dashboard redraws every second (times in state).
+  The dashboard redraws every second (times in state). A frame is a
+  synchronized update (`draw_frame`, `?2026`): ratatui writes it in pieces
+  of 1 KB at most (stdout's buffer), the cursor, shown while typing, moving
+  through every changed cell; a terminal drawing in between would show it
+  there, on the rainbow border mostly.
 - **Reading the pane in nvim (#98)** — `[tui] scroll_mode` (`config::
   ScrollMode`, `App::scroll_mode`; `standard` by default, `nvim`,
   `nvim-plain`, another value refuses the config): with either nvim

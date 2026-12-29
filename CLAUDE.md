@@ -561,6 +561,36 @@ adopt). `tam-cli` depends on all three.
   (`Ledger::withdraw_message`: `MessageWithdrawn`, the message leaves the folded
   state) by a newer one (`replaced_by`), by `Seen`, or once its question is over
   (`question_over`); not one handed to an inbox hook.
+- **Turns (#114)** — `tam diff NAME --turn [N]` (`tam-cli/src/diff.rs`): what
+  an agent changed in a turn, as `git diff` from the snapshot of its worktree
+  at the prompt that started it to the next turn's that has one, else to one
+  taken now in a temporary directory. `tam_worktree::snapshot`: `take` runs
+  `git add --all` on a copy of the index (its mtime kept: git's racy check)
+  then `write-tree`, a line standing for a new file over 5 MB, within `Limits`
+  (each git killed once the time is up). Nothing is written in the repository:
+  the objects it lacks go to the snapshot's own directory
+  (`GIT_OBJECT_DIRECTORY`, the repository's as alternates), so there is no ref,
+  nothing for `push --mirror`, drop or gc to see. Known limit: what a snapshot
+  borrows is git's to prune (a file staged, then changed again, after two
+  weeks). The store is `tam-daemon/src/turns.rs` (`Turns`): `turns/<member
+  id>/<number>/` next to the ledger (`turn.json`, `objects/`; 0700), taken in
+  `.taking-*` then renamed under the state lock; `[turns] keep` read at each
+  prompt (10; `0`/`false`, or a config that cannot be read: none;
+  `Daemon::keep_turns` in tests). `daemon/turns.rs`: a turn starts at a
+  `UserPromptSubmit` somebody gave (`by_user` is `Some`: not its own work
+  coming back) a member's agent (a chat shares its checkout) that is at its
+  prompt (`Agent::is_at_prompt`, asked before the hook changes it: what comes
+  as it works is of the turn that runs, as is a prompt typed within 10 s of an
+  Esc, which fires no hook). Numbered under the lock in `handle_inbox_hook`,
+  taken off it, in the agent's environment (`HookEvent.env`, sent with a prompt
+  by `tam hook-notify`: `repos::git_env`, as `CreateMembers`), the hook's reply
+  waiting for it (`turns::HOLD`, 1 s at most) so that the agent changes nothing
+  before; a later one says so in its `note`, one that failed is kept with why
+  (`--turn` never shows an older turn as the last). `ListTurns` lists them. A
+  drop removes its members' (`Turns::forget`), the daemon's start those of
+  members gone (`Turns::sweep`); merge and split change nothing. While git and
+  its pager run, Ctrl-C and SIGHUP are theirs (`activity::leave_interrupts`):
+  `tam diff` then removes its copy.
 - **Testing hooks by hand** — run the dev daemon with temp `XDG_RUNTIME_DIR`
   (short path: Unix socket limit), `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and
   `TAM_AGENT_ID`/`TAM_SOCKET` unset. From inside a Claude session also unset the
@@ -1644,6 +1674,16 @@ cargo test
   whom; `ps`), `mod.rs` (`result_shown` and what starts its time again, the
   place kept in either order), `ui.rs` (its row, the count, two members). That
   the terminal's focus counts: by hand.
+- Turns: `snapshot.rs` (real repositories: what a tree has and has not, an
+  edit within the second of the index, conflicts, links, large files, the
+  limits, the repository's files compared before and after), the daemon's
+  `turns.rs` (the config, the last ones kept, one late or without a snapshot,
+  what a daemon left) and `tests/turns.rs` (which prompts start one, what each
+  compares with, a `drop -b` still refused, a drop, a merge, a restart), the
+  CLI's `tests/diff.rs` (the patch, a filter only on the agent's `PATH`, paths
+  from the current directory, exit statuses, refusals, SIGINT and SIGHUP while
+  git runs). The pager on a
+  terminal: by hand.
 - Snoozes: `ledger.rs` (folding, compaction, merge, split, join, a chat's
   autoclean clock), `daemon/snooze.rs` (`newly_needs`), the daemon's
   `snooze.rs` (what ends one and what does not, no notification meanwhile,

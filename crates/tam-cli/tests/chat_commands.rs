@@ -55,6 +55,7 @@ async fn hook(stream: &mut UnixStream, id: &str, event: &str, extra: Value) {
             agent_id: id.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         },
     )
     .await;

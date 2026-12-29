@@ -7,6 +7,7 @@
 //! What a command line says is chosen here, command by command: names,
 //! targets and flags; of a prompt, a message or a brief, the length only.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -26,6 +27,23 @@ struct Running {
     cmd: &'static str,
     fields: Map<String, Value>,
     started: Instant,
+}
+
+/// Whether the terminal's signals are left to the program this process runs.
+static LEFT: AtomicBool = AtomicBool::new(false);
+
+/// From now on, Ctrl-C and the terminal's end are for the program this
+/// process runs and waits for (git and its pager, which get them too): this
+/// one goes on until that one ends, then cleans up.
+pub fn leave_interrupts() {
+    use tokio::signal::unix::{signal, SignalKind};
+    LEFT.store(true, Ordering::Relaxed);
+    // A signal tokio was once asked to listen to no longer ends the process,
+    // even with the listener dropped. `on_signals` asks too, but only when a
+    // log is written.
+    for kind in [SignalKind::interrupt(), SignalKind::hangup()] {
+        let _ = signal(kind);
+    }
 }
 
 /// This process's log.
@@ -61,7 +79,8 @@ pub fn start(command: Option<&Commands>) {
 
 /// A command interrupted (Ctrl-C, its terminal closed, killed) still
 /// writes its line, with the signal, and exits as a shell says it was
-/// (128 + the signal). SIGKILL leaves no line.
+/// (128 + the signal). After [`leave_interrupts`], Ctrl-C and a closed
+/// terminal end nothing. SIGKILL leaves no line.
 fn on_signals() {
     use tokio::signal::unix::{signal, SignalKind};
     for (kind, number, name) in [
@@ -73,7 +92,10 @@ fn on_signals() {
             continue;
         };
         tokio::spawn(async move {
-            if signals.recv().await.is_some() {
+            while signals.recv().await.is_some() {
+                if name != "SIGTERM" && LEFT.load(Ordering::Relaxed) {
+                    continue;
+                }
                 finish(128 + number, None, Some(name));
                 std::process::exit(128 + number);
             }
@@ -262,6 +284,14 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
             }),
         ),
         Commands::Result { name, json } => ("result", json!({ "target": name, "json": json })),
+        Commands::Diff {
+            name,
+            turn,
+            git_args,
+        } => (
+            "diff",
+            json!({ "target": name, "turn": turn.flatten(), "git_args": git_args.len() }),
+        ),
         Commands::Brief {
             name,
             set,

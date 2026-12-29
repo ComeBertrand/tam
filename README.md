@@ -227,6 +227,7 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam chat [REPO]` | Start a chat on a repository's main checkout |
 | `tam shell [NAME]` | Open a shell in a task's worktree |
 | `tam wait NAME` / `tam result NAME` | Wait until agents stop working / print their last response |
+| `tam diff NAME --turn` | Show what an agent changed in its last turn |
 | `tam adopt`, `tam repair` | Make a worktree created by hand a task / recreate a deleted one |
 | `tam approve` | Approve the commands a repository's `.tam.toml` runs in new worktrees |
 | `tam merge`, `tam split` | Move members between tasks |
@@ -238,7 +239,7 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 
 | Guide | |
 |---|---|
-| [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging and splitting tasks |
+| [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging, splitting and snoozing tasks, what an agent changed in a turn |
 | [Dashboard](docs/dashboard.md) | Every key, the pane, scrolling or reading in nvim, the mouse |
 | [Chats](docs/chats.md) | Agent sessions on a repository's main checkout |
 | [Shells](docs/shells.md) | Shells the daemon keeps running |

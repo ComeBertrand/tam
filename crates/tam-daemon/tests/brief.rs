@@ -228,6 +228,7 @@ async fn a_task_brief_from_creation_to_drop() {
             "session_id": "sess-1",
             "source": "startup",
         })),
+        env: Default::default(),
     };
     let note = match send(&mut stream, &start).await {
         Response::HookContext { context } => context,

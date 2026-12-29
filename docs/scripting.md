@@ -8,6 +8,7 @@ tam run NAME -p TEXT -d --json Start the agent on a prompt, print a receipt
 tam wait NAME                  Wait until the task's agents stop working; print their states
 tam wait NAME -u ready -t 30m  ... until they wait for input, for at most 30 minutes
 tam result NAME                Print the last response of the task's agents
+tam diff NAME --turn -- --stat What an agent changed in its last turn, by git diff
 tam ps --json                  Every task, chat and shell, as JSON
 tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
@@ -25,14 +26,16 @@ An agent need not wait for what it started: tam tells it [what came of it](colla
 
 Claude Code and pi both ask whether to trust a folder they do not know yet, and neither reports a turn until it is answered: a detached agent in a new worktree waits there (`tam wait` sees `ready` after 10s for Claude, `question` at once for pi, and `tam result` has nothing). Attach once to answer it.
 
+`tam diff NAME --turn` prints [what an agent changed in its last turn](tasks.md#what-a-turn-changed) as `git diff` does, with the options given after `--`: `--numstat`, `--name-status` or `-z` for a program, `--exit-code` to have it exit 1 when there are changes. Only that goes to stdout. The turn, what it is compared with and any warning go to stderr.
+
 ## Exit statuses
 
 | Exit status | Meaning | `error.kind` |
 |---|---|---|
 | 0 | Done | |
-| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge, split or snooze refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed | `failed`, `unreachable`, `no_result` |
+| 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge, split or snooze refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed; `tam diff` has no snapshot of the turn (from `git diff` on, its exit status is git's) | `failed`, `unreachable`, `no_result` |
 | 2 | Invalid arguments (reported as text by the argument parser) | |
-| 3 | No such task, member, chat or open shell; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
+| 3 | No such task, member, chat, open shell or turn; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
 | 4 | `tam wait` timed out | `timeout` |
 | 5 | The daemon cannot be reached, or broke off | `daemon` |
 

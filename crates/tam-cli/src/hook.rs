@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::client::Client;
+use crate::repos;
 
 /// Payload fields not forwarded: bulky and unused by the daemon (a tool's
 /// full output can be megabytes).
@@ -49,11 +50,16 @@ pub async fn notify(agent: Option<String>, socket: Option<PathBuf>, legacy_event
     // Only the daemon that spawned the agent: never start one.
     let socket = socket.unwrap_or_else(tam_proto::default_socket_path);
     if let Ok(Some(mut client)) = Client::try_connect_at(&socket).await {
+        let env = match event.as_str() {
+            "UserPromptSubmit" => repos::git_env(),
+            _ => Default::default(),
+        };
         let reply = client
             .send(tam_proto::Request::HookEvent {
                 agent_id: agent_id.clone(),
                 event: event.clone(),
                 payload: Some(payload.clone()),
+                env,
             })
             .await;
         // Nothing else goes to stdout: Claude reads it (as context for some

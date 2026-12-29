@@ -125,6 +125,7 @@ fn hook_event(agent: &str, event: &str, extra: Value) -> Request {
         agent_id: agent.into(),
         event: event.into(),
         payload: Some(payload),
+        env: Default::default(),
     }
 }
 

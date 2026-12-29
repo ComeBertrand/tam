@@ -460,6 +460,7 @@ pub fn describe(request: &Request) -> Described {
             agent_id,
             event,
             payload,
+            env: _,
         } => (
             "hook_event",
             true,
@@ -586,6 +587,7 @@ pub fn describe(request: &Request) -> Described {
                 "from": from,
             }),
         ),
+        Request::ListTurns { member } => ("list_turns", true, json!({ "member": member })),
         Request::GetBrief { task } => ("get_brief", true, json!({ "task": task })),
         Request::SetBrief { task, brief } => (
             "set_brief",
@@ -727,6 +729,7 @@ pub fn reply(response: &Response) -> (&'static str, Option<String>) {
         Response::Messages { .. } => "messages",
         Response::HookContext { .. } => "hook_context",
         Response::Outcomes { .. } => "outcomes",
+        Response::Turns { .. } => "turns",
         Response::Brief { .. } => "brief",
         Response::Moved { .. } => "moved",
         Response::HookOutput { .. } => "hook_output",
@@ -966,6 +969,7 @@ mod tests {
                 agent_id: "m-1".into(),
                 event: "PreToolUse".into(),
                 payload: Some(json!({ "tool_name": "Bash", "tool_input": secret })),
+                env: BTreeMap::from([("SECRET_VAR".into(), secret.into())]),
             },
             Request::Answer {
                 agent: "m-1".into(),
@@ -995,6 +999,7 @@ mod tests {
             agent_id: "m-1".into(),
             event: "PreToolUse".into(),
             payload: Some(json!({ "tool_name": "Bash" })),
+            env: BTreeMap::new(),
         });
         assert_eq!(hook.fields["tool"], "Bash");
         assert!(hook.quiet);

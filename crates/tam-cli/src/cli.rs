@@ -365,6 +365,31 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Show what an agent changed in a turn
+    ///
+    /// As a patch, from git diff: the files of its worktree at the prompt
+    /// that started the turn against those at the next prompt, or now for
+    /// the last turn. New files are in it, ignored ones are not, nor are
+    /// the changes that were there before. Messages it got as it worked,
+    /// and what its background work gave it to do afterwards, belong to
+    /// the same turn. tam keeps the last 10 turns of a task's agent ([turns]
+    /// keep in the config), outside the repository. Exit status: git
+    /// diff's; 1 no snapshot of that turn, 3 no such task or turn, 5 daemon
+    /// unreachable.
+    Diff {
+        /// Task name, TASK/MEMBER or member id (default: the task whose
+        /// worktree is the current directory)
+        name: Option<String>,
+
+        /// The last turn, or turn N
+        #[arg(long, value_name = "N", required = true, value_parser = turn_number)]
+        turn: Option<Option<u32>>,
+
+        /// For git diff: options (--stat) and paths, after --
+        #[arg(last = true, value_name = "GIT_ARGS")]
+        git_args: Vec<std::ffi::OsString>,
+    },
+
     /// Show or change a task's brief: what its members work from
     ///
     /// The brief is a reference you give (a URL, a ticket id, a path: tam
@@ -592,6 +617,11 @@ pub enum Until {
     Question,
     Error,
     Exit,
+}
+
+fn turn_number(s: &str) -> Result<u32, String> {
+    s.parse()
+        .map_err(|_| "it takes a turn's number (a task's name goes before it)".into())
 }
 
 /// A duration: whole seconds (`90`), or a number followed by `s`, `m` or `h`.

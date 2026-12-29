@@ -30,11 +30,13 @@ use crate::pty::{write_pty, CatchUp, Pty};
 use crate::scope;
 use crate::sessions;
 use crate::shell::{self, Place, Shell};
+use crate::turns::{Started, Turns, HOLD};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
 mod reports;
 mod seen;
 mod snooze;
+mod turns;
 
 use reports::{Gone, Reports};
 
@@ -47,6 +49,8 @@ pub struct Daemon {
     autoclean_every: Duration,
     background_hold: Duration,
     report_after: Duration,
+    keep_turns: Option<u32>,
+    hold_turns: Duration,
     idle_timeout: Duration,
     /// Where the activity log goes; `None`: next to the ledger, as the
     /// config says (see [`activity`]).
@@ -87,6 +91,8 @@ struct DaemonState {
     inbox: Inbox,
     /// What the agents that started members are to be told of them.
     reports: Reports,
+    /// The members' turns kept for `tam diff --turn`.
+    turns: Turns,
     /// What changed in a member's task since its agent last heard (merge,
     /// split), by member id: told at its next prompt or tool call.
     peer_changes: HashMap<String, Vec<String>>,
@@ -134,6 +140,8 @@ impl Daemon {
             autoclean_every: autoclean::INTERVAL,
             background_hold: background::HOLD,
             report_after: reports::SETTLE,
+            keep_turns: None,
+            hold_turns: HOLD,
             idle_timeout: IDLE_TIMEOUT,
             activity: None,
             conn_stats_after: CONN_STATS_AFTER,
@@ -172,6 +180,20 @@ impl Daemon {
     /// instead of [`reports::SETTLE`].
     pub fn report_after(mut self, after: Duration) -> Self {
         self.report_after = after;
+        self
+    }
+
+    /// Keep the last `keep` turns of each member, whatever `[turns] keep`
+    /// says.
+    pub fn keep_turns(mut self, keep: u32) -> Self {
+        self.keep_turns = Some(keep);
+        self
+    }
+
+    /// Have an agent wait `hold` for the snapshot of its worktree at the
+    /// start of a turn, instead of [`crate::turns::HOLD`].
+    pub fn hold_turns(mut self, hold: Duration) -> Self {
+        self.hold_turns = hold;
         self
     }
 
@@ -256,6 +278,9 @@ impl Daemon {
             "malformed": report.malformed.len(),
         });
 
+        let turns = Turns::new(&self.ledger_path, self.keep_turns, self.hold_turns);
+        turns.sweep(|id| ledger.member(id).is_some());
+
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let state = Arc::new(Mutex::new(DaemonState {
             agents: HashMap::new(),
@@ -275,6 +300,7 @@ impl Daemon {
             background_hold: self.background_hold,
             inbox: Inbox::default(),
             reports: Reports::new(self.report_after),
+            turns,
             peer_changes: HashMap::new(),
             asks: answer::Asks::default(),
             activity: activity.clone(),
@@ -1277,10 +1303,17 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             agent_id,
             event,
             payload,
+            env,
         } => {
-            handle_inbox_hook(state, &agent_id, &event, payload.as_ref()).await;
+            let turn = handle_inbox_hook(state, &agent_id, &event, payload.as_ref()).await;
+            let snapshot = turn.map(|turn| (turn.hold, turns::take(state, turn, env)));
             handle_answer_hook(state, &agent_id, &event, payload.as_ref()).await;
-            handle_hook_event(state, &agent_id, &event, payload.as_ref()).await
+            let response = handle_hook_event(state, &agent_id, &event, payload.as_ref()).await;
+            if let Some((hold, snapshot)) = snapshot {
+                // Past `hold`, the snapshot goes on beside the agent.
+                let _ = tokio::time::timeout(hold, snapshot).await;
+            }
+            response
         }
         Request::Shutdown => handle_shutdown(state).await,
         Request::CreateTask { name, members } => handle_create_task(state, &name, &members).await,
@@ -1459,6 +1492,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             };
             handle_create_members(state, new, env).await
         }
+        Request::ListTurns { member } => turns::handle_list(state, &member).await,
         Request::GetBrief { task } => handle_get_brief(state, &task).await,
         Request::SetBrief { task, brief } => handle_set_brief(state, &task, brief).await,
         Request::MergeTasks { into, from } => handle_merge_tasks(state, &into, &from).await,
@@ -2104,6 +2138,9 @@ async fn handle_drop_task(state: &Arc<Mutex<DaemonState>>, name: &str, how: &Dro
     }
     info!(task = %name, "task dropped");
     state.broadcast(Event::TaskDropped { name: name.into() });
+    let turns = state.turns.forget(&members);
+    drop(state);
+    turns::remove(turns).await;
     Response::Dropped {
         warnings: removal.warnings,
     }
@@ -2289,6 +2326,9 @@ async fn handle_drop_member(
     }
     info!(task = %task.name, member = %member.id, "member dropped");
     state.broadcast(Event::TaskUpdated { task: info });
+    let turns = state.turns.forget(dropped);
+    drop(state);
+    turns::remove(turns).await;
     Response::Dropped {
         warnings: removal.warnings,
     }
@@ -3132,20 +3172,20 @@ fn reply_response(outcome: ReplyOutcome) -> Response {
 /// What the hooks of a member's (or chat's) agent tell about its messages:
 /// the prompt that shows them to the model (delivered), a prompt the user
 /// typed (its agent-to-agent exchanges start over; a chat's last turn), the
-/// end of a turn (the reply to the messages it got).
+/// end of a turn (the reply to the messages it got). Returns the turn a
+/// prompt starts, for `tam diff --turn`.
 async fn handle_inbox_hook(
     state: &Arc<Mutex<DaemonState>>,
     agent_id: &str,
     event: &str,
     payload: Option<&serde_json::Value>,
-) {
+) -> Option<Started> {
     let mut state = state.lock().await;
-    let Some((member, pi)) = state.agents.get(agent_id).and_then(|agent| {
+    let (member, pi) = state.agents.get(agent_id).and_then(|agent| {
         let member = agent.owner()?.to_string();
         Some((member, agent.provider_name() == "pi"))
-    }) else {
-        return;
-    };
+    })?;
+    let mut turn = None;
     let field = |key: &str| {
         payload
             .and_then(|p| p.get(key))
@@ -3169,6 +3209,9 @@ async fn handle_inbox_hook(
                 let origin = inbox::prompt_origin(prompt, agent.scheduled_prompts());
                 (origin == PromptOrigin::User).then(|| !agent.awaits_given_prompt())
             });
+            if by_user.is_some() {
+                turn = state.turn_started(&member);
+            }
             state.agent_prompted(&member, by_user);
             if !ids.is_empty() {
                 state.inbox.land(&member, &ids);
@@ -3225,6 +3268,7 @@ async fn handle_inbox_hook(
         }
         _ => {}
     }
+    turn
 }
 
 /// An agent's inbox hook waits for its messages: hold the connection until

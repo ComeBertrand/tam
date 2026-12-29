@@ -482,6 +482,9 @@ fn pi_under_tam() {
         &id,
         "TOOL:until [ -f go1 ]; do sleep 0.1; done; echo released",
     );
+    // Not `working` alone: pi starts its run once the turn's snapshot is
+    // taken, and takes a message that came before along with the prompt.
+    env.until_shown(&id, "$ until [ -f go1 ]");
     env.until_state(&id, "working", |a| a.state == AgentState::Working);
     env.ok(&["msg", &id, "hello while busy"]);
     env.until_shown(&id, "Steering:");
@@ -500,6 +503,7 @@ fn pi_under_tam() {
 
     // An interrupted turn: ready, with no response.
     env.prompt(&id, "TOOL:sleep 30");
+    env.until_shown(&id, "$ sleep 30");
     env.until_state(&id, "working", |a| a.state == AgentState::Working);
     env.keys(&id, "\x1b");
     let agent = env.settled(&id);

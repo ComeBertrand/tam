@@ -4,7 +4,7 @@ New to tam? Start with the [README](../README.md): install, quick start and conc
 
 | Guide | |
 |---|---|
-| [Tasks](tasks.md) | Status, every task command, creating, dropping, adopting, repairing, merging and splitting tasks, the daemon |
+| [Tasks](tasks.md) | Status, every task command, creating, dropping, adopting, repairing, merging, splitting and snoozing tasks, what an agent changed in a turn, the daemon |
 | [Dashboard](dashboard.md) | The list, every key, the pane, scrolling or reading in nvim, chats and shells, the filter, the mouse |
 | [Chats](chats.md) | Agent sessions (Claude Code or pi) on a repository's main checkout: commands, names, sessions, autoclean |
 | [Shells](shells.md) | Shells the daemon keeps running in a worktree or a main checkout |

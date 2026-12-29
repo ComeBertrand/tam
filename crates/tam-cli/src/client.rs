@@ -9,7 +9,7 @@ use std::path::Path;
 use tam_proto::{
     AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request, Response,
     RunInfo, ScreenInfo, SeenResponse, ServerMessage, SessionChoice, SessionInfo, ShellInfo,
-    ShellPlace, Snooze, TaskInfo, WorktreeReport,
+    ShellPlace, Snooze, TaskInfo, Turn, WorktreeReport,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
@@ -653,6 +653,16 @@ impl Client {
             Some(SeenResponse { id, at })
         };
         self.seen(outcomes.iter().filter_map(seen).collect()).await;
+    }
+
+    /// The turns kept of the member `id`, oldest first, and why no other is
+    /// kept from now on (`None`: they are).
+    pub async fn list_turns(&mut self, id: &str) -> Result<(Vec<Turn>, Option<String>)> {
+        let member = id.to_string();
+        match self.send(Request::ListTurns { member }).await? {
+            Response::Turns { turns, off } => Ok((turns, off)),
+            other => Err(unexpected("ListTurns", other)),
+        }
     }
 
     /// Say that these responses were shown, in full. They were, whatever

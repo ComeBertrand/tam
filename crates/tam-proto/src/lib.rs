@@ -694,6 +694,25 @@ pub struct SeenResponse {
     pub at: Option<u64>,
 }
 
+/// A turn of a task member's agent, for `tam diff --turn`: its worktree as it
+/// was at the prompt that started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// From 1: they go on from one agent of the member to the next.
+    pub number: u32,
+    /// When its prompt came (Unix seconds).
+    pub at: u64,
+    /// The git tree the worktree was then; `None`: no snapshot (see `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    /// The directory that has what the repository lacks of that tree
+    /// (`tam_worktree::snapshot`).
+    pub store: PathBuf,
+    /// Why there is no tree, or what the turn's diff may lack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Client -> Daemon request.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -760,6 +779,11 @@ pub enum Request {
         /// as tool output stripped by `tam hook-notify`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<serde_json::Value>,
+        /// With a prompt, the hook's environment, which is the agent's: git
+        /// runs with it for the snapshot of its worktree, as with that of
+        /// `CreateMembers`. Empty: with the daemon's.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     Shutdown,
     /// Version handshake — sent by client on connect.
@@ -1026,6 +1050,12 @@ pub enum Request {
         /// members (`MemberInfo::by`). `None`: the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+    },
+    /// The turns tam keeps of a task member (`tam diff --turn`), oldest
+    /// first. Replies `Turns`.
+    ListTurns {
+        /// The member's id.
+        member: String,
     },
     /// A task's brief and directory (see `TaskBrief`), which the daemon
     /// creates if missing. Replies `Brief`.
@@ -1476,6 +1506,13 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         timed_out: bool,
     },
+    /// The turns kept of a member (`ListTurns`).
+    Turns {
+        turns: Vec<Turn>,
+        /// Why no other is kept from now on; `None`: they are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        off: Option<String>,
+    },
     /// A task's brief (`GetBrief`, `SetBrief`).
     Brief {
         task: String,
@@ -1804,16 +1841,19 @@ mod tests {
             agent_id: "fix-auth".into(),
             event: "Stop".into(),
             payload: Some(serde_json::json!({"last_assistant_message": "done"})),
+            env: BTreeMap::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains("\"type\":\"hook_event\""));
+        assert!(json.contains("\"type\":\"hook_event\"") && !json.contains("env"));
         let back: Request = serde_json::from_str(&json).unwrap();
         match back {
             Request::HookEvent {
                 agent_id,
                 event,
                 payload,
+                env,
             } => {
+                assert!(env.is_empty());
                 assert_eq!(agent_id, "fix-auth");
                 assert_eq!(event, "Stop");
                 assert_eq!(payload.unwrap()["last_assistant_message"], "done");

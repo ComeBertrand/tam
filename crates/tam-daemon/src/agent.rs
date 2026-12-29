@@ -55,8 +55,8 @@ pub struct Agent {
     prompt_given: bool,
     /// The user saw how its last turn ended (`AgentDetail::seen`).
     seen: bool,
-    /// For the activity log: how long it was in each state, how many hooks
-    /// of each event it ran.
+    /// How long it was in each state, how many hooks of each event it ran
+    /// (for the activity log too).
     states: BTreeMap<String, Duration>,
     hooks: BTreeMap<String, u64>,
 }
@@ -309,6 +309,18 @@ impl Agent {
     /// subagents do.
     pub fn turn_is_over(&self) -> bool {
         self.hook_data.turn_over
+    }
+
+    /// Whether a prompt that comes now starts a turn, none going on. One
+    /// the user interrupted fires no hook: the agent's silence ends it.
+    pub fn is_at_prompt(&self) -> bool {
+        let state = self.current_state();
+        self.turn_is_over()
+            || !self.hooks.contains_key("UserPromptSubmit")
+            || matches!(
+                state,
+                AgentState::Ready | AgentState::Idle | AgentState::Error
+            )
     }
 
     /// Whether the agent came to the end of its turn: it waits on nobody,

@@ -89,6 +89,7 @@ impl Conn {
             agent_id: agent.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         })
         .await;
     }

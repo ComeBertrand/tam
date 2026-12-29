@@ -31,6 +31,7 @@ mod chat;
 mod cli;
 mod client;
 mod config;
+mod diff;
 mod drop_report;
 mod health;
 mod hook;
@@ -595,6 +596,12 @@ async fn run(cli: Cli) -> Result<()> {
         } => script::wait(name, until, timeout, json).await?,
 
         Commands::Result { name, json } => script::result(name, json).await?,
+
+        Commands::Diff {
+            name,
+            turn,
+            git_args,
+        } => diff::diff(name.as_deref(), turn.flatten(), &git_args).await?,
 
         Commands::Brief {
             name,

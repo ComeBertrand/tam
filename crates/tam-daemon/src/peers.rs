@@ -29,7 +29,8 @@ const MAX_LISTED: usize = 8;
 /// What an agent counts on when it hands work to another (`daemon/reports.rs`).
 const REPORTS: &str = "tam tells you how they go in messages that wake you (the last message of \
                        each turn they end, a turn that fails, a question for the user, an agent \
-                       that ends before its work is done): end your turn rather than poll them.";
+                       that ends before its work is done): end your turn rather than poll them. \
+                       tam diff <name> --turn shows what one changed in its last turn.";
 
 /// The note for the agent of member (or chat) `id`, as the ledger is now;
 /// `readable` are the other members' worktrees the agent was given read
@@ -383,7 +384,7 @@ mod tests {
              its own agent, know that you started them. tam tells you how they go in messages \
              that wake you (the last message of each turn they end, a turn that fails, a question \
              for the user, an agent that ends before its work is done): end your turn rather than \
-             poll them."
+             poll them. tam diff <name> --turn shows what one changed in its last turn."
         );
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -391,7 +392,7 @@ mod tests {
         let src = std::path::Path::new("/src/api");
         let id = ledger.create_chat(src, "claude", None, None).unwrap().id;
         let bare = session_note(&ledger, &id, &[]).unwrap();
-        assert!(bare.ends_with("rather than poll them."), "{bare}");
+        assert!(bare.ends_with(REPORTS), "{bare}");
         let mut ids = Vec::new();
         for i in 0..10 {
             let new = tam_proto::NewMember {
@@ -416,7 +417,7 @@ mod tests {
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
         let starter = format!("started by the agent of chat {id}. Each");
         assert!(note.contains(&starter), "{note}");
-        assert!(!note.contains("poll them"), "{note}");
+        assert!(!note.contains(REPORTS), "{note}");
         // One that starts others learns what a chat knows from the start.
         let new = tam_proto::NewMember {
             repo_root: "/src/api".into(),
@@ -426,7 +427,7 @@ mod tests {
         ledger.create_task_by("sub", &[new], Some(&ids[0])).unwrap();
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
         let sub = "worktree /w/api--sub\ntam tells you how they go";
-        assert!(note.contains(sub) && note.ends_with("poll them."), "{note}");
+        assert!(note.contains(sub) && note.ends_with(REPORTS), "{note}");
         ledger.close_chat(&id).unwrap();
         let note = session_note(&ledger, &ids[0], &[]).unwrap();
         assert!(!note.contains("started by"), "{note}");

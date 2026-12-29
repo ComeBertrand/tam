@@ -127,7 +127,8 @@ impl World {
         // Reconciling often: a daemon shut down lets go of the ledger at its
         // next pass.
         let daemon = Daemon::new(self.sock.clone(), self.ledger.clone())
-            .reconcile_every(Duration::from_millis(200));
+            .reconcile_every(Duration::from_millis(200))
+            .hold_turns(PATIENCE);
         let daemon = configure(daemon);
         tokio::spawn(async move {
             let _ = daemon.run().await;
@@ -518,6 +519,7 @@ impl Conn {
             agent_id: agent.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         };
         match self.request(&request).await {
             Response::Ok => None,

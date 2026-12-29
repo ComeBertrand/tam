@@ -46,7 +46,10 @@ impl Env {
             _tmp: tmp,
         };
         env.config(extra);
-        let daemon = Daemon::new(env.sock.clone(), env.root.join("ledger.jsonl"));
+        let daemon = Daemon::new(env.sock.clone(), env.root.join("ledger.jsonl"))
+            // How long a prompt's hook waits for the turn's snapshot: 1 s, the
+            // default, is short on a machine busy with other tests.
+            .hold_turns(Duration::from_secs(60));
         tokio::spawn(async move {
             let _ = daemon.run().await;
         });

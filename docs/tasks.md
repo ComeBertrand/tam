@@ -82,6 +82,10 @@ tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (defau
 tam snooze NAME [WHEN]         Put the task (or a chat) out of the list for a time
 tam wake NAME                  Bring it back
 
+tam diff NAME --turn           Show what the task's agent changed in its last turn
+tam diff NAME --turn N         ... in turn N
+tam diff NAME --turn -- ARGS   ... with these options and paths for git diff (--stat)
+
 NAME is a task name, or TASK/MEMBER for one member of the task.
 ```
 
@@ -121,6 +125,20 @@ The daemon checks every task's worktree against git (`git worktree list`) when i
 It comes back before that when something new needs you: one of its agents asks a question or a permission, fails its turn, or crashes. What an agent waited on already when you snoozed it does not bring it back, nor does a turn that ends: the result is there when you come back to it. It also comes back when you type a prompt or an answer to one of its agents, when you add a repository to the task, and with `tam wake NAME`. Looking at it, or `tam msg`, does not.
 
 A snooze is for a whole task, never for one of its members. A task merged into another stays snoozed only if both were, until the earlier of the two; a member split off is awake.
+
+## What a turn changed
+
+`tam diff NAME --turn` shows what the task's agent changed in its last turn, as a patch in your git pager: edits, committed or not, and new files that git does not ignore, but not what was there before its prompt. `--turn 3` is for the third one. Without NAME, it is for the worktree you are in. What follows `--` goes to `git diff`: `tam diff fix --turn -- --stat`, `tam diff fix --turn -- src/`. A chat has no turns to show, since it shares its checkout with whoever else works there.
+
+tam takes a snapshot of the worktree at each prompt, yours or another agent's, that finds the agent waiting for one. A turn's changes are what differs between its snapshot and the next turn's, or for the last turn, the worktree now. So:
+
+- what you tell an agent while it works, or within seconds of interrupting it, belongs to the turn that runs, and so does what its [background work](#work-in-the-background) gives it to do afterwards;
+- what you change in the worktree yourself after the prompt is shown with the rest, and so is what a pull, a rebase or a switch to another branch brings in;
+- of a submodule, only a change of commit is shown; edits to files marked `assume-unchanged` or `skip-worktree` are not.
+
+The snapshots are in `~/.local/share/tam/turns` (or `$XDG_DATA_HOME/tam/turns`), readable by you alone. Nothing of them is in the repository: no branch, no ref, nothing a push could send. Each holds only what the repository does not have, so a snapshot older than two weeks may lack a file you staged then changed again before you committed it (git forgets those): `tam diff` then fails. tam keeps the last 10 turns of a member ([`[turns] keep`](configuration.md#configtoml)), until it is dropped.
+
+An agent starts on its prompt once its snapshot is taken: a few hundredths of a second in most repositories, a quarter of a second with a hundred thousand files. It never waits for more than a second: a snapshot that takes longer goes on while the agent works, and `tam diff` says that it may lack its first changes. Git takes it in the agent's environment, so filters such as git-lfs are found as they are for the agent; a file of git-lfs shows as its pointer, the hash and size of its content. tam gives up when more than 20,000 files or 50 MB are changed or new, or after 30 seconds, and `tam diff` says that too. A new file over 5 MB does not count: tam only notes its size and when it changed.
 
 ## Seeing what runs
 

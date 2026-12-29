@@ -34,6 +34,8 @@ tam tells the starter how the agents of the members it started go, in a [message
 | The agent asks you a question | The question and its options, once you are not looking at that agent. The answer is yours. A permission request is not told: it is between you and the agent |
 | The agent ends before its work does | That it exited, or that you or another agent stopped or dropped it |
 
+For more than the agent's last message, the starter can run `tam diff NAME --turn`, which shows [what the turn changed](tasks.md#what-a-turn-changed).
+
 The end of a turn is told two seconds after it, or once what the agent left in the background is over (ten minutes at most): when another turn starts meanwhile, only that one is told. Some of it is not told, or not in full:
 
 - The turns you prompt yourself, once the starter has a result: you go on with that agent on your own. When you step in before that, the next result still goes to the starter; so does the next one after each message the starter sends.

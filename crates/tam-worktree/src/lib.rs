@@ -13,5 +13,6 @@ pub mod git;
 pub mod init;
 pub mod losses;
 pub mod pretty;
+pub mod snapshot;
 pub mod worktree;
 pub mod xdg;

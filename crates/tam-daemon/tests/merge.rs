@@ -106,6 +106,7 @@ impl Conn {
             agent_id: agent.into(),
             event: event.into(),
             payload: Some(payload),
+            env: Default::default(),
         };
         match self.request(&request).await {
             Response::HookContext { context } => Some(context),

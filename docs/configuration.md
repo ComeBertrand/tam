@@ -1,6 +1,6 @@
 # Configuration
 
-tam reads `$XDG_CONFIG_HOME/tam/config.toml`, by default `~/.config/tam/config.toml`, on every platform (macOS too). It keeps its data (the task ledger, the tasks' directories, the [activity log](activity-log.md)) in `$XDG_DATA_HOME/tam`, by default `~/.local/share/tam`, the same way.
+tam reads `$XDG_CONFIG_HOME/tam/config.toml`, by default `~/.config/tam/config.toml`, on every platform (macOS too). It keeps its data (the task ledger, the tasks' directories, the snapshots of [`tam diff --turn`](tasks.md#what-a-turn-changed), the [activity log](activity-log.md)) in `$XDG_DATA_HOME/tam`, by default `~/.local/share/tam`, the same way.
 
 ## config.toml
 
@@ -31,6 +31,9 @@ finder = "fzf"                          # tam pick's finder
 [chat]
 autoclean = 3                           # days without a turn before a chat is closed (fractions too); 0 or false: never
 
+[turns]
+keep = 10                               # turns of each task's agent that tam diff --turn can show (default 10); 0 or false: none
+
 [log]
 enabled = true                          # the activity log (default); false: nothing written
 keep_days = 30                          # its files older than this are removed (default 30)
@@ -59,6 +62,8 @@ prompt = "/start-ticket {brief}"        # the agents' start prompt for tam new w
 ### Custom commands
 
 A custom command's key is a single character the dashboard does not use: a config binding one of its keys does not load. `c`, `p`, `N`, `v`, `x` and `z` are the exception, being newer than custom commands: a command bound to one of them keeps it, and the dashboard's action (new chat, keep, rename a chat or a shell, scroll the pane, stop or close a shell, snooze) then has no key (the help says so; `d` still closes a shell). On a shell in a worktree, a custom command gets its member's `{task}`, `{id}` and `{dir}`; on another shell, `{task}` is its label (its name, else `Shell #1`), `{id}` its id and `{dir}` its directory.
+
+It runs in the background, without a terminal. One that needs a terminal opens its own: `command = "kitty --hold tam diff {id} --turn"` shows [what the agent's last turn changed](tasks.md#what-a-turn-changed) in a new kitty window.
 
 ### The leave key
 

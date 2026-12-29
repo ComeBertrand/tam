@@ -640,6 +640,7 @@ async fn hook_event_updates_agent_state() {
             agent_id: "hook-test".into(),
             event: "Stop".into(),
             payload: None,
+            env: Default::default(),
         },
     )
     .await;
@@ -655,6 +656,7 @@ async fn hook_event_updates_agent_state() {
             agent_id: "nonexistent".into(),
             event: "Stop".into(),
             payload: None,
+            env: Default::default(),
         },
     )
     .await;

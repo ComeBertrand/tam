@@ -144,6 +144,7 @@ async fn hook(sock: &Path, agent: &str, event: &str, payload: Value) {
         agent_id: agent.into(),
         event: event.into(),
         payload: Some(payload),
+        env: Default::default(),
     };
     assert!(matches!(send(sock, &request).await, Response::Ok));
 }

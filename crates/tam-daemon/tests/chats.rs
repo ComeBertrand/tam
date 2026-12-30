@@ -283,6 +283,7 @@ async fn chats_are_made_listed_renamed_kept_and_closed() {
     let closed = conn
         .chat(&Request::CloseChat {
             chat: "debug".into(),
+            from: None,
         })
         .await;
     assert_eq!(closed.id, first.id);
@@ -484,6 +485,7 @@ async fn closing_a_chat_leaves_its_checkout_as_it_was() {
     let closed = conn
         .chat(&Request::CloseChat {
             chat: chat.id.clone(),
+            from: None,
         })
         .await;
     assert_eq!(closed.run_count, 1);
@@ -604,6 +606,7 @@ async fn a_chat_messages_task_members_and_gets_their_replies() {
     // Closed, its messages go with it; the one it sent stays.
     conn.chat(&Request::CloseChat {
         chat: chat.id.clone(),
+        from: None,
     })
     .await;
     let left = listed(conn.request(&Request::ListMessages { task: None }).await);

@@ -264,6 +264,7 @@ impl World {
             env: BTreeMap::new(),
             from: from.map(str::to_string),
             project: None,
+            starts: false,
         }
     }
 

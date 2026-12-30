@@ -119,7 +119,7 @@ The mouse works too: click to select, scroll the pane, drag over it to copy. The
 | **Task** | A named unit of work: a branch, its worktree and its agent session. `tam new NAME` makes one, `tam drop NAME` cleans it up. |
 | **Member** | One worktree of a task, with at most one agent. A task has one member per repository: `tam new feat -r api -r web` makes `feat/api` and `feat/web`. |
 | **Chat** | An agent session on a repository's main checkout, with no branch or worktree of its own: for questions, debugging, a deployment. `tam chat`, or `c` in the dashboard. Closed after 3 days without use, unless kept. |
-| **Project** | The tasks, chats and shells of one goal, kept together: one row in the list, with a chat that supervises it. `tam project new NAME`, or `P` in the dashboard. |
+| **Project** | The tasks, chats and shells of one goal, kept together: one row in the list. The agent of the chat that supervises it plans the tasks with you, starts their agents, follows them and answers their questions. `tam project new NAME`, or `P` in the dashboard. |
 | **Shell** | Your `$SHELL`, kept running by the daemon in a worktree, a main checkout or any directory. `tam shell`, or `s` in the dashboard. |
 | **Daemon** | Owns the agents and shells. Starts with your first command and exits 30 seconds after the last agent, shell and client are gone. |
 
@@ -247,7 +247,7 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 |---|---|
 | [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging, splitting and snoozing tasks, what an agent changed in a turn |
 | [Dashboard](docs/dashboard.md) | Every key, the pane, scrolling or reading in nvim, the mouse |
-| [Projects](docs/projects.md) | The tasks, chats and shells of one goal, kept together |
+| [Projects](docs/projects.md) | A goal, the chat that supervises it, and its tasks |
 | [Chats](docs/chats.md) | Agent sessions on a repository's main checkout |
 | [Shells](docs/shells.md) | Shells the daemon keeps running |
 | [Agents working together](docs/collaboration.md) | Messages, peers, questions, and the task's brief |

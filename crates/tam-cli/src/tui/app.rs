@@ -1575,8 +1575,9 @@ impl App {
     }
 
     /// The agents of every task and chat (also those the filter hides, or in
-    /// another view; not the snoozed ones: put aside) that wait on an answer, a
-    /// question or a permission: the one that has waited the longest first.
+    /// another view; not the snoozed ones: put aside) that wait on the user for
+    /// an answer, to a question or a permission: the one that has waited the
+    /// longest first.
     pub fn requests(&self) -> Vec<&AgentInfo> {
         let awake = |project| !self.is_project_snoozed(project);
         let tasks = self.tasks.iter();
@@ -1588,6 +1589,7 @@ impl App {
             .filter_map(|m| m.agent_info.as_ref())
             .chain(chats.filter_map(|c| c.agent.as_ref()))
             .filter(|a| matches!(a.state, AgentState::Blocked | AgentState::Question))
+            .filter(|a| !a.detail.with_supervisor)
             .collect();
         agents.sort_by_key(|a| a.state_since.unwrap_or(u64::MAX));
         agents

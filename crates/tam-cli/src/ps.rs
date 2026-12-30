@@ -600,6 +600,8 @@ mod tests {
             supervisor: supervisor.into(),
             created_at: 0,
             snooze: None,
+            file: format!("/d/projects/{id}/project.md").into(),
+            max_agents: 4,
         }
     }
 

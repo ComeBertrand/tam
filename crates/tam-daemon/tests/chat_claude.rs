@@ -534,6 +534,7 @@ async fn a_chats_claude_agent() {
     let closed = conn
         .chat(&Request::CloseChat {
             chat: "debug".into(),
+            from: None,
         })
         .await;
     assert_eq!(closed.session.as_deref(), Some(SESSION));

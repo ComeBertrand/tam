@@ -317,9 +317,9 @@ async fn agents_know_their_task_and_peers() {
         note.contains(&format!("\n- docs ({docs}): repo docs")),
         "{note}"
     );
-    // Its agent started before docs joined: it was not given docs' worktree.
+    // Its agent started before docs joined: tam lets it read there too.
     assert!(
-        note.contains("\nYou can read the worktrees of frontend, not edit them.\n"),
+        note.contains("\nYou can read the other members' worktrees, not edit them.\n"),
         "{note}"
     );
 

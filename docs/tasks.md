@@ -13,7 +13,7 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for user prompt |
 | `◈ ready` | Its turn is over, but something it started goes on and will give it another (see [Work in the background](#work-in-the-background)) |
-| `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen) |
+| `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen), or for the agent that [supervises its project](projects.md#what-needs-you) |
 | `▲ block` | Agent, or a subagent of it, waiting for permission (or plan approval) |
 | `? question` | Agent asked the user a question ([`tam ask`](collaboration.md#questions) lists them) |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
@@ -40,6 +40,8 @@ You have seen it when:
 - you ran `tam result`, or `tam msg --wait` gave you its answer.
 
 An agent that reads another's result changes nothing, nor does `tam wait`, whose output is for a script. A question, a permission and a failed turn need you until you deal with them, seen or not.
+
+In a [project](projects.md#what-needs-you), while the agent of the supervising chat runs, what its other agents end, ask or fail is for that agent: it is dimmed in the same way, and does not count among what needs you. A permission always does.
 
 ## Commands
 
@@ -101,7 +103,7 @@ With `auto_init`, the commands of a `.tam.toml` tracked by git must be approved 
 
 ### Adding a repository to a task
 
-`tam new NAME -r REPO --join` creates one more worktree, on the branch NAME of REPO, as a new member of the task. The agents already in the task learn of it at their next prompt or tool call: who joined, where, and how to reach it. They can read its worktree from their next start on, not before (see [Reading each other's worktrees](collaboration.md#reading-each-others-worktrees)); the new member's agent can read theirs at once.
+`tam new NAME -r REPO --join` creates one more worktree, on the branch NAME of REPO, as a new member of the task. The agents already in the task learn of it at their next prompt or tool call: who joined, where, and how to reach it. They can read its worktree at once, as the new member's agent can read theirs (see [Reading each other's worktrees](collaboration.md#reading-each-others-worktrees)).
 
 An agent can leave NAME out: the worktree joins its own task, on the branch named after the task. You, a shell and a chat's agent have to name the task.
 

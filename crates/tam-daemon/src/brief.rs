@@ -30,7 +30,7 @@ const BRIEF_FILE: &str = "brief.md";
 /// Holds the creation time of the task the directory belongs to.
 const MARKER: &str = ".task";
 /// Where dropped tasks' briefs (and directories left behind) are kept.
-const DROPPED: &str = ".dropped";
+pub(crate) const DROPPED: &str = ".dropped";
 /// What the directories of tasks merged away are called in the scratch
 /// directory of the task they went into, before their own name.
 const MERGED: &str = "from-";
@@ -53,10 +53,14 @@ pub fn tasks_root(ledger_path: &Path) -> PathBuf {
         .join("tasks")
 }
 
-/// The directory of task `name`: one path component that no other name
-/// gives. Bytes other than ASCII letters, digits, `-`, `_` and `.` are
-/// percent-encoded (`feat/x` is `feat%2Fx`), and so is a leading `.`.
 pub fn task_dir(root: &Path, name: &str) -> PathBuf {
+    root.join(component(name))
+}
+
+/// `name` as one path component, that no other name gives. Bytes other than
+/// ASCII letters, digits, `-`, `_` and `.` are percent-encoded (`feat/x` is
+/// `feat%2Fx`), and so is a leading `.`.
+pub(crate) fn component(name: &str) -> String {
     let mut encoded = String::with_capacity(name.len());
     for (i, b) in name.bytes().enumerate() {
         match b {
@@ -68,7 +72,7 @@ pub fn task_dir(root: &Path, name: &str) -> PathBuf {
     if encoded.is_empty() {
         encoded.push('%');
     }
-    root.join(encoded)
+    encoded
 }
 
 /// The brief of task `name`, whose reference (if any) is `reference`.
@@ -304,12 +308,13 @@ fn written_briefs(dir: &Path, stem: &str) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// What the agent of member `id` may reach outside its worktree: the task's
-/// directory, and the other members' worktrees (read only), those that
-/// exist.
+/// What its task lets the agent of member `id` reach outside its worktree: the
+/// task's directory, and the other members' worktrees (read only), those that
+/// exist. In a project, it reaches more (`daemon/access.rs`).
 pub fn access(brief: &TaskBrief, task: &TaskInfo, id: &str) -> TaskAccess {
     TaskAccess {
         dirs: vec![brief.dir.clone()],
+        writable: Vec::new(),
         read_only: task
             .members
             .iter()
@@ -319,25 +324,25 @@ pub fn access(brief: &TaskBrief, task: &TaskInfo, id: &str) -> TaskAccess {
     }
 }
 
-fn dir_name(dir: &Path) -> String {
+pub(crate) fn dir_name(dir: &Path) -> String {
     dir.file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
 }
 
-fn rename(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
     fs::rename(from, to)
         .with_context(|| format!("cannot move {} to {}", from.display(), to.display()))
 }
 
-fn write(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// `<parent>/<stem><suffix>`, or with `-2`, `-3`… after the stem if taken.
 /// Creates `parent`.
-fn free_path(parent: &Path, stem: &str, suffix: &str) -> Result<PathBuf> {
+pub(crate) fn free_path(parent: &Path, stem: &str, suffix: &str) -> Result<PathBuf> {
     fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     let mut path = parent.join(format!("{stem}{suffix}"));
     let mut n = 2;
@@ -349,7 +354,7 @@ fn free_path(parent: &Path, stem: &str, suffix: &str) -> Result<PathBuf> {
 }
 
 /// `YYYY-MM-DD` (UTC) of a Unix timestamp.
-fn date(timestamp: u64) -> String {
+pub(crate) fn date(timestamp: u64) -> String {
     // Days to civil date (Howard Hinnant's algorithm).
     let z = (timestamp / 86_400) as i64 + 719_468;
     let era = z.div_euclid(146_097);

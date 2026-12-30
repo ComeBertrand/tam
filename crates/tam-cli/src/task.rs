@@ -25,6 +25,9 @@ pub enum TaskStatus {
     Question,
     /// Agent alive, its last turn failed (e.g. API error)
     Error,
+    /// Ready, question or error, but it is the chat that supervises its
+    /// project that is to act, not the user (`AgentDetail::with_supervisor`)
+    WithSupervisor(AgentState),
     /// No agent running, task exists
     Idle,
     /// No agent running, no activity for a long time
@@ -41,6 +44,7 @@ impl std::fmt::Display for TaskStatus {
             Self::Block => write!(f, "block"),
             Self::Question => write!(f, "question"),
             Self::Error => write!(f, "error"),
+            Self::WithSupervisor(state) => write!(f, "{}", state_status(*state)),
             Self::Idle => write!(f, "idle"),
             Self::Stale => write!(f, "stale"),
             Self::Gone => write!(f, "gone"),
@@ -56,7 +60,7 @@ impl TaskStatus {
             Self::Error => 1,
             Self::Ready => 2,
             Self::Run => 3,
-            Self::Busy => 4,
+            Self::Busy | Self::WithSupervisor(_) => 4,
             Self::Seen => 5,
             Self::Idle => 6,
             Self::Stale => 7,
@@ -80,8 +84,10 @@ impl TaskStatus {
             Self::Busy => "◈ ready",
             Self::Seen => "◇ ready",
             Self::Block => "▲ block",
-            Self::Question => "? question",
-            Self::Error => "✗ error",
+            Self::Question | Self::WithSupervisor(AgentState::Question) => "? question",
+            Self::Error | Self::WithSupervisor(AgentState::Error) => "✗ error",
+            // Nothing new for the user, as one they saw.
+            Self::WithSupervisor(_) => "◇ ready",
             Self::Idle => "○ idle",
             Self::Stale => "◌ stale",
             Self::Gone => "∅ gone",
@@ -91,9 +97,16 @@ impl TaskStatus {
 
 pub fn agent_status(agent: &AgentInfo) -> TaskStatus {
     match agent.state {
-        AgentState::Working => TaskStatus::Run,
         AgentState::Ready if agent.is_busy() => TaskStatus::Busy,
         AgentState::Ready if agent.detail.seen => TaskStatus::Seen,
+        state if agent.detail.with_supervisor => TaskStatus::WithSupervisor(state),
+        state => state_status(state),
+    }
+}
+
+fn state_status(state: AgentState) -> TaskStatus {
+    match state {
+        AgentState::Working => TaskStatus::Run,
         AgentState::Ready => TaskStatus::Ready,
         AgentState::Blocked => TaskStatus::Block,
         AgentState::Idle => TaskStatus::Idle,
@@ -451,6 +464,9 @@ mod tests {
         assert!(TaskStatus::Ready.sort_priority() < TaskStatus::Run.sort_priority());
         assert!(TaskStatus::Run.sort_priority() < TaskStatus::Busy.sort_priority());
         assert!(TaskStatus::Busy.sort_priority() < TaskStatus::Seen.sort_priority());
+        let theirs = TaskStatus::WithSupervisor(AgentState::Question);
+        assert!(TaskStatus::Run.sort_priority() < theirs.sort_priority());
+        assert!(theirs.sort_priority() < TaskStatus::Seen.sort_priority());
         assert!(TaskStatus::Seen.sort_priority() < TaskStatus::Idle.sort_priority());
         assert!(TaskStatus::Idle.sort_priority() < TaskStatus::Stale.sort_priority());
     }
@@ -461,6 +477,25 @@ mod tests {
         assert_eq!(TaskStatus::Ready.indicator(), "◆ ready");
         assert_eq!(TaskStatus::Seen.indicator(), "◇ ready");
         assert_eq!(TaskStatus::Stale.indicator(), "◌ stale");
+    }
+
+    #[test]
+    fn what_waits_for_the_supervisor_does_not_need_the_user() {
+        for (state, name, indicator) in [
+            (AgentState::Ready, "ready", "◇ ready"),
+            (AgentState::Question, "question", "? question"),
+            (AgentState::Error, "error", "✗ error"),
+        ] {
+            let mut info = agent("m-1", state);
+            info.detail.with_supervisor = true;
+            let status = Task::from_info(test_snapshot(), &[info]).status();
+            assert_eq!(status, TaskStatus::WithSupervisor(state));
+            assert_eq!(
+                (&*status.to_string(), status.indicator()),
+                (name, indicator)
+            );
+            assert!(!status.needs_attention());
+        }
     }
 
     #[test]

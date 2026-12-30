@@ -343,6 +343,7 @@ async fn a_pi_chat_lives_in_pis_sessions() {
     let closed = conn
         .chat(&Request::CloseChat {
             chat: chat.id.clone(),
+            from: None,
         })
         .await;
     assert_eq!(closed.provider, "pi");

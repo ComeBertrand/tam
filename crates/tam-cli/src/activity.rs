@@ -286,6 +286,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                 project,
                 name,
                 supervisor,
+                agents,
                 json,
             }) => (
                 "project set",
@@ -293,6 +294,7 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                     "project": project,
                     "name": name,
                     "supervisor": supervisor,
+                    "agents": agents,
                     "json": json,
                 }),
             ),

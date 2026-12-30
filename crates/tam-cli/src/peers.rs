@@ -1,6 +1,7 @@
 //! `tam peers`: the other members of the caller's task (of every task with
 //! `--all`), what their agents are doing, how to name them to `tam msg` from
-//! where it runs, and the shells open in their worktrees and its own.
+//! where it runs, the shells open in their worktrees and its own, and the
+//! project the task is part of.
 //!
 //! The caller is the member of `$TAM_AGENT_ID` (an agent tam started, any
 //! provider), else the member whose worktree holds the current directory.
@@ -9,7 +10,7 @@
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use tam_proto::{AgentInfo, AgentState, Request, Response, ShellInfo};
+use tam_proto::{AgentInfo, AgentState, ProjectInfo, Request, Response, ShellInfo};
 
 use crate::client::Client;
 use crate::shell::of_member;
@@ -43,9 +44,17 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
     let mut client = Client::connect().await?;
     let caller = caller(&mut client, from.as_deref()).await?;
     if caller.is_none() && !all {
+        let inside = match from.as_deref() {
+            Some(chat) => project_of_chat(&mut client, chat).await,
+            None => None,
+        };
         bail!(
             "not in a task: run tam peers from an agent tam started or from a task's worktree, \
-             or list every task's members with --all"
+             or list every task's members with --all{}",
+            inside.map_or(String::new(), |project| format!(
+                " (tam ps {} lists what is in this chat's project)",
+                project.name
+            ))
         );
     }
     let infos = client.list_tasks().await?;
@@ -86,6 +95,10 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
         Some(caller) => client.get_brief(&caller.member).await.ok(),
         None => None,
     };
+    let project = match me.and_then(|(_, task, _)| task.project.as_deref()) {
+        Some(id) => client.find_project(id).await.ok(),
+        None => None,
+    };
 
     if json {
         let out = json!({
@@ -98,6 +111,12 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
             "brief": brief
                 .as_ref()
                 .map(|(task, brief)| crate::brief::BriefView::new(task, brief)),
+            "project": project.as_ref().map(|p| json!({
+                "id": p.id,
+                "name": p.name,
+                "supervisor": p.supervisor,
+                "file": p.file,
+            })),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -115,6 +134,11 @@ pub async fn peers(all: bool, json: bool, from: Option<String>) -> Result<()> {
             task.name
         );
         if let Some(line) = started_by(&mut client, caller, member, &tasks).await {
+            println!("{line}");
+        }
+    }
+    if let Some(project) = &project {
+        for line in in_project(project) {
             println!("{line}");
         }
     }
@@ -205,6 +229,28 @@ async fn started_by(
     Some(format!(
         "Started by {who}: tam msg {address} \"<text>\" reaches its agent."
     ))
+}
+
+fn in_project(project: &ProjectInfo) -> [String; 2] {
+    let ProjectInfo {
+        name, supervisor, ..
+    } = project;
+    [
+        format!(
+            "In project {name}, which chat {supervisor} supervises: tam msg {supervisor} \
+             \"<text>\" reaches its agent."
+        ),
+        format!(
+            "The project's goal, plan and decisions: {}",
+            project.file.display()
+        ),
+    ]
+}
+
+async fn project_of_chat(client: &mut Client, chat: &str) -> Option<ProjectInfo> {
+    let chats = client.list_chats().await.ok()?;
+    let project = chats.into_iter().find(|c| c.id == chat)?.project?;
+    client.find_project(&project).await.ok()
 }
 
 /// How the caller names `member` to `tam msg`: an agent of the same task

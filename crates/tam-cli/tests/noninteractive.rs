@@ -334,6 +334,7 @@ async fn a_task_driven_without_a_terminal() {
             "last_message",
             "background",
             "seen",
+            "with_supervisor",
             "by",
             "last_run",
         ])

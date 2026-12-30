@@ -31,6 +31,9 @@ finder = "fzf"                          # tam pick's finder
 [chat]
 autoclean = 3                           # days without a turn before a chat is closed (fractions too); 0 or false: never
 
+[project]
+agents = 4                              # agents of a project that may run at once when an agent starts one (default 4)
+
 [turns]
 keep = 10                               # turns of each task's agent that tam diff --turn can show (default 10); 0 or false: none
 
@@ -81,13 +84,19 @@ A brief pattern turns what you type into the task's brief (`reference`: `{0}` is
 
 `autoclean` in `[chat]` is how many days a chat may go without a turn before it is closed: see [Chats](chats.md#autoclean).
 
+### Projects
+
+`agents` in `[project]` is how many agents of a [project](projects.md#how-many-agents-at-once) may run at once, the one that supervises it apart, when an agent starts one; `tam project set NAME --agents N` sets it for one project. It is read again each time. A value that cannot be read counts as 4 (the daemon's log says so).
+
+`supervisor.md`, in the same directory as `config.toml`, holds your instructions for the agents that supervise projects, in your own words: see [Your own instructions](projects.md#your-own-instructions).
+
 ### Activity log
 
 `[log]` turns the activity log off (`enabled = false`) or keeps it longer or shorter (`keep_days`): see [Activity log](activity-log.md).
 
 ### Notifications
 
-The notify command runs with `sh -c` on state changes, except while you are attached to the agent, and while its task or chat is [snoozed](tasks.md#snoozing) (what brings it back is notified). An agent that ends its turn with [work in the background](tasks.md#work-in-the-background) is notified as `done` once that has given it its last turn, or after ten minutes (not if you have [seen its result](tasks.md#results-you-have-seen) meanwhile). Placeholders are escaped for the quoting they sit in:
+The notify command runs with `sh -c` on state changes, except while you are attached to the agent, while its task or chat is [snoozed](tasks.md#snoozing) (what brings it back is notified), and when it waits for the agent that [supervises its project](projects.md#what-needs-you) rather than for you. An agent that ends its turn with [work in the background](tasks.md#work-in-the-background) is notified as `done` once that has given it its last turn, or after ten minutes (not if you have [seen its result](tasks.md#results-you-have-seen) meanwhile). Placeholders are escaped for the quoting they sit in:
 
 | Placeholder | Value |
 |---|---|

@@ -693,9 +693,14 @@ async fn create(
 
 pub async fn close(client: &mut Client, app: &mut App, id: &str, name: &str) {
     match client.close_project(id).await {
-        Ok(_) => {
+        Ok(kept) => {
             app.remove_project(id);
-            app.set_status(format!("Closed project '{name}'"), STATUS);
+            let mut done = format!("Closed project '{name}'");
+            if let Some(kept) = kept {
+                let kept = crate::shorten_home(&kept.display().to_string());
+                done.push_str(&format!("; its file is kept: {kept}"));
+            }
+            app.set_status(done, STATUS);
         }
         Err(e) => failed(app, "Close Failed", &e),
     }
@@ -779,14 +784,14 @@ pub fn render_close(frame: &mut Frame, app: &App, id: &str, name: &str) {
             Span::raw("?"),
         ]),
         Line::raw(left),
-        Line::raw("No agent stops, and nothing on disk changes."),
+        Line::raw("No agent stops. The project's file is kept if it says anything."),
     ];
     ui::render_closing(frame, " Close Project ", lines);
 }
 
 /// What the pane shows on a project's row, in `rows` rows of `width`
-/// columns: the chat that supervises it, its tasks, then its other chats, each
-/// with its status; its shells are only counted.
+/// columns: its branch, the chat that supervises it, its tasks, then its other
+/// chats, each with its status; its shells are only counted.
 pub fn pane(app: &App, project: &ProjectInfo, width: u16, rows: u16) -> Vec<Line<'static>> {
     let dim = Style::new().fg(theme::get().muted);
     let id = project.id.as_str();
@@ -862,7 +867,8 @@ mod tests {
     use tam_proto::{ChatInfo, Event, TaskInfo};
 
     fn project(id: &str, name: &str, supervisor: &str) -> ProjectInfo {
-        let info = json!({"id": id, "name": name, "supervisor": supervisor, "created_at": 0});
+        let info = json!({"id": id, "name": name, "supervisor": supervisor, "created_at": 0,
+            "file": format!("/d/projects/{id}/project.md"), "max_agents": 4});
         serde_json::from_value(info).unwrap()
     }
 

@@ -1,11 +1,13 @@
-//! Questions an agent answers (#114): `tam ask answer`, run by the agent that
-//! started the one that asks. It answers those only: a permission or a plan is
+//! Questions an agent answers (#114, #116): `tam ask answer`, run by one that
+//! is told of the agent that asks: the one that started it, the one that
+//! supervises its project. It answers those only: a permission or a plan is
 //! the user's to approve, and so is what they are looking at. The answer goes
 //! as one a client gives (`answer.rs`), but it is no word of the user's: no
 //! snooze ends, no chat has a turn, and the agent that asked is told whose it
 //! is, by the hook its question ends with.
 //!
-//! An answer counts as a message in the inbox's loop guard and rate limit.
+//! An answer counts as a message in the inbox's loop guard and rate limit
+//! (none for a project's supervisor).
 //!
 //! As for an agent's other commands, who calls is what `$TAM_AGENT_ID` says:
 //! an agent that unsets it passes for the user.
@@ -40,9 +42,17 @@ impl DaemonState {
         let label = label.unwrap_or_else(|| id.to_string());
         let by = self
             .sender_member(Some(from))
-            .filter(|by| self.ledger.starter_id(id) == Some(by))
-            .ok_or_else(|| {
-                format!("only the user, or the agent that started '{label}', answers its questions")
+            .filter(|by| self.is_told_of(by, id))
+            .ok_or_else(|| match self.supervisor_of(id) {
+                Some(chat) => format!(
+                    "only the user, the agent that started '{label}' and that of chat {chat}, \
+                     which supervises its project, answer its questions"
+                ),
+                None => {
+                    format!(
+                        "only the user, or the agent that started '{label}', answers its questions"
+                    )
+                }
             })?;
         let asked = self.asks.current(id, ask)?;
         let (AskKind::Questions { questions }, AskAnswer::Answers { answers }) =
@@ -58,8 +68,8 @@ impl DaemonState {
                 "the user is at the terminal of '{label}': the answer is theirs"
             ));
         }
-        let hop = self.agent_sends(&by)?;
-        self.inbox.record_hop(id, hop);
+        let hop = self.agent_sends(&by, id)?;
+        self.reached(Some(&by), id, hop);
         Ok(Answered { by, answers })
     }
 
@@ -94,12 +104,18 @@ impl DaemonState {
             return None;
         }
         let by = self.ledger.message_label(&answered.by)?;
-        Some(peers::answered_by(&by))
+        let owner = self.agents.get(id).and_then(Agent::owner)?;
+        let project = self.ledger.project_of(owner);
+        let supervised = project.filter(|p| p.supervisor == answered.by);
+        Some(peers::answered_by(&by, supervised.as_ref()))
     }
 
-    /// Count a message (or an answer) the agent of `sender` gives another
-    /// one now: its hop, or why it may not.
-    pub(super) fn agent_sends(&mut self, sender: &str) -> Result<u32, String> {
+    /// Count a message (or an answer) the agent of `sender` gives that of
+    /// `to` now: its hop, or why it may not.
+    pub(super) fn agent_sends(&mut self, sender: &str, to: &str) -> Result<u32, String> {
+        if self.unlimited(sender, to) {
+            return Ok(1);
+        }
         let hop = self.inbox.next_hop(sender);
         if hop > inbox::MAX_HOPS {
             let label = self.ledger.message_label(sender);

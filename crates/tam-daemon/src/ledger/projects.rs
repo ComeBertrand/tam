@@ -23,6 +23,9 @@ pub struct ProjectSettings {
     pub name: String,
     /// The supervising chat's id.
     pub supervisor: String,
+    /// How many of its agents may run at once; `None`: what the config says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u32>,
 }
 
 /// An open project folded from its events.
@@ -188,6 +191,8 @@ impl State {
             supervisor: project.settings.supervisor.clone(),
             created_at: project.created_at,
             snooze: project.snooze.map(Box::new),
+            file: crate::project::file(&self.projects_root, &project.id),
+            max_agents: project.settings.agents.unwrap_or(self.project_agents),
         }
     }
 }
@@ -277,6 +282,7 @@ impl Ledger {
             settings: ProjectSettings {
                 name,
                 supervisor: chat.clone(),
+                agents: None,
             },
             timestamp,
         });
@@ -303,6 +309,10 @@ impl Ledger {
                     let chat = self.resolve_chat(chat)?.id;
                     settings.supervisor = self.check_supervisor(Some(id), &chat)?;
                 }
+                ProjectChange::Agents(0) => {
+                    bail!("at least one agent of a project may run at once");
+                }
+                ProjectChange::Agents(agents) => settings.agents = Some(*agents),
             }
         }
         // With the supervisor as it will be: it alone may have the same name.
@@ -379,6 +389,13 @@ impl Ledger {
             self.append_all(events)?;
         }
         Ok(moved)
+    }
+
+    /// Set how many agents of a project may run at once when it has no number
+    /// of its own (then its `ProjectInfo::max_agents`). Returns whether it
+    /// changed.
+    pub fn set_project_agents(&mut self, agents: u32) -> bool {
+        std::mem::replace(&mut self.state.project_agents, agents) != agents
     }
 
     /// Forget a project: its tasks and chats are on their own again.
@@ -613,6 +630,48 @@ mod tests {
         assert_eq!(count("task_in_project"), 1);
         assert_eq!(count("chat_in_project"), 3);
         assert_eq!(seen(&files.open()), before);
+    }
+
+    #[test]
+    fn as_many_agents_as_the_project_says_else_the_config() {
+        let files = Files::new();
+        let mut ledger = files.open();
+        let lead = chat(&mut ledger, None);
+        let supervisor = Supervisor::Chat(&lead);
+        let id = ledger.create_project("checkout", supervisor).unwrap().id;
+        let agents = |ledger: &Ledger| ledger.project(&id).unwrap().max_agents;
+        assert_eq!(agents(&ledger), crate::project::AGENTS);
+        assert!(ledger.set_project_agents(6));
+        assert!(!ledger.set_project_agents(6), "nothing changed");
+        assert_eq!(agents(&ledger), 6);
+
+        let changes = [ProjectChange::Agents(2)];
+        assert!(ledger.change_project(&id, &changes).unwrap());
+        ledger.set_project_agents(8);
+        assert_eq!(agents(&ledger), 2);
+        let none = ledger.change_project(&id, &[ProjectChange::Agents(0)]);
+        assert!(none.is_err());
+        drop(ledger);
+        assert_eq!(agents(&files.open()), 2);
+    }
+
+    /// One recorded by a tam that knew nothing of the settings that came
+    /// later.
+    #[test]
+    fn a_project_recorded_before_is_still_there() {
+        let files = Files::new();
+        let lead = chat(&mut files.open(), None);
+        let mut text = fs::read_to_string(&files.path).unwrap();
+        text.push_str(&format!(
+            "{{\"type\":\"project_created\",\"project\":\"p-0000abcd\",\"settings\":{{\"name\":\
+             \"checkout\",\"supervisor\":\"{lead}\"}},\"timestamp\":7}}\n"
+        ));
+        fs::write(&files.path, text).unwrap();
+        for _ in 0..2 {
+            let project = files.open().project("p-0000abcd").unwrap();
+            assert_eq!((&*project.name, &project.supervisor), ("checkout", &lead));
+            assert_eq!(project.max_agents, crate::project::AGENTS);
+        }
     }
 
     #[test]

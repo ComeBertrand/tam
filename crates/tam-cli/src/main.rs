@@ -141,6 +141,7 @@ async fn run(cli: Cli) -> Result<()> {
                 repos: &repo,
                 join,
                 project: project.as_ref(),
+                starts: !no_start,
                 json,
             };
             let (task, members) = new_members(&mut client, &name, new).await?;
@@ -461,9 +462,14 @@ async fn run(cli: Cli) -> Result<()> {
                     project,
                     name,
                     supervisor,
+                    agents,
                     json,
                 } => {
-                    let changes = project::Changes { name, supervisor };
+                    let changes = project::Changes {
+                        name,
+                        supervisor,
+                        agents,
+                    };
                     project::set(&project, changes, json).await?
                 }
                 ProjectCommand::Close { name, json } => project::close(&name, json).await?,
@@ -845,6 +851,8 @@ struct NewMembers<'a> {
     repos: &'a [String],
     join: bool,
     project: Option<&'a tam_proto::ProjectInfo>,
+    /// Their agents are started next.
+    starts: bool,
     json: bool,
 }
 
@@ -863,6 +871,7 @@ async fn new_members(
         repos,
         join,
         project,
+        starts,
         json,
     } = new;
     // Before fetching anything (the daemon checks again).
@@ -887,7 +896,7 @@ async fn new_members(
     };
     let project = project.map(|p| p.id.as_str());
     let task = client
-        .create_members(name, members, source, join, project)
+        .create_members(name, members, source, join, project, starts)
         .await?;
     for note in notes {
         eprintln!("Note: {note} (-s REF starts it elsewhere)");

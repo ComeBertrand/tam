@@ -2508,7 +2508,8 @@ async fn do_new_task(
             notes = repos::diverged_notes(&members);
             // One that is there stays in the project it is in.
             let project = app.project.clone().filter(|_| !join);
-            let created = client.create_members(name, members, None, join, project.as_deref());
+            let project = project.as_deref();
+            let created = client.create_members(name, members, None, join, project, true);
             created.await
         }
         Err(e) => Err(e),

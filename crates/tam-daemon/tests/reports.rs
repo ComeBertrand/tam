@@ -131,7 +131,7 @@ async fn a_starter_is_told_what_its_task_did() {
     let told = report(&mut events).await;
     assert!(told.text.ends_with("\n\n/login"), "{}", told.text);
 
-    conn.chat(&Request::CloseChat { chat }).await;
+    conn.chat(&Request::CloseChat { chat, from: None }).await;
     conn.sends(Some(&docs.id), "fix", "and the port?").await;
     conn.ends_turn(&fix.id, "443").await;
     a_look_later().await;

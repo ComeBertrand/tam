@@ -4766,6 +4766,8 @@ mod tests {
             supervisor: supervisor.into(),
             created_at: crate::task::now() - 3 * 86400,
             snooze: None,
+            file: format!("/d/projects/{id}/project.md").into(),
+            max_agents: 4,
         };
         let place = |inside: &str| match inside {
             "c-0000aaaa" | "c-0000bbbb" | "perf" | "unit-pricing" | "sh-0000000b" => Some(PRICING),
@@ -4897,6 +4899,36 @@ mod tests {
         let s = screen(&mut app, 100, 30);
         assert!(s.contains(" tam  navigation · 1 chat  "), "{s}");
         assert_eq!(list_of(&s).len(), 2, "{s}");
+    }
+
+    #[test]
+    fn what_waits_for_the_supervisor_is_not_for_the_user() {
+        let mut app = project_dashboard();
+        let task = app.tasks.iter_mut().find(|t| t.name == "unit-pricing");
+        for member in &mut task.unwrap().members {
+            if let Some(agent) = &mut member.agent_info {
+                agent.detail.with_supervisor = agent.state == AgentState::Question;
+            }
+        }
+        let lead = app.chats.iter_mut().find(|c| c.info.id == "c-0000aaaa");
+        let lead = lead.unwrap().agent.as_mut().unwrap();
+        lead.state = AgentState::Working;
+        let s = screen(&mut app, 80, 60);
+        show("with the supervisor 80x60", &s);
+        assert!(s.contains("  3 need you "), "{s}");
+        assert!(list_of(&s)[1].starts_with("▌● run "), "{s}");
+
+        app.open_project(PRICING);
+        let s = screen(&mut app, 110, 60);
+        show("open, with the supervisor 110x60", &s);
+        assert!(!s.contains("need you"), "{s}");
+        let row = list_of(&s).into_iter().find(|r| r.contains("? question"));
+        assert!(row.unwrap().contains("supervisor · "), "{s}");
+        let cells = cells_of(&mut app, 110, 60, "? question");
+        let muted = theme::get().muted;
+        assert!(cells.iter().all(|cell| cell.1 == muted), "{cells:?}");
+        let theirs = app.requests().iter().any(|a| a.detail.with_supervisor);
+        assert!(!theirs && !app.requests().is_empty());
     }
 
     #[test]
@@ -5133,7 +5165,7 @@ mod tests {
         for text in [
             " Close Project ",
             "Close project pricing?",
-            "No agent stops, and nothing on disk changes.",
+            "No agent stops. The project's file is kept if it says anything.",
             "y close · n cancel",
         ] {
             assert!(s.contains(text), "{text}: {s}");

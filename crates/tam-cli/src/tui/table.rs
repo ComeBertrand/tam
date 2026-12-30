@@ -751,7 +751,8 @@ fn branch_cell(member: &Member, observation: Option<&Observation>) -> Line<'stat
 
 /// What an agent waits on, on one line: the permission or question, what it
 /// is not done with in the background, why its turn failed or what auto mode
-/// refused, the start of its last message.
+/// refused, the start of its last message. Dim when that is with the chat that
+/// supervises its project.
 fn agent_note(agent: &AgentInfo) -> Line<'static> {
     let dim = Style::new().fg(theme::get().muted);
     if agent.is_busy() {
@@ -759,7 +760,10 @@ fn agent_note(agent: &AgentInfo) -> Line<'static> {
         return Line::styled(one_line(&left.unwrap_or_default()), dim);
     }
     if let Some((text, color)) = agent_detail_line(agent.state, &agent.detail) {
-        return Line::styled(one_line(&text), Style::new().fg(color));
+        return match agent.detail.with_supervisor {
+            true => Line::styled(format!("supervisor · {}", one_line(&text)), dim),
+            false => Line::styled(one_line(&text), Style::new().fg(color)),
+        };
     }
     match (&agent.detail.last_message, agent.state) {
         (Some(message), AgentState::Ready) => Line::styled(one_line(first_line(message)), dim),

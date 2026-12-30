@@ -135,8 +135,8 @@ pub enum LedgerEvent {
         /// The message this one answers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
-        /// Set on a report: tam wrote it, not the agent of `from`, to tell the
-        /// agent that started that member how it goes.
+        /// Set on a report: tam wrote it, to tell the agent of `to` how `from`
+        /// (a member, a chat, a project) goes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<ReportKind>,
         timestamp: u64,
@@ -468,6 +468,10 @@ struct State {
     /// Seconds without a turn after which autoclean closes a chat (`None`:
     /// off), set by the daemon from `[chat] autoclean`. In memory only.
     chat_limit: Option<u64>,
+    /// How many agents of a project may run at once when it has no number of
+    /// its own, set by the daemon from `[project] agents`. In memory only.
+    project_agents: u32,
+    projects_root: PathBuf,
 }
 
 /// What Claude's files say of a chat's session (see `crate::sessions`).
@@ -541,7 +545,11 @@ impl Ledger {
         let lock = lock_exclusive(&sibling(path, ".lock"))?;
 
         let mut report = LoadReport::default();
-        let mut state = State::default();
+        let mut state = State {
+            project_agents: crate::project::AGENTS,
+            projects_root: crate::project::root(path),
+            ..State::default()
+        };
         let mut migration = Migration::default();
         let mut seq = 0;
         if path.exists() {
@@ -1025,13 +1033,13 @@ impl Ledger {
         Some(task.member_label(&member))
     }
 
-    /// How messages name a member (its label) or a chat (its id: it always
-    /// resolves back to the chat, which a name may not).
+    /// How messages name a member (its label), a chat (its id: it always
+    /// resolves back to the chat, which a name may not) or a project (its
+    /// name).
     pub fn message_label(&self, id: &str) -> Option<String> {
-        match self.member_label(id) {
-            Some(label) => Some(label),
-            None => self.state.chats.contains_key(id).then(|| id.to_string()),
-        }
+        let chat = || self.state.chats.contains_key(id).then(|| id.to_string());
+        let project = || self.project(id).map(|p| p.name);
+        self.member_label(id).or_else(chat).or_else(project)
     }
 
     /// Record a message to member (or chat) `to`, from member (or chat)
@@ -1047,8 +1055,8 @@ impl Ledger {
         self.record_message(from, to, text, hop, reply_to, None)
     }
 
-    /// Record a report about member `from`, which may be gone, to the member
-    /// (or chat) `to` that started it.
+    /// Record a report about `from` (a member, a chat, a project), which may
+    /// be gone, to the member (or chat) `to`.
     pub fn send_report(
         &mut self,
         from: &str,
@@ -1099,18 +1107,19 @@ impl Ledger {
         Ok(true)
     }
 
-    /// Whether member `member` still owes a result to the member (or chat)
-    /// `starter` that started it: no report of a turn it finished went out
-    /// since `starter` last wrote to it, or at all.
-    pub fn owes_result(&self, member: &str, starter: &str) -> bool {
+    /// Whether member (or chat) `member` still owes a result to `reader`: no
+    /// report of a turn it finished went out since that one last wrote to it,
+    /// or at all when it is the one that started it.
+    pub fn owes_result(&self, member: &str, reader: &str) -> bool {
         let last = |to: &str, from: &str, report: Option<ReportKind>| {
             let mut messages = self.state.history(to)?.messages.iter().rev();
             messages
                 .find(|m| m.from.as_deref() == Some(from) && m.report == report)
                 .map(|m| m.seq)
         };
-        let result = last(starter, member, Some(ReportKind::Finished));
-        result.is_none() || result < last(member, starter, None)
+        let result = last(reader, member, Some(ReportKind::Finished));
+        let started = self.starter_id(member) == Some(reader);
+        (started && result.is_none()) || result < last(member, reader, None)
     }
 
     /// Record that a message reached its recipient's agent. Returns the
@@ -4036,9 +4045,13 @@ mod tests {
         let path = tmp.path().join("ledger.jsonl");
         let mut ledger = open(&tmp);
         let a = create(&mut ledger, "a", "/w/a");
-        let b = create(&mut ledger, "b", "/w/b");
+        let other = create(&mut ledger, "other", "/w/other");
+        let member = new_member("app", "b", "/w/b");
+        let b = ledger.create_task_by("b", &[member], Some(&a), None);
+        let b = b.unwrap().members[0].id.clone();
         let finished = ReportKind::Finished;
         assert!(ledger.owes_result(&b, &a), "it never gave one");
+        assert!(!ledger.owes_result(&b, &other), "it did not start it");
         let first = ledger.send_report(&b, &a, "one", 1, finished).unwrap();
         assert_eq!((first.report, first.reply_to), (Some(finished), None));
         assert!(!ledger.owes_result(&b, &a));

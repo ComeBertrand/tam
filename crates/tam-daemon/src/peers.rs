@@ -12,15 +12,19 @@
 //! started itself (`tam new`). What changes by the second (what the peers'
 //! agents are doing) and changes in between are for `tam peers`.
 //!
-//! Except when a member joins, or tasks merge or split, which changes who an
-//! agent works with: the agents of the members involved are told at their next
-//! prompt or tool call (`change_note`), with the note as it is then.
+//! Except when a member joins, tasks merge or split, or its project changes,
+//! which changes who an agent works with: those that run are told at their next
+//! prompt or tool call (`daemon.rs`, `Change`), with the note as it is then
+//! where the change calls for it.
+//!
+//! The chat that supervises a project gets another note: `project.rs`.
 
 use std::path::{Path, PathBuf};
 
-use tam_proto::{ChatInfo, MemberInfo, TaskBrief, TaskInfo};
+use tam_proto::{ChatInfo, MemberInfo, ProjectInfo, TaskBrief, TaskInfo};
 
 use crate::ledger::{Ledger, Owner};
+use crate::project;
 
 /// How many peers the note lists at most, and how many members the agent
 /// started; `tam peers` and `tam ps` list them all.
@@ -51,13 +55,18 @@ const REPORTS: &str = "tam tells you how they go in messages that wake you (the 
                        that ends before its work is done): end your turn rather than poll them. \
                        tam diff <name> --turn shows what one changed in its last turn.";
 
-/// The note for the agent of member (or chat) `id`, as the ledger is now;
-/// `readable` are the other members' worktrees the agent was given read
-/// access to. `None` for an unknown id.
+/// The note for the agent of member (or chat) `id`, as the ledger is now, but
+/// for a chat that supervises a project; `readable` are the worktrees it can
+/// read (`daemon/access.rs`). `None` for an unknown id.
 pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<String> {
     let mut started = started_note(ledger, id);
+    let project = ledger.project_of(id);
     if let Some(chat) = ledger.chat(id) {
-        return Some(chat_note(&chat) + &started);
+        let mut out = chat_note(&chat);
+        if let Some(project) = &project {
+            out.push_str(&project::member_note(project, "chat", false));
+        }
+        return Some(out + &started);
     }
     if !started.is_empty() {
         started.push_str(&format!("\n{REPORTS}"));
@@ -75,8 +84,16 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
     out.push_str(&access_note(&peers, readable));
     out.push_str(&brief_note(&brief, &member));
     out.push_str(MEMBER_SHELLS);
-    if let Some(starter) = ledger.starter(id) {
+    let starter = ledger.starter(id);
+    let same = project.as_ref().is_some_and(|project| {
+        let started = starter.as_ref().map(Owner::id);
+        started == Some(project.supervisor.as_str())
+    });
+    if let Some(starter) = starter.filter(|_| !same) {
         out.push_str(&starter_note(&starter, &ledger.address_of(id, &starter)));
+    }
+    if let Some(project) = &project {
+        out.push_str(&project::member_note(project, "task", same));
     }
     out.push_str(&started);
     Some(out)
@@ -98,22 +115,29 @@ fn starter_note(starter: &Owner, address: &str) -> String {
 
 /// How to name a chat to an agent: its id, which always resolves, and its
 /// name or title when it has one.
-fn chat_name(chat: &ChatInfo) -> String {
+pub fn chat_name(chat: &ChatInfo) -> String {
     match chat.label() {
         label if label == chat.id => format!("chat {}", chat.id),
         label => format!("chat {} (\"{label}\")", chat.id),
     }
 }
 
+/// What a chat's agent is, in a sentence.
+pub fn chat_is(chat: &ChatInfo) -> String {
+    format!(
+        "This session is the agent of {}, on the main checkout of repository {}.",
+        chat_name(chat),
+        chat.repo
+    )
+}
+
 /// The note for a chat's agent: what it is, and what it can count on when
 /// it hands work to a task.
 fn chat_note(chat: &ChatInfo) -> String {
     format!(
-        "[tam] This session is the agent of {}, on the main checkout of repository {}. The \
-         tasks you start with tam new, each a worktree of its own with its own agent, know that \
-         you started them. {REPORTS}\n{CHAT_SHELLS}",
-        chat_name(chat),
-        chat.repo
+        "[tam] {} The tasks you start with tam new, each a worktree of its own with its own \
+         agent, know that you started them. {REPORTS}\n{CHAT_SHELLS}",
+        chat_is(chat)
     )
 }
 
@@ -138,7 +162,7 @@ fn started_note(ledger: &Ledger, id: &str) -> String {
     out
 }
 
-fn member_line(address: &str, member: &MemberInfo) -> String {
+pub fn member_line(address: &str, member: &MemberInfo) -> String {
     format!(
         "\n- {address} ({}): repo {}, branch {}, worktree {}",
         member.id,
@@ -148,8 +172,7 @@ fn member_line(address: &str, member: &MemberInfo) -> String {
     )
 }
 
-/// Which of the peers' worktrees the agent can read: those it was given
-/// when it started (a member that joined since is not among them).
+/// Which of the peers' worktrees the agent can read: those that are there.
 fn access_note(peers: &[(String, &MemberInfo)], readable: &[PathBuf]) -> String {
     let names: Vec<&str> = peers
         .iter()
@@ -221,33 +244,20 @@ fn note(task: &TaskInfo, member: &MemberInfo, peers: &[(String, &MemberInfo)]) -
     out
 }
 
-/// What the agent of member `id` is told after joins, merges or splits
-/// changed its task or peers: what changed (`changes`, oldest first), then its note
-/// as the ledger is now (`readable`: as `session_note` takes it). `None`
-/// for an unknown member.
-pub fn change_note(
-    ledger: &Ledger,
-    id: &str,
-    readable: &[PathBuf],
-    changes: &[String],
-) -> Option<String> {
-    let note = session_note(ledger, id, readable)?;
-    let mut out = changes.join("\n");
-    out.push('\n');
-    out.push_str(&note);
-    Some(out)
-}
-
 /// What an agent is told when the answer to its question came from the agent
-/// of `by`, which started it: Claude shows it as the user's.
-pub fn answered_by(by: &str) -> String {
-    format!("[tam] This answer is from the agent of {by}, which started you, not from the user.")
+/// of `by`, which started it, or supervises its project (`supervised`): Claude
+/// shows it as the user's.
+pub fn answered_by(by: &str, supervised: Option<&ProjectInfo>) -> String {
+    let why = match supervised {
+        Some(project) => format!("which supervises project {}", project.name),
+        None => "which started you".into(),
+    };
+    format!("[tam] This answer is from the agent of {by}, {why}, not from the user.")
 }
 
 /// What a member of `task` is told when `new` members join it (`tam new
 /// --join`, `tam adopt --join`), each with the name to give `tam msg` from
-/// there. It cannot read their worktrees yet: what an agent may read is set
-/// when it starts.
+/// there.
 pub fn joined(task: &str, new: &[(String, &MemberInfo)]) -> String {
     let mut out = format!("[tam] New in this task ({task}):");
     for (address, member) in new {
@@ -256,14 +266,8 @@ pub fn joined(task: &str, new: &[(String, &MemberInfo)]) -> String {
     let Some((example, _)) = new.first() else {
         return out;
     };
-    let its = if new.len() == 1 {
-        "its worktree"
-    } else {
-        "their worktrees"
-    };
     out.push_str(&format!(
-        "\nTo message {}: tam msg {example} \"<text>\". You can read {its} once your agent is \
-         started again, not before.",
+        "\nTo message {}: tam msg {example} \"<text>\".",
         if new.len() == 1 { "it" } else { "one" }
     ));
     out
@@ -365,6 +369,25 @@ pub fn split_off(before: &str, id: &str, task: &str) -> String {
     )
 }
 
+/// What an agent that runs is told of `changes`, in `room` characters: the
+/// latest ones that fit, then its whole `note`, which says how things are.
+pub fn told(changes: Vec<String>, note: Option<String>, room: usize) -> Option<String> {
+    // With its line break.
+    let length = |text: &str| project::length(text) + 1;
+    let mut room = room.saturating_sub(note.as_deref().map_or(0, length));
+    let mut told = Vec::new();
+    for change in changes.into_iter().rev() {
+        let Some(left) = room.checked_sub(length(&change)) else {
+            break;
+        };
+        room = left;
+        told.push(change);
+    }
+    told.reverse();
+    told.extend(note);
+    (!told.is_empty()).then(|| told.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +416,19 @@ mod tests {
             snooze: None,
             project: None,
         }
+    }
+
+    #[test]
+    fn the_oldest_changes_make_room_for_the_note() {
+        let changes = || vec!["one".to_string(), "two".into(), "three".into()];
+        let told = |note: Option<&str>, room| told(changes(), note.map(str::to_string), room);
+        let all = "one\ntwo\nthree\nwhole note";
+        assert_eq!(told(Some("whole note"), 100).unwrap(), all);
+        for (room, some) in [(12, "whole note"), (17, "three\nwhole note")] {
+            assert_eq!(told(Some("whole note"), room).unwrap(), some);
+        }
+        assert_eq!(told(None, 100).unwrap(), "one\ntwo\nthree");
+        assert_eq!(told(None, 2), None);
     }
 
     #[test]
@@ -600,13 +636,11 @@ mod tests {
             joined("feat", &[("docs".into(), &docs)]),
             "[tam] New in this task (feat):\n\
              - docs (m-3): repo docs, branch feat, worktree /w/docs--feat\n\
-             To message it: tam msg docs \"<text>\". You can read its worktree once your agent \
-             is started again, not before."
+             To message it: tam msg docs \"<text>\"."
         );
         let both = joined("feat", &[("docs".into(), &docs), ("feat/web".into(), &web)]);
         assert!(both.contains("\n- feat/web (m-2): repo frontend"), "{both}");
         assert!(both.contains("To message one: tam msg docs"), "{both}");
-        assert!(both.contains("You can read their worktrees once"), "{both}");
     }
 
     #[test]

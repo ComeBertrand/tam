@@ -215,6 +215,7 @@ async fn what_a_snooze_is_for() {
             into: "one".into(),
             from: vec!["two".into()],
             name: None,
+            by: None,
         })
         .await;
     let Response::Moved { tasks, .. } = merged else {
@@ -226,6 +227,7 @@ async fn what_a_snooze_is_for() {
         .request(&Request::SplitMember {
             member: two.members[1].id.clone(),
             name: Some("web".into()),
+            by: None,
         })
         .await;
     assert!(matches!(split, Response::Moved { .. }), "{split:?}");

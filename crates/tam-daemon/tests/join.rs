@@ -25,19 +25,20 @@ async fn the_agents_of_a_task_are_told_who_joined() {
     let note = note.expect("told at its next tool call");
     let change = format!(
         "[tam] New in this task (feat):\n- web ({}): repo web, branch feat, worktree {}\nTo \
-         message it: tam msg web \"<text>\". You can read its worktree once your agent is started \
-         again, not before.\n[tam] This session is the agent of api",
+         message it: tam msg web \"<text>\".\n[tam] This session is the agent of api",
         joined.id,
         joined.dir.display()
     );
     assert!(note.starts_with(&change), "{note}");
-    assert!(!note.contains("\nYou can read the"), "{note}");
+    // Its agent started before that one joined: tam lets it read there all the
+    // same (`access.rs`).
+    let reads = "\nYou can read the other members' worktrees, not edit them.";
+    assert!(note.contains(reads), "{note}");
     // Once.
     let again = conn.hook(&first.id, "PostToolUse", read.clone()).await;
     assert_eq!(again, None);
 
-    // The one that joined is told all of it as its session starts, and it was
-    // given what it may read by then.
+    // The one that joined is told all of it as its session starts.
     world.run(&mut conn, &joined.id).await;
     let prompt = json!({ "prompt": "go" });
     let told = conn.hook(&joined.id, "UserPromptSubmit", prompt.clone());
@@ -66,10 +67,7 @@ async fn the_agents_of_a_task_are_told_who_joined() {
     }
     let note = conn.hook(&joined.id, "SessionStart", json!({ "source": "compact" }));
     let note = note.await.expect("the start note");
-    assert!(
-        note.contains("You can read the worktrees of api, not"),
-        "{note}"
-    );
+    assert!(note.contains(reads), "{note}");
 
     // A session that starts meanwhile has the whole note: nothing is left.
     let dir = world.root.join("w").join("late");

@@ -131,6 +131,7 @@ async fn the_daemon_logs_what_it_did_and_how_long_it_took() {
             env: Default::default(),
             from: None,
             project: None,
+            starts: false,
         })
         .await;
     let Response::Task { task, .. } = created else {

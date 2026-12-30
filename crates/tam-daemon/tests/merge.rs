@@ -176,17 +176,20 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
         into: "back".into(),
         from: vec!["back".into()],
         name: None,
+        by: None,
     };
     assert!(conn.refused(into_itself).await.contains("itself"));
     let unknown = Request::MergeTasks {
         into: "back".into(),
         from: vec!["nope".into()],
         name: None,
+        by: None,
     };
     assert!(conn.refused(unknown).await.contains("'nope' not found"));
     let only = Request::SplitMember {
         member: "front".into(),
         name: Some("x".into()),
+        by: None,
     };
     assert!(conn.refused(only).await.contains("only member"));
 
@@ -197,6 +200,7 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
         into: "back".into(),
         from: vec!["front".into(), "docs".into()],
         name: None,
+        by: None,
     };
     let (tasks, moved, previous, notified) = match conn.request(&merge).await {
         Response::Moved {
@@ -289,6 +293,7 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     let split = Request::SplitMember {
         member: "back/front".into(),
         name: None,
+        by: None,
     };
     let (tasks, moved, previous, notified) = match conn.request(&split).await {
         Response::Moved {
@@ -337,6 +342,7 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
         into: "back".into(),
         from: vec!["front".into()],
         name: None,
+        by: None,
     })
     .await;
     let other = root.join("other");
@@ -356,6 +362,7 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     let default = Request::SplitMember {
         member: front.clone(),
         name: None,
+        by: None,
     };
     let message = conn.refused(default).await;
     assert!(
@@ -365,11 +372,13 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     let taken = Request::SplitMember {
         member: front.clone(),
         name: Some("back".into()),
+        by: None,
     };
     assert!(conn.refused(taken).await.contains("'back' already exists"));
     let blank = Request::SplitMember {
         member: front.clone(),
         name: Some(" ".into()),
+        by: None,
     };
     assert!(conn.refused(blank).await.contains("needs a name"));
 
@@ -378,6 +387,7 @@ async fn merge_and_split_move_members_and_tell_their_agents() {
     let named = Request::SplitMember {
         member: front.clone(),
         name: Some("solo".into()),
+        by: None,
     };
     assert!(matches!(conn.request(&named).await, Response::Moved { .. }));
     assert!(dirs.join("solo").join("scratch").is_dir());

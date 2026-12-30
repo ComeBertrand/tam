@@ -10,6 +10,7 @@ pub mod inbox;
 pub mod ledger;
 pub mod notify;
 pub mod peers;
+pub mod project;
 pub mod provider;
 pub mod pty;
 pub mod scope;

@@ -25,6 +25,7 @@ use crate::background;
 use crate::inbox::{self, Handover, Inbox, PromptOrigin, ReplyOutcome};
 use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
+use crate::project;
 use crate::provider;
 use crate::pty::{write_pty, CatchUp, Pty};
 use crate::scope;
@@ -33,14 +34,17 @@ use crate::shell::{self, Place, Shell};
 use crate::turns::{Started, Turns, HOLD};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
+mod access;
 mod ask;
 mod projects;
 mod reports;
 mod seen;
 mod snooze;
+mod supervisor;
 mod turns;
 
 use reports::{Gone, Reports};
+use supervisor::Supervision;
 
 pub struct Daemon {
     socket_path: PathBuf,
@@ -51,6 +55,8 @@ pub struct Daemon {
     autoclean_every: Duration,
     background_hold: Duration,
     report_after: Duration,
+    quiet_after: Duration,
+    project_agents: Option<u32>,
     keep_turns: Option<u32>,
     hold_turns: Duration,
     idle_timeout: Duration,
@@ -91,13 +97,16 @@ struct DaemonState {
     background_hold: Duration,
     /// Message delivery state (the messages are in the ledger).
     inbox: Inbox,
-    /// What the agents that started members are to be told of them.
+    /// What the agents that started others, or supervise a project, are to be
+    /// told of them.
     reports: Reports,
+    supervision: Supervision,
     /// The members' turns kept for `tam diff --turn`.
     turns: Turns,
-    /// What changed in a member's task since its agent last heard (a member
-    /// that joined, merge, split), by member id: told at its next prompt or tool call.
-    peer_changes: HashMap<String, Vec<String>>,
+    /// What changed for an agent since it last heard (a member that joined its
+    /// task, a merge, a split, its project), by member or chat id: told at its
+    /// next prompt or tool call.
+    peer_changes: HashMap<String, Vec<Change>>,
     /// The answers other agents gave, by the agent that asked, until it is
     /// told whose they are.
     answered: HashMap<String, ask::Answered>,
@@ -145,6 +154,8 @@ impl Daemon {
             autoclean_every: autoclean::INTERVAL,
             background_hold: background::HOLD,
             report_after: reports::SETTLE,
+            quiet_after: supervisor::QUIET,
+            project_agents: None,
             keep_turns: None,
             hold_turns: HOLD,
             idle_timeout: IDLE_TIMEOUT,
@@ -181,10 +192,24 @@ impl Daemon {
         self
     }
 
-    /// Tell the agent that started another how its turn ended `after` that
-    /// instead of [`reports::SETTLE`].
+    /// Tell who started an agent, and its project's supervisor, how its turn
+    /// ended `after` that instead of [`reports::SETTLE`].
     pub fn report_after(mut self, after: Duration) -> Self {
         self.report_after = after;
+        self
+    }
+
+    /// Tell the chat that supervises a project `after` that long with nothing
+    /// running in it instead of [`supervisor::QUIET`].
+    pub fn quiet_after(mut self, after: Duration) -> Self {
+        self.quiet_after = after;
+        self
+    }
+
+    /// How many agents of a project may run at once when it has no number of
+    /// its own, whatever `[project] agents` says.
+    pub fn project_agents(mut self, agents: u32) -> Self {
+        self.project_agents = Some(agents);
         self
     }
 
@@ -305,6 +330,7 @@ impl Daemon {
             background_hold: self.background_hold,
             inbox: Inbox::default(),
             reports: Reports::new(self.report_after),
+            supervision: Supervision::new(self.project_agents, self.quiet_after),
             turns,
             peer_changes: HashMap::new(),
             answered: HashMap::new(),
@@ -312,8 +338,10 @@ impl Daemon {
             activity: activity.clone(),
         }));
 
-        // Snoozes that ended while no daemon ran, before a client sees them.
+        // Snoozes that ended while no daemon ran, and what the config says of
+        // projects, before a client sees them.
         state.lock().await.wake_due();
+        supervisor::read_agent_limit(&state).await;
         // Chats past their time are closed before any client sees them.
         let mut autoclean = self.autoclean.clone();
         clean_chats(&state, &mut autoclean).await;
@@ -476,6 +504,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
         // What runs in the shells, and where they are.
         state.watch_shells();
         state.wake_due();
+        state.wake_returned();
 
         // Check for state changes
         let changes: Vec<(String, AgentState, AgentState, Duration)> = state
@@ -518,6 +547,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
         state.see_viewed();
         state.holds_over(notify_config.as_ref());
         state.send_reports();
+        state.watch_projects(notify_config.as_ref());
 
         // Auto-shutdown: if no agents, shells and clients, start countdown
         let has_agents = !state.agents.is_empty() || !state.shells.is_empty();
@@ -560,6 +590,7 @@ async fn state_monitor(state_arc: Arc<Mutex<DaemonState>>, notify_config: Option
             let event_tx = state.event_tx.clone();
             // Release lock before disk IO
             drop(state);
+            supervisor::read_agent_limit(&state_arc).await;
 
             // Phase 2: do file IO outside the lock
             let results: Vec<_> = jobs
@@ -603,9 +634,9 @@ impl DaemonState {
         let _ = self.event_tx.send(event);
     }
 
-    /// Notify the user of an agent's change of state, if the config says to
-    /// and neither its task or chat nor its project is snoozed. Returns
-    /// whether it did.
+    /// Notify the user of an agent's change of state, if the config says to,
+    /// neither its task or chat nor its project is snoozed, and it does not wait
+    /// for its project's supervisor. Returns whether it did.
     fn notify(
         &self,
         config: Option<&NotifyConfig>,
@@ -613,7 +644,8 @@ impl DaemonState {
         new: AgentState,
         info: &AgentInfo,
     ) -> bool {
-        let heard = config.filter(|_| !self.is_snoozed(&info.id));
+        let theirs = info.detail.with_supervisor || self.is_snoozed(&info.id);
+        let heard = config.filter(|_| !theirs);
         heard.is_some_and(|config| {
             let name = match self.ledger.chat(&info.id) {
                 Some(chat) => chat.label(),
@@ -662,10 +694,12 @@ impl DaemonState {
         }
     }
 
-    /// An agent's info, with the task of its member (none for a chat's).
+    /// An agent's info, with the task of its member (none for a chat's), and
+    /// whom it waits for.
     fn agent_info(&self, id: &str) -> Option<AgentInfo> {
         let agent = self.agents.get(id)?;
         let mut info = agent.info(id);
+        info.detail.with_supervisor = self.with_supervisor(id);
         info.task = agent
             .owner()
             .and_then(|m| self.ledger.member_task(m))
@@ -684,7 +718,7 @@ impl DaemonState {
         for (id, exit_code) in exited {
             info!(id = %id, exit_code = %exit_code, "agent exited");
             // By itself: nobody stopped it.
-            if exit_code != 0 {
+            if exit_code != 0 && !self.crash_is_supervisors(&id, exit_code) {
                 self.wake_agent(&id, "crash");
             }
             if let Some(agent) = self.agents.remove(&id) {
@@ -758,8 +792,7 @@ impl DaemonState {
     }
 
     /// An agent was removed from the table: emit `AgentExited`, record the
-    /// end of its member's (or chat's) run, and see whether the agent that
-    /// started the member is to be told.
+    /// end of its member's (or chat's) run, and see who is to be told.
     fn agent_gone(&mut self, id: &str, agent: &Agent, gone: Gone) {
         let exit_code = gone.code();
         let mut fields = agent.run_summary();
@@ -783,6 +816,9 @@ impl DaemonState {
         };
         self.peer_changes.remove(member);
         self.answered.remove(member);
+        if matches!(gone, Gone::Exited(_)) {
+            self.supervision.agent_lost(member);
+        }
         self.report_gone(member, agent, gone);
         match self
             .ledger
@@ -1317,6 +1353,11 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             payload,
             env,
         } => {
+            let granted = access::granted(state, &agent_id, &event, payload.as_ref()).await;
+            if let Some(output) = granted {
+                // It asks nobody: it goes on as if it had not asked.
+                return Response::HookOutput { output };
+            }
             let turn = handle_inbox_hook(state, &agent_id, &event, payload.as_ref()).await;
             let snapshot = turn.map(|turn| (turn.hold, turns::take(state, turn, env)));
             handle_answer_hook(state, &agent_id, &event, payload.as_ref()).await;
@@ -1498,6 +1539,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             env,
             from,
             project,
+            starts,
         } => {
             let new = NewMembers {
                 task,
@@ -1506,17 +1548,21 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 join,
                 from,
                 project,
+                starts,
             };
             handle_create_members(state, new, env).await
         }
         Request::ListTurns { member } => turns::handle_list(state, &member).await,
         Request::GetBrief { task } => handle_get_brief(state, &task).await,
         Request::SetBrief { task, brief } => handle_set_brief(state, &task, brief).await,
-        Request::MergeTasks { into, from, name } => {
-            handle_merge_tasks(state, &into, &from, name.as_deref()).await
-        }
-        Request::SplitMember { member, name } => {
-            handle_split_member(state, &member, name.as_deref()).await
+        Request::MergeTasks {
+            into,
+            from,
+            name,
+            by,
+        } => handle_merge_tasks(state, &into, &from, name.as_deref(), by.as_deref()).await,
+        Request::SplitMember { member, name, by } => {
+            handle_split_member(state, &member, name.as_deref(), by.as_deref()).await
         }
         Request::WaitAnswer { .. } => Response::Error {
             message: "wait_answer should be handled by connection handler".into(),
@@ -1569,7 +1615,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::KeepChat { chat, keep } => {
             handle_change_chat(state, &chat, |ledger, id| ledger.keep_chat(id, keep)).await
         }
-        Request::CloseChat { chat } => handle_close_chat(state, &chat).await,
+        Request::CloseChat { chat, from } => handle_close_chat(state, &chat, from.as_deref()).await,
         Request::ChatHistory { dir, provider } => handle_chat_history(state, provider, dir).await,
         Request::ResolveTarget { target, from } => {
             handle_resolve_target(state, &target, from.as_deref()).await
@@ -1661,6 +1707,9 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         mut launch,
         prepared,
     } = spec;
+    if from.is_some() {
+        supervisor::read_agent_limit(state).await;
+    }
     // Before the lock: it reads and writes files. A member's directory is
     // checked again under it.
     let prepared = match prepared {
@@ -1740,17 +1789,23 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
         ("TAM_SOCKET", socket_path.as_str()),
     ];
 
+    if from.is_some() {
+        // The agent that supervises a project does not count in its limit.
+        let project = member.as_deref().and_then(|m| {
+            let project = state.ledger.project_of(m)?;
+            (project.supervisor != m).then_some(project.id)
+        });
+        if let Some(message) = project.and_then(|project| state.no_room(&project, 1)) {
+            return Response::Error { message };
+        }
+    }
+
     // A member's task directory is there for any agent; Claude and pi
-    // agents are also told what they may reach, the task directory and the
-    // other members' worktrees, read only (see `brief::access`).
+    // agents are also told what they may reach (see `daemon/access.rs`).
     let access = member
         .as_deref()
-        .and_then(|member| state.member_access(member))
+        .map(|member| state.access(member))
         .filter(|_| provider::grants_access(&provider));
-    let readable = access
-        .as_ref()
-        .map(|a| a.read_only.clone())
-        .unwrap_or_default();
     let resolved = Arc::from(prepared.provider(access));
     let started = Instant::now();
     let spawned = Agent::spawn(
@@ -1782,7 +1837,6 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
             info!(id = %id, provider = %provider, dir = %dir.display(), "spawned agent");
             let by = state.sender_member(from.as_deref());
             agent.set_owner(member.clone());
-            agent.set_readable(readable);
             agent.set_hold(state.background_hold);
             agent.set_prompt_given(prompt.is_some() && by.is_some());
             state.agents.insert(id.clone(), agent);
@@ -2024,6 +2078,8 @@ async fn handle_hook_event(
     let before = agent.info(agent_id).detail;
     let was = agent.current_state();
     let context_before = agent.context_percent();
+    let was_with_supervisor = state.with_supervisor(agent_id);
+    let agent = state.agents.get_mut(agent_id).expect("found above");
     let Some(result) = agent.handle_hook_event(event, payload) else {
         return Response::Error {
             message: format!("unknown hook event '{}' for agent '{}'", event, agent_id),
@@ -2040,7 +2096,6 @@ async fn handle_hook_event(
         detail.pending.as_ref(),
     );
 
-    let changed = detail != before;
     // Reported with the hook (pi's), not read by the context monitor.
     let context = agent
         .context_percent()
@@ -2049,7 +2104,10 @@ async fn handle_hook_event(
         .owner()
         .zip(agent.resumable_session())
         .map(|(member, session)| (member.to_string(), session.to_string()));
-    if changed {
+    // First: whom it waits for now depends on it.
+    state.report_hook(agent_id, event, payload, need);
+    let with_supervisor = state.with_supervisor(agent_id);
+    if detail != before || with_supervisor != was_with_supervisor {
         if let Some(info) = state.agent_info(agent_id) {
             state.broadcast(Event::AgentUpdated {
                 id: agent_id.to_string(),
@@ -2070,14 +2128,15 @@ async fn handle_hook_event(
         state.user_answered(agent_id);
     }
     if let Some(need) = need {
-        state.wake_for(agent_id, need);
+        state.needs(agent_id, need);
     }
-    state.report_hook(agent_id, event, payload, need);
-    let notes = [
-        state.take_answer_note(agent_id, event, payload),
-        state.take_peer_note(agent_id, event, payload),
-    ];
-    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    let answer = state.take_answer_note(agent_id, event, payload);
+    let length = answer
+        .as_deref()
+        .map_or(0, |note| project::length(note) + 2);
+    let room = project::MAX_CONTEXT.saturating_sub(length);
+    let changes = state.take_peer_note(agent_id, event, payload, room);
+    let notes: Vec<String> = [answer, changes].into_iter().flatten().collect();
     if !notes.is_empty() {
         return Response::HookContext {
             context: notes.join("\n\n"),
@@ -2086,10 +2145,8 @@ async fn handle_hook_event(
     // Whenever a session starts (resumed, cleared, compacted too): what its
     // task is now, and its peers.
     if event == "SessionStart" {
-        let note = state.agents.get(agent_id).and_then(|agent| {
-            crate::peers::session_note(&state.ledger, agent.owner()?, agent.readable())
-        });
-        if let Some(context) = note {
+        let owner = state.agents.get(agent_id).and_then(Agent::owner);
+        if let Some(context) = owner.and_then(|owner| state.session_note(owner)) {
             return Response::HookContext { context };
         }
     }
@@ -2175,6 +2232,13 @@ async fn handle_drop_task(state: &Arc<Mutex<DaemonState>>, name: &str, how: &Dro
                 message: format!("task '{}' not found", name),
             };
         };
+        let refused = how
+            .by
+            .as_deref()
+            .and_then(|by| state.may_not_drop(by, name, how.force));
+        if let Some(message) = refused {
+            return Response::Error { message };
+        }
         let dirs: Vec<PathBuf> = task.members.iter().map(|m| m.dir.clone()).collect();
         if !state.dropping.insert(name.to_string()) {
             return Response::Error {
@@ -2205,13 +2269,19 @@ async fn handle_drop_task(state: &Arc<Mutex<DaemonState>>, name: &str, how: &Dro
         Err(response) => return response,
     };
     let members = state.ledger.member_ids(name);
-    let farewells = state.farewells(&members, how.by.as_deref());
+    let project = state.ledger.task(name).and_then(|t| t.project);
+    let by = how.by.as_deref();
+    let who = state.who(by);
+    let farewells = state.farewells(&members, by, &who);
     if let Err(e) = state.ledger.drop_task(name, removal.deleted) {
         return Response::Error {
             message: format!("cannot record the drop of '{name}': {e:#}; drop it again to finish"),
         };
     }
-    state.report_dropped(&members, farewells);
+    let told = state.report_dropped(&members, farewells);
+    if let Some(project) = project {
+        state.dropped_from(&project, &told, by, &format!("{who} dropped task {name}."));
+    }
     removal.warnings.extend(state.retire_task_dir(name));
     for warning in &removal.warnings {
         warn!(task = %name, "{warning}");
@@ -2338,6 +2408,13 @@ async fn handle_drop_member(
     let label = task.member_label(&member);
     let is_last = {
         let mut guard = state.lock().await;
+        let refused = how
+            .by
+            .as_deref()
+            .and_then(|by| guard.may_not_drop(by, &task.name, how.force));
+        if let Some(message) = refused {
+            return Response::Error { message };
+        }
         if !guard.dropping.insert(task.name.clone()) {
             return Response::Error {
                 message: format!("task '{}' is already being dropped", task.name),
@@ -2389,7 +2466,9 @@ async fn handle_drop_member(
         Err(response) => return response,
     };
     let dropped = std::slice::from_ref(&member.id);
-    let farewells = state.farewells(dropped, how.by.as_deref());
+    let by = how.by.as_deref();
+    let who = state.who(by);
+    let farewells = state.farewells(dropped, by, &who);
     let info = match state.ledger.drop_member(&member.id) {
         Ok(info) => info,
         Err(e) => {
@@ -2400,7 +2479,10 @@ async fn handle_drop_member(
             }
         }
     };
-    state.report_dropped(dropped, farewells);
+    let told = state.report_dropped(dropped, farewells);
+    if let Some(project) = &info.project {
+        state.dropped_from(project, &told, by, &format!("{who} dropped {label}."));
+    }
     for warning in &removal.warnings {
         warn!(member = %member.id, "{warning}");
     }
@@ -2838,12 +2920,15 @@ async fn handle_adopt_worktree(
     }
     let task = state.ledger.task(&task.name).unwrap_or(task);
     info!(task = %task.name, member = %id, dir = %member.dir.display(), "worktree adopted");
+    let ids = [id];
     if join.is_some() {
         state.broadcast(Event::TaskUpdated { task: task.clone() });
-        state.note_joined(&task, &[id]);
+        state.note_joined(&task, &ids);
     } else {
         state.broadcast(Event::TaskCreated { task: task.clone() });
     }
+    let by = state.sender_member(from);
+    state.in_project_now(&task, &ids, by.as_deref());
     let runs = state.ledger.runs(&task.name);
     Response::Task {
         task: Box::new(task),
@@ -2894,6 +2979,8 @@ struct NewMembers {
     from: Option<String>,
     /// The project asked for, by id or name.
     project: Option<String>,
+    /// Their agents are started next.
+    starts: bool,
 }
 
 /// [`handle_create_members`], its steps timed.
@@ -2910,6 +2997,7 @@ async fn create_members(
         join,
         from: caller,
         project,
+        starts,
     } = new;
     let task = task.as_str();
     let error = |why: String| Response::Error {
@@ -2924,6 +3012,9 @@ async fn create_members(
     if join && project.is_some() {
         return error("a task that is there is in its project already".into());
     }
+    if starts && caller.is_some() {
+        supervisor::read_agent_limit(state).await;
+    }
     let project = (project.as_deref(), caller.as_deref());
     let worktrees = state.lock().await.worktrees.clone();
     let _held = worktrees.lock().await;
@@ -2934,8 +3025,19 @@ async fn create_members(
         let there = state.ledger.task(task).and_then(|t| t.project);
         state.project_for(there.as_deref().or(project.0), project.1)
     };
-    if let Err(why) = can_create(&*state.lock().await) {
-        return error(why);
+    {
+        let state = state.lock().await;
+        let project = match can_create(&state) {
+            Ok(_) if join => state.ledger.task(task).and_then(|t| t.project),
+            Ok(project) => project,
+            Err(why) => return error(why),
+        };
+        // Refused before anything is made: each start checks this too, but by
+        // then its worktree is there.
+        let by_agent = project.filter(|_| starts && caller.is_some());
+        if let Some(why) = by_agent.and_then(|p| state.no_room(&p, members.len())) {
+            return error(format!("{why}. Nothing was created."));
+        }
     }
 
     let env = (!env.is_empty()).then_some(env);
@@ -3009,6 +3111,8 @@ async fn create_members(
         info!(task = %task, "task created");
         state.broadcast(Event::TaskCreated { task: info.clone() });
     }
+    let by = by.map(str::to_string);
+    state.in_project_now(&info, &ids, by.as_deref());
     Response::Task {
         runs: state.ledger.runs(task),
         task: Box::new(info),
@@ -3091,10 +3195,7 @@ impl DaemonState {
                         "in_turn": in_turn,
                     }),
                 );
-                self.inbox.record_hop(&message.to, message.hop);
-                if message.from.is_none() {
-                    self.reset_chains(&message.to);
-                }
+                self.reached(message.from.as_deref(), &message.to, message.hop);
                 if in_turn {
                     self.inbox.delivered_this_turn(&message.to, id);
                 }
@@ -3182,7 +3283,7 @@ fn send_message(
             return Err("cannot send a message to yourself".into())
         }
         Some(sender) => {
-            let hop = state.agent_sends(sender)?;
+            let hop = state.agent_sends(sender, &recipient)?;
             let since = crate::ledger::now().saturating_sub(inbox::REPLY_WINDOW_SECS);
             let answered = state.ledger.unanswered_message(&recipient, sender, since);
             (hop, answered)
@@ -3644,20 +3745,6 @@ impl DaemonState {
         crate::brief::ensure(&self.tasks_root(), task, reference)
     }
 
-    /// What the agent of `member` may reach outside its worktree (see
-    /// `brief::access`), its task's directory made if missing. `None` when
-    /// that fails: the agent starts anyway, with its worktree only.
-    fn member_access(&self, member: &str) -> Option<provider::TaskAccess> {
-        let (task, _) = self.ledger.member(member)?;
-        match self.ensure_brief(&task) {
-            Ok(brief) => Some(crate::brief::access(&brief, &task, member)),
-            Err(e) => {
-                warn!(task = %task.name, "cannot make the task's directory: {e:#}");
-                None
-            }
-        }
-    }
-
     /// Remove the directory of a task just dropped (see `brief::retire`);
     /// what to tell the user.
     fn retire_task_dir(&self, name: &str) -> Vec<String> {
@@ -3760,9 +3847,16 @@ async fn handle_set_brief(
 // `Ledger::split_member`). One ledger append, no git, agents keep running.
 // ---------------------------------------------------------------------------
 
-/// Most changes a member's agent is told at once: the oldest go first (the
-/// note that follows them tells its task as it is now).
+/// Most changes an agent is told at once. Past that the oldest are left out,
+/// and its whole note follows the others: it tells how things are now.
 const MAX_PEER_CHANGES: usize = 5;
+
+/// What an agent that runs is told at its next prompt or tool call.
+struct Change {
+    text: String,
+    /// The note of a session start follows it, written when it is told.
+    with_note: bool,
+}
 
 impl DaemonState {
     /// Why the membership of `tasks` cannot change now: one is unknown or
@@ -3818,22 +3912,28 @@ impl DaemonState {
     /// (Claude, pi): `(member, change)`. Returns the members told.
     fn note_peer_changes(&mut self, changes: Vec<(String, String)>) -> Vec<String> {
         let mut told = Vec::new();
-        for (member, change) in changes {
-            let hooked = self
-                .agents
-                .values()
-                .any(|a| a.owner() == Some(member.as_str()) && a.inbox_hook());
-            if !hooked {
-                continue;
+        for (member, text) in changes {
+            let with_note = true;
+            if self.note_change(&member, Change { text, with_note }) {
+                told.push(member);
             }
-            let kept = self.peer_changes.entry(member.clone()).or_default();
-            kept.push(change);
-            if kept.len() > MAX_PEER_CHANGES {
-                kept.remove(0);
-            }
-            told.push(member);
         }
         told
+    }
+
+    /// Keep a change for the agent of `id` (a member or a chat), if it runs
+    /// and has hooks to be told by. Returns whether it does.
+    fn note_change(&mut self, id: &str, change: Change) -> bool {
+        if !self.agents.get(id).is_some_and(Agent::inbox_hook) {
+            return false;
+        }
+        let kept = self.peer_changes.entry(id.to_string()).or_default();
+        kept.push(change);
+        if kept.len() > MAX_PEER_CHANGES {
+            kept.remove(0);
+            kept[0].with_note = true;
+        }
+        true
     }
 
     /// Keep, for the agents of the members `task` had before, that `new`
@@ -3854,15 +3954,17 @@ impl DaemonState {
         self.note_peer_changes(changes);
     }
 
-    /// What agent `agent_id` is told at this hook of changes to its task:
-    /// at a prompt or a tool call (not a subagent's: its context is not the
-    /// session's), what changed and its note now. A session start gets the
-    /// whole note anyway: they are forgotten.
+    /// What agent `agent_id` is told at this hook of what changed for it: at a
+    /// prompt or a tool call (not a subagent's: its context is not the
+    /// session's), the changes, and its note as it is now where one of them
+    /// calls for it. A session start gets the whole note anyway: they are
+    /// forgotten.
     fn take_peer_note(
         &mut self,
         agent_id: &str,
         event: &str,
         payload: Option<&serde_json::Value>,
+        room: usize,
     ) -> Option<String> {
         let member = self.agents.get(agent_id)?.owner()?.to_string();
         let subagent = payload
@@ -3879,8 +3981,10 @@ impl DaemonState {
             _ => return None,
         }
         let changes = self.peer_changes.remove(&member)?;
-        let readable = self.agents.get(agent_id)?.readable();
-        crate::peers::change_note(&self.ledger, &member, readable, &changes)
+        let with_note = changes.iter().any(|c| c.with_note);
+        let note = with_note.then(|| self.session_note(&member)).flatten();
+        let changes = changes.into_iter().map(|c| c.text).collect();
+        crate::peers::told(changes, note, room)
     }
 
     /// Make the directories of tasks members moved into, if missing: the
@@ -3902,6 +4006,7 @@ async fn handle_merge_tasks(
     into: &str,
     from: &[String],
     name: Option<&str>,
+    by: Option<&str>,
 ) -> Response {
     let error = |why: String| Response::Error {
         message: format!("cannot merge into '{into}': {why}"),
@@ -3917,6 +4022,9 @@ async fn handle_merge_tasks(
     let _held = worktrees.lock().await;
     let mut state = state.lock().await;
     if let Some(why) = state.refuse_move(&names) {
+        return error(why);
+    }
+    if let Some(why) = state.may_not_merge(by, into, from) {
         return error(why);
     }
     let previous = state.labels(&names);
@@ -3963,6 +4071,19 @@ async fn handle_merge_tasks(
         });
     }
     let dirs = state.merge_task_dirs(&target, &sources, &task);
+    let projects = sources.iter().map(|(t, _)| t.project.clone());
+    let projects = projects.chain([target.project.clone()]).collect();
+    let named = match task.name == into {
+        true => String::new(),
+        false => format!(", which is now named {}", task.name),
+    };
+    let by = state.sender_member(by);
+    let text = format!(
+        "{} merged into task {into}{named}: {}.",
+        state.who(by.as_deref()),
+        from.join(", ")
+    );
+    state.tell_supervisors(projects, by.as_deref(), &text);
 
     let merge = crate::peers::Merge {
         into,
@@ -4002,6 +4123,7 @@ async fn handle_split_member(
     state: &Arc<Mutex<DaemonState>>,
     target: &str,
     name: Option<&str>,
+    by: Option<&str>,
 ) -> Response {
     let first = match state.lock().await.split_plan(target, name) {
         Ok(plan) => plan,
@@ -4047,6 +4169,12 @@ async fn handle_split_member(
     state.agents_moved(&moved);
     state.broadcast(Event::TaskUpdated { task: rest.clone() });
     state.ensure_moved_dirs(&[&created]);
+    let by = state.sender_member(by);
+    let text = format!(
+        "{} split {label} out of its task, into one of its own: {name}.",
+        state.who(by.as_deref())
+    );
+    state.tell_supervisors(vec![rest.project.clone()], by.as_deref(), &text);
 
     let mut changes = vec![(
         member.id.clone(),
@@ -4348,18 +4476,31 @@ impl DaemonState {
     /// its run is recorded with it), forget the chat, tell clients. Returns
     /// the agent, for the caller to kill outside the lock, and the chat as
     /// it was, with its runs. `CloseChat` and autoclean both close this way.
+    ///
+    /// `by`: the member or chat whose agent asks for it (`None`: the user, or
+    /// autoclean). `who`: who closes it, at the start of a sentence, for those
+    /// told of the chat.
     fn close_chat(
         &mut self,
         id: &str,
+        by: Option<&str>,
+        who: &str,
     ) -> (
         Option<Agent>,
         Result<(tam_proto::ChatInfo, Vec<tam_proto::RunInfo>)>,
     ) {
-        let agent = self.take_member_agent(id, None);
+        let agent = self.take_member_agent(id, by);
         let chat = self.ledger.chat(id).expect("the chat is still open");
         let runs = self.ledger.runs_of(id);
+        let ids = [id.to_string()];
+        let farewells = self.farewells(&ids, by, who);
         let closed = self.ledger.close_chat(id).map(|()| {
             self.broadcast(Event::ChatClosed { id: id.to_string() });
+            let told = self.report_dropped(&ids, farewells);
+            if let Some(project) = &chat.project {
+                let text = format!("{who} closed {}.", crate::peers::chat_name(&chat));
+                self.dropped_from(project, &told, by, &text);
+            }
             (chat, runs)
         });
         (agent, closed)
@@ -4436,6 +4577,16 @@ async fn handle_create_chat(state: &Arc<Mutex<DaemonState>>, new: NewChat) -> Re
             };
             info!(chat = %chat.id, dir = %chat.dir.display(), session = ?chat.session, "chat created");
             state.broadcast(Event::ChatCreated { chat: chat.clone() });
+            if let Some(project) = &chat.project {
+                let by = state.sender_member(from.as_deref());
+                let text = format!(
+                    "{} opened {} in the project, on the main checkout of {}.",
+                    state.who(by.as_deref()),
+                    crate::peers::chat_name(&chat),
+                    chat.repo
+                );
+                state.tell_supervisor(project, by.as_deref(), &text);
+            }
             Response::Chat {
                 chat: Box::new(chat),
                 runs: Vec::new(),
@@ -4484,7 +4635,11 @@ async fn handle_change_chat(
 /// Close a chat: stop its agent, forget the chat. Nothing on disk is
 /// touched (its directory, branch, Claude's transcript). Replies the chat
 /// as it was, once its agent is gone.
-async fn handle_close_chat(state: &Arc<Mutex<DaemonState>>, target: &str) -> Response {
+async fn handle_close_chat(
+    state: &Arc<Mutex<DaemonState>>,
+    target: &str,
+    from: Option<&str>,
+) -> Response {
     let (agent, response) = {
         let mut state = state.lock().await;
         let id = match state.ledger.resolve_chat(target) {
@@ -4505,7 +4660,9 @@ async fn handle_close_chat(state: &Arc<Mutex<DaemonState>>, target: &str) -> Res
                 ),
             };
         }
-        let (agent, closed) = state.close_chat(&id);
+        let by = state.sender_member(from);
+        let who = state.who(by.as_deref());
+        let (agent, closed) = state.close_chat(&id, by.as_deref(), &who);
         let response = match closed {
             Ok((chat, runs)) => {
                 info!(chat = %id, "chat closed");
@@ -4824,7 +4981,7 @@ async fn clean_chats(state: &Arc<Mutex<DaemonState>>, source: &mut autoclean::So
         let due = state.chats_due(crate::ledger::now());
         due.into_iter()
             .filter_map(|chat| {
-                let (agent, closed) = state.close_chat(&chat.id);
+                let (agent, closed) = state.close_chat(&chat.id, None, "tam's autoclean");
                 if closed.is_ok() {
                     let now = crate::ledger::now();
                     state.activity.record(
@@ -4963,7 +5120,8 @@ impl DaemonState {
 impl DaemonState {
     /// Why the agent `from` may not read terminal `id` (`tam output`, #122);
     /// `None`: it may. It reads shells, never an agent's terminal: those in its
-    /// task's worktrees, or for a chat those on its main checkout. As for `tam
+    /// task's worktrees, or for a chat those on its main checkout, and all of
+    /// the project it supervises. As for `tam
     /// ask`, who calls is what `$TAM_AGENT_ID` says: an agent that unsets it
     /// passes for the user.
     fn refuse_reading(&self, from: &str, id: &str) -> Option<String> {
@@ -4974,6 +5132,10 @@ impl DaemonState {
             });
         };
         let reader = self.sender_member(Some(from));
+        let supervised = reader.as_deref().and_then(|r| self.ledger.supervised_by(r));
+        if supervised.is_some_and(|project| self.shell_project(shell) == Some(project.id)) {
+            return None;
+        }
         match (reader.and_then(|r| self.ledger.owner(&r)), shell.place()) {
             (Some(Owner::Member(task, _)), Place::Member(member))
                 if task.members.iter().any(|m| m.id == *member) =>

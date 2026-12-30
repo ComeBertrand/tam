@@ -27,9 +27,11 @@ Every line starts with `ts` (Unix time in milliseconds), `time` (local, readable
 | `turn.snapshot` | the daemon | the snapshot of a worktree at the start of a turn, for [`tam diff --turn`](tasks.md#what-a-turn-changed): `turn` (its number), `ms` (the agent waited for the first second of them), `error` when there is none |
 | `agent.exit` | the daemon | an agent's run ended: `exit_code` (-1: tam stopped it), `run_ms`, `states_ms` (time in each state), `hooks` (how many of each event) |
 | `ask.open`, `ask.end` | the daemon | a permission request, plan or question an agent waits on (a subagent's shows in `agent.state` alone), and how it ended: answered through tam (`answer`: `allow`, `deny`, `answers`, …; `by`: the member or chat whose agent gave it, left out when you did), by a hook event (its tool ran: you said yes in the terminal), its hook gone (no in the terminal, or its timeout), the agent gone; `ms` it waited |
-| `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered; `report` when it is one of tam's [to a starter](collaboration.md#what-the-starter-is-told) (`finished`, `failed`, `exited`, `question`) |
+| `message.sent`, `message.handed`, `message.delivered` | the daemon | a message's way, by id, its length, `after_s` until delivered; `report` when it is one of tam's [to a starter](collaboration.md#what-the-starter-is-told) or to the agent that supervises a [project](projects.md#how-it-follows-the-work) (`finished`, `failed`, `exited`, `question`; `quiet`: nothing in the project runs any more) |
 | `message.withdrawn` | the daemon | a report taken back before its recipient got it: `why` (`newer`, `read`, `over`: the question was answered) |
 | `report.held` | the daemon | a report that waits, said once: `why` (`hops`, `rate`, the limits of messages; `ledger`, it could not be written) |
+| `access.given` | the daemon | a request of Claude's to read a file that tam answered itself (see [Hooks](claude-code.md#hooks)): the agent's `id`, the `tool` |
+| `project.full` | the daemon | an agent was refused another agent in its project: how many may run at once (`max`), run now (`at_work`, `at_prompt`), and were asked for (`more`) |
 | `chat.autoclean` | the daemon | a chat closed for want of turns |
 | `snooze.end` | the daemon | a task, chat or project back in the list: `why` (`time`, `question`, `permission`, `failure`, `crash`, `prompt`, `answer`, `by_hand`), `slept_s` |
 | `shell.exit` | the daemon | a shell that ended by itself |

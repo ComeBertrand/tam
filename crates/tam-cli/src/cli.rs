@@ -126,6 +126,14 @@ pub enum ProjectCommand {
         #[arg(long, value_name = "CHAT", group = "change")]
         supervisor: Option<String>,
 
+        /// How many of its agents may run at once, the one that supervises it
+        /// apart (default: [project] agents in the config, else 4): past
+        /// that, its agents start no other. What you start counts, but is
+        /// never refused
+        #[arg(long, value_name = "N", group = "change",
+            value_parser = clap::value_parser!(u32).range(1..))]
+        agents: Option<u32>,
+
         /// Output as JSON (see README, Scripting)
         #[arg(long)]
         json: bool,
@@ -133,7 +141,8 @@ pub enum ProjectCommand {
 
     /// Close a project: what is in it stays, on its own
     ///
-    /// No task, chat or shell is closed and no agent stops.
+    /// No task, chat or shell is closed and no agent stops. The project's file
+    /// is kept if anything was written in it.
     Close {
         /// The project's name or id
         name: String,
@@ -611,8 +620,9 @@ pub enum Commands {
     ///
     /// Questions only: what an agent asks its user to approve, a permission
     /// or a plan, is answered in its terminal (tam attach). You answer any
-    /// question; an agent only those of the agents it started. Exit status:
-    /// 0 done, 1 refused, 3 no such question or agent, 5 daemon unreachable.
+    /// question; an agent only those of the agents it started, or of the
+    /// project it supervises. Exit status: 0 done, 1 refused, 3 no such
+    /// question or agent, 5 daemon unreachable.
     #[command(args_conflicts_with_subcommands = true)]
     Ask {
         /// Output the list as JSON (see README, Scripting)

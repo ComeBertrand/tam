@@ -588,6 +588,7 @@ pub fn describe(request: &Request) -> Described {
             env: _,
             from,
             project,
+            starts,
         } => (
             "create_members",
             false,
@@ -598,6 +599,7 @@ pub fn describe(request: &Request) -> Described {
                 "join": join,
                 "from": from,
                 "project": project,
+                "starts": starts,
             }),
         ),
         Request::ListTurns { member } => ("list_turns", true, json!({ "member": member })),
@@ -607,15 +609,20 @@ pub fn describe(request: &Request) -> Described {
             false,
             json!({ "task": task, "local": brief.is_none() }),
         ),
-        Request::MergeTasks { into, from, name } => (
+        Request::MergeTasks {
+            into,
+            from,
+            name,
+            by,
+        } => (
             "merge_tasks",
             false,
-            json!({ "into": into, "from": from, "name": name }),
+            json!({ "into": into, "from": from, "name": name, "by": by }),
         ),
-        Request::SplitMember { member, name } => (
+        Request::SplitMember { member, name, by } => (
             "split_member",
             false,
-            json!({ "member": member, "task": name }),
+            json!({ "member": member, "task": name, "by": by }),
         ),
         Request::WaitAnswer { agent_id, payload } => (
             "wait_answer",
@@ -659,7 +666,9 @@ pub fn describe(request: &Request) -> Described {
         Request::KeepChat { chat, keep } => {
             ("keep_chat", false, json!({ "chat": chat, "keep": keep }))
         }
-        Request::CloseChat { chat } => ("close_chat", false, json!({ "chat": chat })),
+        Request::CloseChat { chat, from } => {
+            ("close_chat", false, json!({ "chat": chat, "from": from }))
+        }
         Request::ChatHistory { dir, provider } => (
             "chat_history",
             false,
@@ -773,6 +782,7 @@ fn project_change(change: &ProjectChange) -> &'static str {
     match change {
         ProjectChange::Name(_) => "name",
         ProjectChange::Supervisor(_) => "supervisor",
+        ProjectChange::Agents(_) => "agents",
     }
 }
 
@@ -1084,6 +1094,7 @@ mod tests {
                 env: BTreeMap::from([("SECRET_VAR".into(), secret.into())]),
                 from: None,
                 project: None,
+                starts: true,
             },
         ] {
             let described = describe(&request);

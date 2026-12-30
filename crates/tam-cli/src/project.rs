@@ -39,6 +39,14 @@ impl Project {
         tasks.chain(self.chats.iter().map(Chat::last)).max()
     }
 
+    /// How many of its agents run, but the one that supervises it.
+    fn running(&self) -> usize {
+        let members = self.tasks.iter().flat_map(|t| &t.members);
+        let chats = self.chats.iter();
+        let chats = chats.filter(|c| c.info.id != self.info.supervisor && c.agent.is_some());
+        members.filter(|m| m.agent_info.is_some()).count() + chats.count()
+    }
+
     /// Its shells that are not in a worktree.
     pub fn own_shells(&self) -> impl Iterator<Item = &ShellInfo> {
         self.shells.iter().filter(|s| s.member.is_none())
@@ -255,7 +263,7 @@ pub async fn new(new: NewProject) -> Result<()> {
         let project = made.await?;
         let project = with_content(&mut client, &project).await?;
         if new.json {
-            return print_json(&schema::ProjectDoc::new(&project, true));
+            return print_json(&schema::ProjectDoc::new(&project));
         }
         if ours {
             println!(
@@ -291,7 +299,7 @@ pub async fn new(new: NewProject) -> Result<()> {
     }
     if new.json {
         let project = with_content(&mut client, &project).await?;
-        return print_json(&schema::ProjectDoc::new(&project, true));
+        return print_json(&schema::ProjectDoc::new(&project));
     }
     let made = format!(
         "Created {}, supervised by chat {} on {}",
@@ -339,7 +347,7 @@ pub async fn show(name: Option<&str>, json: bool) -> Result<()> {
     };
     let project = with_content(&mut client, &info).await?;
     if json {
-        return print_json(&schema::ProjectDoc::new(&project, true));
+        return print_json(&schema::ProjectDoc::new(&project));
     }
     for line in shown(&project, Clock::system()) {
         println!("{line}");
@@ -381,6 +389,13 @@ fn shown(project: &Project, clock: Clock) -> Vec<String> {
             line(what, list.join(", "));
         }
     }
+    let (running, max) = (project.running(), info.max_agents);
+    line(
+        "agents",
+        format!("{running} running, at most {max} at once"),
+    );
+    let file = info.file.display().to_string();
+    line("file", crate::shorten_home(&file));
     lines
 }
 
@@ -466,8 +481,10 @@ fn placed(project: Option<&str>, moved: &[Placed]) -> Vec<String> {
 pub struct Changes {
     pub name: Option<String>,
     pub supervisor: Option<String>,
+    pub agents: Option<u32>,
 }
 
+/// `tam project set NAME`: all of `changes`, or none.
 pub async fn set(target: &str, changes: Changes, json: bool) -> Result<()> {
     let mut client = Client::connect().await?;
     let before = find(&mut client, target).await?;
@@ -479,10 +496,13 @@ pub async fn set(target: &str, changes: Changes, json: bool) -> Result<()> {
         let chat = chat::find(&mut client, &chat).await?;
         list.push(ProjectChange::Supervisor(chat.id));
     }
+    if let Some(agents) = changes.agents {
+        list.push(ProjectChange::Agents(agents));
+    }
     let now = client.change_project(&before.id, list).await?;
     let project = with_content(&mut client, &now).await?;
     if json {
-        return print_json(&schema::ProjectDoc::new(&project, true));
+        return print_json(&schema::ProjectDoc::new(&project));
     }
     let mut said = false;
     if now.name != before.name {
@@ -497,6 +517,15 @@ pub async fn set(target: &str, changes: Changes, json: bool) -> Result<()> {
         );
         said = true;
     }
+    // Also the number it had from the config: it keeps it from now on.
+    if changes.agents.is_some() {
+        println!(
+            "Project '{}': at most {} of its agents run at once now, the one that supervises it \
+             apart.",
+            now.name, now.max_agents
+        );
+        said = true;
+    }
     if !said {
         println!("Nothing to change: project '{}' is so already.", now.name);
     }
@@ -507,9 +536,9 @@ pub async fn close(target: &str, json: bool) -> Result<()> {
     let mut client = Client::connect().await?;
     let info = find(&mut client, target).await?;
     let project = with_content(&mut client, &info).await?;
-    client.close_project(&info.id).await?;
+    let kept = client.close_project(&info.id).await?;
     if json {
-        return print_json(&schema::ProjectDoc::new(&project, false));
+        return print_json(&schema::ProjectDoc::closed(&project, kept.as_deref()));
     }
     let left = left(
         project.tasks.len(),
@@ -517,6 +546,9 @@ pub async fn close(target: &str, json: bool) -> Result<()> {
         project.own_shells().count(),
     );
     println!("Closed project '{}'. {left}", info.name);
+    if let Some(kept) = kept {
+        println!("Its file is kept: {}", kept.display());
+    }
     Ok(())
 }
 
@@ -558,6 +590,8 @@ mod tests {
             supervisor: "c-0000abcd".into(),
             created_at: 0,
             snooze: None,
+            file: "/d/projects/p-0000abcd/project.md".into(),
+            max_agents: 4,
         }
     }
 
@@ -616,6 +650,8 @@ mod tests {
                 "  supervisor  chat c-0000abcd",
                 "  tasks       form, page",
                 "  chats       'notes' (c-0000beef)",
+                "  agents      0 running, at most 4 at once",
+                "  file        /d/projects/p-0000abcd/project.md",
             ]
         );
         let mut asleep = project.clone();

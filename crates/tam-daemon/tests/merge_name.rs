@@ -13,6 +13,7 @@ fn merge(into: &str, from: &[&str], name: Option<&str>) -> Request {
         into: into.into(),
         from: from.iter().map(|t| t.to_string()).collect(),
         name: name.map(str::to_string),
+        by: None,
     }
 }
 

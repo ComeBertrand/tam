@@ -4,22 +4,28 @@
 //! shell in a member's worktree has none of its own: it is where its task is.
 //!
 //! What agents may do. The one that supervises a project gives it another
-//! name, puts what is in no project in it, and takes out what is in it. A
-//! chat's agent makes a project of its own chat. The rest is the user's: who
-//! supervises, closing, and moving things between projects. As for `tam ask`,
-//! who calls is what `$TAM_AGENT_ID` says: a guard, an agent that unsets it
-//! passes for the user.
+//! name, puts what is in no project in it, takes out what is in it, and drops
+//! its tasks when nothing is lost with them. A chat's agent makes a project of
+//! its own chat. The rest is the user's: who supervises, how many agents run at
+//! once, closing, and moving things between projects, by a merge of tasks too.
+//! As for `tam ask`, who calls is what `$TAM_AGENT_ID` says: a guard, an agent
+//! that unsets it passes for the user.
+//!
+//! The agents that run are told of what changes for them (`Change`): that their
+//! task or chat is in a project, or no longer, who supervises it; and the one
+//! that supervises, what others change, put, drop or merge in it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tam_proto::{Event, Placed, ProjectChange, ProjectInfo, Response};
+use tam_proto::{AgentState, Event, Placed, ProjectChange, ProjectInfo, Response, TaskInfo};
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{info, warn};
 
-use super::{main_checkout, run_git, DaemonState};
-use crate::ledger::{Entry, Owner, Supervisor};
+use super::{main_checkout, run_git, Change, DaemonState};
+use crate::ledger::{now, Entry, Owner, Supervisor};
 use crate::shell::{Place, Shell};
+use crate::{peers, project};
 
 fn error(message: impl Into<String>) -> Response {
     let message = message.into();
@@ -28,7 +34,8 @@ fn error(message: impl Into<String>) -> Response {
 
 fn reply(project: ProjectInfo) -> Response {
     let project = Box::new(project);
-    Response::Project { project }
+    let kept = None;
+    Response::Project { project, kept }
 }
 
 impl DaemonState {
@@ -79,6 +86,15 @@ impl DaemonState {
         shells.into_iter().map(|(id, _)| id.clone()).collect()
     }
 
+    /// Id of the project a shell is part of: its own, or that of the task whose
+    /// worktree it is in.
+    pub(super) fn shell_project(&self, shell: &Shell) -> Option<String> {
+        match shell.member() {
+            Some(member) => self.ledger.project_of(member).map(|p| p.id),
+            None => shell.project().map(str::to_string),
+        }
+    }
+
     fn place_shell(&mut self, id: &str, project: Option<&str>) {
         if let Some(shell) = self.shells.get_mut(id) {
             shell.set_project(project.map(str::to_string));
@@ -99,6 +115,190 @@ impl DaemonState {
 
     fn project_name(&self, id: &str) -> Option<String> {
         self.ledger.project(id).map(|p| p.name)
+    }
+
+    fn ensure_project(&self, project: &ProjectInfo) {
+        if let Err(e) = project::ensure(project) {
+            warn!(project = %project.id, "cannot make the project's file: {e:#}");
+        }
+    }
+
+    /// Why the agent of `by` may not drop `task`; `None`: it may. Only one that
+    /// supervises a project is held back: to that project's tasks, and never
+    /// with `force`, as the work lost with a task is the user's.
+    pub(super) fn may_not_drop(&self, by: &str, task: &str, force: bool) -> Option<String> {
+        let own = self.ledger.supervised_by(by)?;
+        let entry = Entry::Task(task.to_string());
+        if self.ledger.entry_project(&entry) != Some(own.id.as_str()) {
+            return Some(format!(
+                "you supervise project '{}', and task '{task}' is not part of it: only the user \
+                 drops it",
+                own.name
+            ));
+        }
+        force.then(|| {
+            format!(
+                "you supervise project '{}': only the user drops a task with --force, as the work \
+                 that is lost with it is theirs",
+                own.name
+            )
+        })
+    }
+}
+
+impl DaemonState {
+    /// What the agent of `id` (a member or a chat) is told when its session
+    /// starts: what it is and who it works with.
+    pub(super) fn session_note(&self, id: &str) -> Option<String> {
+        let Some(project) = self.ledger.supervised_by(id) else {
+            let readable = self.access(id).read_only;
+            return peers::session_note(&self.ledger, id, &readable);
+        };
+        let who = peers::chat_is(&self.ledger.chat(id)?);
+        let instructions = project::Instructions::load();
+        Some(project::supervisor_note(
+            &project,
+            &who,
+            &self.inside(&project),
+            instructions.as_ref(),
+        ))
+    }
+
+    /// What is in the project, for the one that supervises it: a line for each
+    /// agent, with what it does now.
+    fn inside(&self, project: &ProjectInfo) -> Vec<String> {
+        let mut lines = Vec::new();
+        for entry in self.ledger.project_entries(&project.id) {
+            match entry {
+                Entry::Task(name) => {
+                    let task = self.ledger.task(&name);
+                    lines.extend(task.iter().flat_map(|t| self.member_lines(project, t)));
+                }
+                Entry::Chat(id) if id != project.supervisor => {
+                    lines.extend(self.ledger.chat(&id).map(|chat| {
+                        let (chat, repo) = (peers::chat_name(&chat), chat.repo);
+                        let does = self.does(&id, &id);
+                        format!("\n- {chat}: on the main checkout of {repo}; {does}")
+                    }));
+                }
+                Entry::Chat(_) | Entry::Project(_) => {}
+            }
+        }
+        lines
+    }
+
+    fn member_lines(&self, project: &ProjectInfo, task: &TaskInfo) -> Vec<String> {
+        let line = |member| {
+            let address = self.ledger.address(&project.supervisor, task, member);
+            let line = peers::member_line(&address, member);
+            format!("{line}; {}", self.does(&member.id, &address))
+        };
+        task.members.iter().map(line).collect()
+    }
+
+    /// What the agent of `id` does now; `name` is what `tam` takes for it.
+    fn does(&self, id: &str, name: &str) -> String {
+        let Some(agent) = self.agents.get(id) else {
+            return match self.ledger.runs_of(id).is_empty() {
+                true => format!("its agent never ran (tam run {name} -p \"<prompt>\" starts it)"),
+                false => format!("its agent does not run (tam run {name} resumes its session)"),
+            };
+        };
+        match agent.current_state() {
+            AgentState::Working => "at work".into(),
+            AgentState::Ready if agent.is_busy() => "at work".into(),
+            AgentState::Ready | AgentState::Idle => "at its prompt".into(),
+            AgentState::Question => format!("asks a question (tam ask read {name})"),
+            AgentState::Blocked => "waits for the user to approve something".into(),
+            AgentState::Error => "its last turn failed".into(),
+        }
+    }
+
+    /// What an entry is, in a word, and the ids its agents run for (its
+    /// members', or the chat's).
+    fn agents_of(&self, entry: &Entry) -> (&'static str, Vec<String>) {
+        match entry {
+            Entry::Task(name) => ("task", self.ledger.member_ids(name)),
+            Entry::Chat(id) => ("chat", vec![id.clone()]),
+            Entry::Project(_) => ("project", Vec::new()),
+        }
+    }
+
+    /// Tell the agents of an entry that something changed for it: `text`
+    /// follows `This task`, or `This chat`.
+    fn tell_entry(&mut self, entry: &Entry, text: &str, with_note: bool) {
+        let (what, ids) = self.agents_of(entry);
+        for id in ids {
+            let text = format!("[tam] This {what} {text}");
+            self.note_change(&id, Change { text, with_note });
+        }
+    }
+
+    /// Tell the agent that supervises project `id` what the agent of `by`
+    /// (`None`: the user) changed in it, unless that is itself.
+    pub(super) fn tell_supervisor(&mut self, id: &str, by: Option<&str>, text: &str) {
+        let supervisor = self.ledger.project(id).map(|p| p.supervisor);
+        if let Some(chat) = supervisor.filter(|chat| by != Some(chat)) {
+            let text = format!("[tam] {text}");
+            let with_note = false;
+            self.note_change(&chat, Change { text, with_note });
+        }
+    }
+
+    /// Something of project `id` is gone, by the agent of `by` (`None`: not an
+    /// agent's doing): the one that supervises it is told, unless a report
+    /// tells it already (`told`: to whom one goes).
+    pub(super) fn dropped_from(&mut self, id: &str, told: &[String], by: Option<&str>, text: &str) {
+        let supervisor = self.ledger.project(id).map(|p| p.supervisor);
+        if supervisor.is_some_and(|chat| !told.contains(&chat)) {
+            self.tell_supervisor(id, by, text);
+        }
+    }
+
+    /// `new` members (by id) of `task` were made: if it is in a project, the
+    /// one that supervises it is told, and waits for their first result.
+    pub(super) fn in_project_now(&mut self, task: &TaskInfo, new: &[String], by: Option<&str>) {
+        let project = task
+            .project
+            .as_deref()
+            .and_then(|id| self.ledger.project(id));
+        let Some(project) = project else {
+            return;
+        };
+        for id in new {
+            self.owes_first_result(id);
+        }
+        let lines: Vec<String> = task
+            .members
+            .iter()
+            .filter(|m| new.contains(&m.id))
+            .map(|m| peers::member_line(&self.ledger.address(&project.supervisor, task, m), m))
+            .collect();
+        let who = self.who(by);
+        let text = match new.len() == task.members.len() {
+            true => format!(
+                "{who} made task {} in the project:{}",
+                task.name,
+                lines.concat()
+            ),
+            false => format!("{who} added to task {}:{}", task.name, lines.concat()),
+        };
+        self.tell_supervisor(&project.id, by, &text);
+    }
+
+    /// [`Self::tell_supervisor`] for each of these projects (ids), once each.
+    pub(super) fn tell_supervisors(
+        &mut self,
+        projects: Vec<Option<String>>,
+        by: Option<&str>,
+        text: &str,
+    ) {
+        let mut projects: Vec<String> = projects.into_iter().flatten().collect();
+        projects.sort();
+        projects.dedup();
+        for id in projects {
+            self.tell_supervisor(&id, by, text);
+        }
     }
 }
 
@@ -165,6 +365,10 @@ pub(super) async fn handle_create(
         (Who::Chat(_), Some(chat)) => state.broadcast(Event::ChatUpdated { chat }),
         (_, None) => {}
     }
+    state.ensure_project(&project);
+    let entry = Entry::Chat(project.supervisor.clone());
+    let text = format!("supervises project {} from now on.", project.name);
+    state.tell_entry(&entry, &text, true);
     reply(project)
 }
 
@@ -179,20 +383,22 @@ pub(super) async fn handle_change(
         Ok(project) => project,
         Err(e) => return error(format!("{e:#}")),
     };
-    let supervising = match state.caller(from) {
-        Ok(None) => true,
-        Ok(Some(caller)) => {
-            let its_own = |change: &ProjectChange| match change {
-                ProjectChange::Name(_) => true,
-                ProjectChange::Supervisor(_) => false,
-            };
-            if caller.id() == before.supervisor && !changes.iter().all(its_own) {
-                return error("only the user says who supervises a project");
-            }
-            caller.id() == before.supervisor
-        }
+    let caller = match state.caller(from) {
+        Ok(caller) => caller.map(|owner| owner.id().to_string()),
         Err(why) => return error(why),
     };
+    let by = caller.as_deref();
+    let supervising = by.is_none_or(|by| by == before.supervisor);
+    if by.is_some() && supervising {
+        for change in changes {
+            let what = match change {
+                ProjectChange::Name(_) => continue,
+                ProjectChange::Supervisor(_) => "who supervises a project",
+                ProjectChange::Agents(_) => "how many of a project's agents run at once",
+            };
+            return error(format!("only the user says {what}"));
+        }
+    }
     if !supervising {
         return error(format!(
             "only the user and the chat that supervises project '{}' change it",
@@ -212,9 +418,110 @@ pub(super) async fn handle_change(
                     state.entry_changed(&Entry::Chat(chat.clone()));
                 }
             }
+            state.ensure_project(&project);
+            state.tell_change(&before, &project, by);
             reply(project)
         }
         Err(e) => error(format!("{e:#}")),
+    }
+}
+
+impl DaemonState {
+    fn tell_change(&mut self, before: &ProjectInfo, project: &ProjectInfo, by: Option<&str>) {
+        if project.supervisor != before.supervisor {
+            // Its note says the rest.
+            self.tell_new_supervisor(before, project);
+        } else {
+            self.tell_own_changes(before, project, by);
+        }
+    }
+
+    /// Tell the chat that supervises `project`, the one that did `before`, and
+    /// those it supervises.
+    fn tell_new_supervisor(&mut self, before: &ProjectInfo, project: &ProjectInfo) {
+        let ProjectInfo {
+            id,
+            name,
+            supervisor,
+            ..
+        } = project;
+        let new = Entry::Chat(supervisor.clone());
+        let text = format!("supervises project {name} from now on.");
+        self.tell_entry(&new, &text, true);
+        let old = Entry::Chat(before.supervisor.clone());
+        let text = format!(
+            "no longer supervises project {name}: chat {supervisor} does, and keeps its file."
+        );
+        self.tell_entry(&old, &text, true);
+        let text = format!(
+            "has another supervisor from now on: chat {supervisor} supervises project {name}."
+        );
+        for entry in self.ledger.project_entries(id) {
+            if entry != new && entry != old {
+                self.tell_entry(&entry, &text, false);
+            }
+        }
+    }
+
+    /// Tell the chat that supervises the project of what changed, by another
+    /// than itself.
+    fn tell_own_changes(&mut self, before: &ProjectInfo, project: &ProjectInfo, by: Option<&str>) {
+        let ProjectInfo {
+            id,
+            name,
+            max_agents,
+            ..
+        } = project;
+        if *name != before.name {
+            self.tell_supervisor(id, by, &format!("The project is named {name} from now on."));
+        }
+        if *max_agents != before.max_agents {
+            let text = format!("At most {max_agents} of the project's agents run at once now.");
+            self.tell_supervisor(id, by, &text);
+        }
+    }
+
+    /// Tell the agents of what was put in project `into` (`None`: taken out),
+    /// from the project it was in, and those that supervise either.
+    fn tell_placed(
+        &mut self,
+        into: Option<&ProjectInfo>,
+        moved: &[(Entry, Option<ProjectInfo>)],
+        by: Option<&str>,
+    ) {
+        let who = self.who(by);
+        let mut left: Vec<(ProjectInfo, Vec<String>)> = Vec::new();
+        let mut joined = Vec::new();
+        for (entry, was) in moved {
+            let label = self.item_label(&Item::Entry(entry.clone()));
+            let text = match (into, was) {
+                (Some(into), None) => format!("is part of project {} from now on.", into.name),
+                (Some(into), Some(was)) => format!(
+                    "is part of project {} from now on, and no longer of {}.",
+                    into.name, was.name
+                ),
+                (None, was) => format!(
+                    "is no longer part of project {}: nobody supervises it.",
+                    was.as_ref().map(|p| p.name.as_str()).unwrap_or_default()
+                ),
+            };
+            self.tell_entry(entry, &text, into.is_some());
+            if let Some(was) = was {
+                match left.iter_mut().find(|(p, _)| p.id == was.id) {
+                    Some((_, labels)) => labels.push(label.clone()),
+                    None => left.push((was.clone(), vec![label.clone()])),
+                }
+            }
+            joined.push(label);
+        }
+        for (project, labels) in left {
+            let text = format!("{who} took out of the project: {}.", labels.join(", "));
+            self.tell_supervisor(&project.id, by, &text);
+        }
+        if let Some(into) = into.filter(|_| !joined.is_empty()) {
+            let text = format!("{who} put in the project: {}.", joined.join(", "));
+            self.tell_supervisor(&into.id, by, &text);
+        }
     }
 }
 
@@ -301,6 +608,31 @@ impl DaemonState {
     }
 }
 
+impl DaemonState {
+    /// Why the agent of `by` (`None`: the user) may not merge tasks `from` into
+    /// `into`: those that are not in the same project change project with it.
+    pub(super) fn may_not_merge(
+        &self,
+        by: Option<&str>,
+        into: &str,
+        from: &[String],
+    ) -> Option<String> {
+        let entry = |task: &str| Entry::Task(task.to_string());
+        let target = self.ledger.entry_project(&entry(into));
+        let moving = from.iter().map(|task| Item::Entry(entry(task)));
+        let moving: Vec<Item> = moving
+            .filter(|task| self.item_project(task) != target)
+            .collect();
+        if moving.is_empty() {
+            return None;
+        }
+        match self.caller(by) {
+            Ok(caller) => self.may_not_place(&caller?, target, &moving),
+            Err(why) => Some(why),
+        }
+    }
+}
+
 pub(super) async fn handle_place(
     state: &Arc<Mutex<DaemonState>>,
     project: Option<&str>,
@@ -321,11 +653,13 @@ pub(super) async fn handle_place(
             Err(why) => return error(why),
         }
     }
-    let refused = match state.caller(from) {
-        Ok(None) => None,
-        Ok(Some(caller)) => state.may_not_place(&caller, into, &items),
-        Err(why) => Some(why),
+    let caller = match state.caller(from) {
+        Ok(caller) => caller,
+        Err(why) => return error(why),
     };
+    let refused = caller
+        .as_ref()
+        .and_then(|caller| state.may_not_place(caller, into, &items));
     if let Some(why) = refused {
         return error(why);
     }
@@ -346,9 +680,18 @@ pub(super) async fn handle_place(
             Item::Shell(_) => None,
         })
         .collect();
+    let were: Vec<(Entry, Option<ProjectInfo>)> = entries
+        .iter()
+        .map(|entry| {
+            let was = state.ledger.entry_project(entry);
+            (entry.clone(), was.and_then(|id| state.ledger.project(id)))
+        })
+        .collect();
     if let Err(e) = state.ledger.place_in_project(into, &entries) {
         return error(format!("{e:#}"));
     }
+    let by = caller.as_ref().map(Owner::id);
+    state.tell_placed(project.as_ref(), &were, by);
     for item in &items {
         match item {
             Item::Entry(entry) => state.entry_changed(entry),
@@ -382,6 +725,12 @@ pub(super) async fn handle_close(
     if let Err(e) = state.ledger.close_project(&project.id) {
         return error(format!("{e:#}"));
     }
+    state.supervision.forget(&project.id);
+    let root = project::root(state.ledger.path());
+    let kept = project::retire(&root, &project, now()).unwrap_or_else(|e| {
+        warn!(project = %project.id, "cannot keep the project's file: {e:#}");
+        None
+    });
     info!(project = %project.id, name = %project.name, "project closed");
     state.broadcast(Event::ProjectClosed {
         id: project.id.clone(),
@@ -392,5 +741,22 @@ pub(super) async fn handle_close(
     for shell in &shells {
         state.place_shell(shell, None);
     }
-    reply(project)
+    let supervisor = Entry::Chat(project.supervisor.clone());
+    for entry in entries.iter().filter(|entry| **entry != supervisor) {
+        let text = format!(
+            "is no longer part of project {}, which the user closed: nobody supervises it.",
+            project.name
+        );
+        state.tell_entry(entry, &text, false);
+    }
+    let mut text = format!(
+        "no longer supervises project {}, which the user closed: what was in it is on its own.",
+        project.name
+    );
+    if let Some(kept) = &kept {
+        text.push_str(&format!(" Its file is kept: {}", kept.display()));
+    }
+    state.tell_entry(&supervisor, &text, false);
+    let project = Box::new(project);
+    Response::Project { project, kept }
 }

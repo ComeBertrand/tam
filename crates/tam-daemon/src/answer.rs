@@ -2,7 +2,8 @@
 //! client (`tam ask`, the dashboard) instead of in the agent's terminal.
 //!
 //! A Claude agent's `PermissionRequest` hook (`tam hook-notify`) reports the
-//! request (`HookEvent`), then waits for its answer (`WaitAnswer`). The
+//! request (`HookEvent`), then waits for its answer (`WaitAnswer`), unless
+//! tam gave one at once, for a file it lets the agent reach ([`granted`]). The
 //! daemon keeps the hook's connection with the request ([`Asks`]) and shows
 //! the request to clients as the agent's `AgentDetail::ask`. Claude shows
 //! its own dialog meanwhile, and takes whichever answer comes first.
@@ -26,13 +27,14 @@
 //! that waited would keep the user from answering.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tam_proto::{Ask, AskAnswer, AskKind, AskOption, AskQuestion, QuestionAnswer};
 use tokio::sync::oneshot;
 
-use crate::provider::CLAUDE_PERMISSION_TIMEOUT;
+use crate::provider::{claude_below, TaskAccess, CLAUDE_PERMISSION_TIMEOUT};
 
 /// Longest input or plan an `Ask` carries, in characters (every
 /// `AgentInfo` of the agent carries it).
@@ -420,13 +422,122 @@ pub fn decision(ask: &Ask, input: &Value, answer: &AskAnswer) -> Result<String, 
             json!({ "behavior": "deny", "message": message })
         }
     };
-    Ok(json!({
+    Ok(hook_output(decision))
+}
+
+fn hook_output(decision: Value) -> String {
+    json!({
         "hookSpecificOutput": {
             "hookEventName": "PermissionRequest",
             "decision": decision,
         }
     })
-    .to_string())
+    .to_string()
+}
+
+/// What the `PermissionRequest` hook prints for a request (`payload`) for a
+/// file tam lets the agent reach (`access`), when its session does not know it
+/// yet: yes, and all of `access`, for the rest of the session, so that it asks
+/// for none of it again. `None`: the request is the user's to answer. So is a
+/// command: what one does, beside the files it names, is not for tam to say.
+pub fn granted(payload: &Value, access: &TaskAccess) -> Option<String> {
+    let (path, writes) = file_asked_for(payload).filter(|_| lacks_permission(payload))?;
+    let within = |dir: &PathBuf| leads_to(dir).is_some_and(|dir| path.starts_with(dir));
+    let covered = match writes {
+        true => access.writable.iter().any(within),
+        false => access.readable().any(within),
+    };
+    if !covered {
+        return None;
+    }
+    let dirs: Vec<String> = access.readable().map(|d| d.display().to_string()).collect();
+    let mut updates = vec![json!({
+        "type": "addDirectories",
+        "directories": dirs,
+        "destination": "session",
+    })];
+    for (behavior, dirs) in [("allow", &access.writable), ("deny", &access.read_only)] {
+        let rule = |dir: &PathBuf| json!({ "toolName": "Edit", "ruleContent": claude_below(dir) });
+        if !dirs.is_empty() {
+            updates.push(json!({
+                "type": "addRules",
+                "rules": dirs.iter().map(rule).collect::<Vec<_>>(),
+                "behavior": behavior,
+                "destination": "session",
+            }));
+        }
+    }
+    Some(hook_output(json!({
+        "behavior": "allow",
+        "updatedPermissions": updates,
+    })))
+}
+
+/// Whether Claude asks for want of a permission: it then offers to give it for
+/// the session (to read in the directory, to write there, to accept edits). A
+/// request that a rule of the user's raises (`ask`), for a file in a directory
+/// of the session, comes without an offer (Claude 2.1.358).
+fn lacks_permission(payload: &Value) -> bool {
+    let list = |value: &Value, key: &str| value.get(key).and_then(Value::as_array).cloned();
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(String::from);
+    let offers = list(payload, "permission_suggestions").unwrap_or_default();
+    offers
+        .iter()
+        .any(|offer| match text(offer, "type").as_deref() {
+            Some("addDirectories" | "setMode") => true,
+            Some("addRules") => list(offer, "rules")
+                .unwrap_or_default()
+                .iter()
+                .any(|rule| text(rule, "toolName").as_deref() == Some("Read")),
+            _ => false,
+        })
+}
+
+/// The file, or the directory to look in, that one of Claude's file tools asks
+/// for, where it leads, and whether to write there.
+fn file_asked_for(payload: &Value) -> Option<(PathBuf, bool)> {
+    let input = payload.get("tool_input")?;
+    let field = |name: &str| input.get(name).and_then(Value::as_str);
+    let (path, writes) = match payload.get("tool_name")?.as_str()? {
+        "Read" => (field("file_path")?, false),
+        "Grep" => (field("path")?, false),
+        // Its pattern may lead elsewhere.
+        "Glob" if !field("pattern")?.contains("..") && !field("pattern")?.starts_with('/') => {
+            (field("path")?, false)
+        }
+        "Edit" | "Write" => (field("file_path")?, true),
+        _ => return None,
+    };
+    Some((leads_to(Path::new(path))?, writes))
+}
+
+/// Where `path` leads, links followed. What does not exist yet is taken as it
+/// is written, below the nearest directory that does. `None` when that cannot
+/// be told, or for a path that is not absolute.
+fn leads_to(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        match at.symlink_metadata() {
+            Ok(_) => {
+                let there = at.canonicalize().ok()?;
+                return Some(
+                    missing
+                        .into_iter()
+                        .rev()
+                        .fold(there, |p, name| p.join(name)),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(at.file_name()?);
+                at = at.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Claude's `answers`: each question's text to its answer, as Claude's own
@@ -858,5 +969,104 @@ mod tests {
         assert!(!timed_out(Duration::from_secs(3)));
         assert!(!timed_out(day / 2));
         assert!(timed_out(day - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn tam_answers_for_the_files_it_gives_and_no_others() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = |name: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (project, peer, other) = (dir("project"), dir("peer"), dir("other"));
+        std::fs::write(other.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(&other, peer.join("out")).unwrap();
+        std::os::unix::fs::symlink(&peer, tmp.path().join("link")).unwrap();
+        let access = TaskAccess {
+            dirs: vec![project.clone()],
+            writable: vec![project.clone()],
+            read_only: vec![peer.clone()],
+        };
+        // As Claude 2.1.358 offers to open the directory of a file.
+        let to_read = json!([{
+            "type": "addRules", "rules": [{ "toolName": "Read", "ruleContent": "//d/**" }],
+            "behavior": "allow", "destination": "session",
+        }]);
+        let edits = json!({ "type": "setMode", "mode": "acceptEdits", "destination": "session" });
+        let to_write = json!([
+            edits, { "type": "addDirectories", "directories": ["/d"], "destination": "session" },
+        ]);
+        let asks = |tool: &str, input: Value| {
+            let offers = match tool {
+                "Edit" | "Write" => &to_write,
+                _ => &to_read,
+            };
+            let payload = json!({
+                "tool_name": tool, "tool_input": input, "permission_suggestions": offers,
+            });
+            granted(&payload, &access)
+        };
+        let file = |tool: &str, path: PathBuf| asks(tool, json!({ "file_path": path }));
+
+        let answer = file("Read", peer.join("src/not-there-yet.rs")).unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let rule =
+            |dir: &PathBuf| json!([{ "toolName": "Edit", "ruleContent": claude_below(dir) }]);
+        assert_eq!(
+            answer["hookSpecificOutput"],
+            json!({
+                "hookEventName": "PermissionRequest",
+                "decision": {
+                    "behavior": "allow",
+                    "updatedPermissions": [
+                        { "type": "addDirectories", "directories": [project, peer], "destination": "session" },
+                        { "type": "addRules", "rules": rule(&project), "behavior": "allow", "destination": "session" },
+                        { "type": "addRules", "rules": rule(&peer), "behavior": "deny", "destination": "session" },
+                    ],
+                },
+            })
+        );
+        assert!(file("Write", project.join("project.md")).is_some());
+        assert!(file("Edit", project.join("project.md")).is_some());
+        assert!(file("Read", tmp.path().join("link/src/lib.rs")).is_some());
+        assert!(asks("Grep", json!({ "pattern": "/x", "path": peer })).is_some());
+        assert!(asks("Glob", json!({ "pattern": "**/*.rs", "path": peer })).is_some());
+
+        // Not to write in what is read only, nor outside, however it is said.
+        for (tool, input) in [
+            ("Edit", json!({ "file_path": peer.join("src/lib.rs") })),
+            ("Write", json!({ "file_path": tmp.path().join("link/new") })),
+            ("Read", json!({ "file_path": other.join("secret") })),
+            ("Read", json!({ "file_path": peer.join("out/secret") })),
+            ("Read", json!({ "file_path": peer.join("../other/secret") })),
+            (
+                "Read",
+                json!({ "file_path": peer.join("nowhere/../../other/secret") }),
+            ),
+            ("Read", json!({ "file_path": "src/lib.rs" })),
+            ("Read", json!({})),
+            ("Glob", json!({ "pattern": "../other/*", "path": peer })),
+            ("Glob", json!({ "pattern": "/etc/*", "path": peer })),
+            ("Glob", json!({ "pattern": "*.rs" })),
+            (
+                "Bash",
+                json!({ "command": format!("cat {}", peer.join("a").display()) }),
+            ),
+            ("WebFetch", json!({ "url": "https://example.com" })),
+        ] {
+            let answer = asks(tool, input.clone());
+            assert_eq!(answer, None, "{tool} {input}");
+        }
+
+        // In a directory of its session, Claude offers nothing when a rule of
+        // the user's has it ask, else to accept edits.
+        for (path, settled) in [(peer.join("a"), false), (project.join("a"), true)] {
+            let edit = json!({ "file_path": path });
+            let mut payload = json!({ "tool_name": "Edit", "tool_input": edit });
+            assert_eq!(granted(&payload, &access), None);
+            payload["permission_suggestions"] = json!([edits]);
+            assert_eq!(granted(&payload, &access).is_some(), settled);
+        }
     }
 }

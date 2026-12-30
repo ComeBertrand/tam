@@ -175,32 +175,6 @@ pub fn new_members(
         .collect())
 }
 
-/// What to tell the user before creating `members` without a start point: a
-/// line for each new branch that starts from a local default branch which
-/// diverged from `origin`'s, so without `origin`'s latest commits.
-pub fn diverged_notes(members: &[tam_proto::NewMember]) -> Vec<String> {
-    let commits = |n: u32| match n {
-        1 => "1 commit".to_string(),
-        n => format!("{n} commits"),
-    };
-    members
-        .iter()
-        .filter_map(|m| {
-            let d = tam_worktree::worktree::diverged_default(&m.repo_root, &m.branch)?;
-            let repo = m.repo_root.file_name().unwrap_or_default();
-            Some(format!(
-                "{}: '{new}' starts from the local '{b}' ({} not on origin/{b}), without {} of \
-                 origin/{b}",
-                repo.to_string_lossy(),
-                commits(d.local),
-                commits(d.remote),
-                new = m.branch,
-                b = d.branch,
-            ))
-        })
-        .collect()
-}
-
 /// The main checkout of the repository containing `dir`, resolved.
 pub fn main_checkout(dir: &Path) -> Result<PathBuf> {
     let root = tam_worktree::git::repo_root(dir)

@@ -52,6 +52,8 @@ pub struct Agent {
     prompt_given: bool,
     /// The user saw how its last turn ended (`AgentDetail::seen`).
     seen: bool,
+    /// What the user's rules for its project let it do, as it started.
+    rules: Vec<String>,
     /// How long it was in each state, how many hooks of each event it ran
     /// (for the activity log too).
     states: BTreeMap<String, Duration>,
@@ -92,6 +94,7 @@ impl Agent {
             hold: background::HOLD,
             held: false,
             prompt_given: false,
+            rules: Vec::new(),
             seen: false,
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
@@ -134,6 +137,15 @@ impl Agent {
     /// The task member or chat the agent runs for.
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    pub fn set_rules(&mut self, rules: Vec<String>) {
+        self.rules = rules;
+    }
+
+    /// What the user's rules for its project let it do, as it started.
+    pub fn rules(&self) -> &[String] {
+        &self.rules
     }
 
     /// Say whether another agent gave the prompt this one was started with.

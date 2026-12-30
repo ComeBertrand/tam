@@ -243,8 +243,8 @@ fn last_run(runs: &[RunInfo], id: &str, run_count: usize, now: u64) -> String {
     }
 }
 
-/// The member's branch, how it compares with the default branch and what it
-/// changed; `None` when its worktree is gone (the body says so).
+/// The member's branch, how it compares with the one its work goes to and what
+/// it changed; `None` when its worktree is gone (the body says so).
 fn branch_line(member: &Member, observation: Option<&Observation>) -> Option<Line<'static>> {
     if member.is_unhealthy() {
         return None;

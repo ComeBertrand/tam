@@ -13,10 +13,11 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tam_proto::ProjectInfo;
+use tam_worktree::git;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use super::DaemonState;
+use super::{run_git, DaemonState};
 use crate::ledger::Entry;
 use crate::provider::{self, TaskAccess};
 use crate::{answer, brief, project};
@@ -26,7 +27,8 @@ impl DaemonState {
     /// task's directory and the other members' worktrees; in a project, its
     /// file; the one that supervises it, all that is in the project. The
     /// directories tam makes are there after this, or left out when they
-    /// cannot be made: the agent does without.
+    /// cannot be made: the agent does without. Without the rules of its
+    /// project, which it has from its start ([`rules`]).
     pub(super) fn access(&self, id: &str) -> TaskAccess {
         let mut access = TaskAccess::default();
         if let Some((task, _)) = self.ledger.member(id) {
@@ -81,6 +83,43 @@ impl DaemonState {
             }
         }
     }
+}
+
+/// What the user lets the agent of `id` (a member or a chat) do without asking,
+/// for its start: the rules of its project. An agent may have made its task, on
+/// a branch it chose: those about that branch are left out for the repository's
+/// default one, where what goes is the user's to say, and for one whose name
+/// would allow more ([`project::rules_on`]).
+pub(super) async fn rules(state: &Mutex<DaemonState>, id: &str) -> Vec<String> {
+    let (rules, member) = {
+        let state = state.lock().await;
+        let Some(ProjectInfo {
+            supervisor, rules, ..
+        }) = state.ledger.project_of(id)
+        else {
+            return Vec::new();
+        };
+        match state.ledger.member(id) {
+            Some((_, member)) => (rules.tasks, member),
+            None if supervisor == id => return rules.supervisor,
+            // Another chat has no branch of its own, nor work to push.
+            None => return Vec::new(),
+        }
+    };
+    if !project::name_branch(&rules) {
+        return rules;
+    }
+    let dir = member.dir.clone();
+    let default = run_git(move || git::default_branch(&dir)).await;
+    let own = matches!(&default, Ok(default) if *default != member.branch);
+    let given = project::rules_on(own.then_some(&member.branch), &rules);
+    if given.len() < rules.len() {
+        warn!(
+            id = %id, branch = %member.branch, ?default,
+            "started without its project's rules about its branch"
+        );
+    }
+    given
 }
 
 /// What agent `id`'s permission request is answered, when it asks for nothing

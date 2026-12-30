@@ -404,6 +404,8 @@ mod tests {
             snooze: None,
             file: "/d/projects/p-1/project.md".into(),
             max_agents: 2,
+            branch: None,
+            rules: Default::default(),
         };
         let names =
             |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };

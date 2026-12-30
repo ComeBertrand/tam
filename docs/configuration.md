@@ -90,6 +90,8 @@ A brief pattern turns what you type into the task's brief (`reference`: `{0}` is
 
 `supervisor.md`, in the same directory as `config.toml`, holds your instructions for the agents that supervise projects, in your own words: see [Your own instructions](projects.md#your-own-instructions).
 
+What a project's agents do without asking you is set for each project with [`tam project allow`](projects.md#what-its-agents-do-without-asking), not here.
+
 ### Activity log
 
 `[log]` turns the activity log off (`enabled = false`) or keeps it longer or shorter (`keep_days`): see [Activity log](activity-log.md).

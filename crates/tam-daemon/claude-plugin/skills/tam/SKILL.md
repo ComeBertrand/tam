@@ -27,7 +27,8 @@ below); ask only when the repositories or the work itself are unclear:
   that owns it, and add the others to the same task later (see "Adding a repository
   later").
 - **The prompt** — what the agents should do (see "Writing the prompt").
-- **Base** — the remote's default branch, unless the caller names another ref.
+- **Base** — the remote's default branch, or the project's branch in a project that has
+  one, unless the caller names another ref.
 
 ## Creating the task
 
@@ -48,9 +49,10 @@ EOF
   same way.
 - Each `-r` gets a worktree on branch `<name>` and an agent, all on the same prompt.
   Without `-r`: the repository of the current directory.
-- tam fetches, then branches from the remote's default branch, or from the local one
-  when it has commits the remote does not. `-s <ref>` starts elsewhere; one `-s` serves
-  every `-r`, so check that the ref exists in each.
+- tam fetches, then branches from the remote's default branch (in a project that has a
+  branch, from that one), or from the local one when it has commits the remote does not.
+  `-s <ref>` starts elsewhere; one `-s` serves every `-r`, so check that the ref exists
+  in each.
 - The prompt is each agent's **first message**: it starts an interactive session with
   the prompt already submitted.
 - `-d` starts the agents without attaching. The exit status is reliable: 0 means the
@@ -97,6 +99,22 @@ chat starts from then on joins the project by itself, and so does what those age
 Only so many agents of a project run at once. `tam new` and `tam run` past that are
 refused, and name the agents at their prompt: `tam stop <task>` one that is done (its
 session is kept), or wait for one to end.
+
+When its tasks have to land together, a project has a branch, the same name in each
+repository: they start from it, and are merged there rather than into the default branch.
+
+```bash
+tam new <branch> -r <repo> [-r <repo2> ...] --no-start   # makes it, with a worktree to merge in
+tam project set <name> --branch <branch>
+```
+
+What its agents may do without asking (push their branch, open a pull request) is the
+user's to allow, once for the project. No agent can: suggest the command to the user,
+`{branch}` being each agent's own branch.
+
+```bash
+tam project allow <name> 'Bash(git push origin {branch})' 'Bash(gh pr create *)'
+```
 
 Closing a project (`tam project close`) removes nothing, and is the user's to do, as is
 saying who supervises it and how many of its agents run at once.

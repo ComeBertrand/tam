@@ -134,6 +134,45 @@ pub enum ProjectCommand {
             value_parser = clap::value_parser!(u32).range(1..))]
         agents: Option<u32>,
 
+        /// Give it a branch, the same name in each repository it changes: the
+        /// tasks started in it from then on start from it, to be merged there
+        #[arg(long, group = "change", conflicts_with = "no_branch")]
+        branch: Option<String>,
+
+        /// Take its branch away: its tasks start from the default branch
+        #[arg(long, group = "change")]
+        no_branch: bool,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Let a project's agents do something without asking you
+    ///
+    /// RULE is a permission rule as Claude Code's settings take it: a tool,
+    /// alone or with what it may be used for. The agents of the project's
+    /// tasks get it when they start (those that run now, at their next
+    /// start), and tam project show lists what they have. Your own settings
+    /// still hold: what they deny stays denied. Only you allow something: no
+    /// agent does.
+    Allow {
+        /// The project's name or id
+        name: String,
+
+        /// A rule, in quotes: 'Bash(gh pr create *)'. {branch} in it is the
+        /// branch of the agent's own worktree: 'Bash(git push origin {branch})'
+        #[arg(value_name = "RULE", required = true)]
+        rules: Vec<String>,
+
+        /// Give it to the agent that supervises the project instead
+        #[arg(long)]
+        supervisor: bool,
+
+        /// Take these rules away again
+        #[arg(long)]
+        off: bool,
+
         /// Output as JSON (see README, Scripting)
         #[arg(long)]
         json: bool,
@@ -209,8 +248,9 @@ pub enum Commands {
         #[arg(required_unless_present = "join")]
         name: Option<String>,
 
-        /// Branch from a specific ref (default: the repository's default branch,
-        /// origin's when the local one is only behind it)
+        /// Branch from a specific ref (default: the branch of the project the
+        /// task is part of, if it has one, else the repository's default
+        /// branch; origin's when the local one is only behind it)
         #[arg(short, long)]
         source: Option<String>,
 

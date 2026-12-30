@@ -702,10 +702,11 @@ fn age_cell(task: &Task, member: &Member, now: u64) -> Line<'static> {
     }
 }
 
-/// The member's branch against the default branch: `↑` commits ahead, `↓`
-/// behind, `*` paths with uncommitted changes, `merged` when its commits are
-/// all there, `=` none of these; `…` until git was asked, `?` when it could
-/// not tell. Nothing for a gone worktree (its status says so).
+/// The member's branch against the one its work goes to (its project's, else
+/// the default one): `↑` commits ahead, `↓` behind, `*` paths with
+/// uncommitted changes, `merged` when its commits are all there, `=` none of
+/// these; `…` until git was asked, `?` when it could not tell. Nothing for a
+/// gone worktree (its status says so).
 fn branch_cell(member: &Member, observation: Option<&Observation>) -> Line<'static> {
     let dim = Style::new().fg(theme::get().muted);
     if member.is_unhealthy() {

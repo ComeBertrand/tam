@@ -197,6 +197,7 @@ impl DaemonState {
                 Response::Task {
                     task: Box::new(task),
                     runs,
+                    notes: Vec::new(),
                 }
             }),
             Entry::Chat(id) => self.ledger.chat(id).map_or_else(gone, |chat| {

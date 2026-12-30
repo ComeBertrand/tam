@@ -415,7 +415,7 @@ async fn shells_open_on_members_and_checkouts_and_are_numbered() {
         })
         .await
     {
-        Response::Task { task, runs } => {
+        Response::Task { task, runs, .. } => {
             assert!(runs.is_empty(), "{runs:?}");
             assert_eq!(task.run_count, 0);
         }

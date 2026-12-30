@@ -155,6 +155,7 @@ pub fn json_output(command: &Commands) -> bool {
                     | ProjectCommand::Add { json, .. }
                     | ProjectCommand::Remove { json, .. }
                     | ProjectCommand::Set { json, .. }
+                    | ProjectCommand::Allow { json, .. }
                     | ProjectCommand::Close { json, .. },
                 ),
             ..

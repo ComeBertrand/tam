@@ -500,6 +500,35 @@ pub struct ProjectInfo {
     /// that, a start an agent asks for is refused, the user's never. This
     /// project's own number, else the config's.
     pub max_agents: u32,
+    /// Its branch, the same name in every repository it changes: its tasks
+    /// start from it, and are merged into it. `None`: they start from the
+    /// default branch, each merged there by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "ProjectRules::is_empty")]
+    pub rules: ProjectRules,
+}
+
+/// What a project's agents may do without asking the user, who alone says so:
+/// permission rules as Claude's settings take them (`Bash(gh pr create *)`),
+/// given to Claude agents when they start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRules {
+    /// For the agents of its tasks; `{branch}` in one is the branch of the
+    /// agent's worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+    /// For the agent that supervises it, which has none of the others.
+    /// `{branch}` is refused here: that agent has no branch of its own, and
+    /// sets the project's itself, so it would widen what it may do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supervisor: Vec<String>,
+}
+
+impl ProjectRules {
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty() && self.supervisor.is_empty()
+    }
 }
 
 /// The chat that supervises a new project (`Request::CreateProject`).
@@ -527,6 +556,18 @@ pub enum ProjectChange {
     Supervisor(String),
     /// Another `ProjectInfo::max_agents`, at least 1.
     Agents(u32),
+    /// Another `ProjectInfo::branch`; `None`: it has none.
+    Branch(Option<String>),
+    /// Give these rules (`ProjectInfo::rules`) to the agents of its tasks, or
+    /// to the one that supervises it (`supervisor`); or take them away
+    /// (`off`): refused when one of them is not there.
+    Rules {
+        rules: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supervisor: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        off: bool,
+    },
 }
 
 /// A session of a repository's main checkout, from its agent's own files
@@ -1121,8 +1162,9 @@ pub enum Request {
     /// `dir`, which must not exist, on its `branch`) and make them the
     /// members of a new task `task`, or with `join` new members of the
     /// existing task `task`. A branch is checked out if it exists, locally
-    /// or on `origin`, else created from `source` (default: the
-    /// repository's default branch, `origin`'s when the local one is only
+    /// or on `origin`, else created from `source` (default: the branch of the
+    /// project the task is part of, which must be in the repository, else the
+    /// repository's default branch; `origin`'s when the local one is only
     /// behind it). The daemon does not fetch: the client does, beforehand.
     ///
     /// All or nothing: every worktree is checked before the first is
@@ -1631,6 +1673,11 @@ pub enum Response {
         task: Box<TaskInfo>,
         #[serde(default)]
         runs: Vec<RunInfo>,
+        /// To `CreateMembers`: what the user may not expect of the new
+        /// worktrees, a line each (a branch that starts without `origin`'s
+        /// latest commits).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     /// A task member, its task, and the member's runs.
     Member {
@@ -2483,6 +2530,7 @@ mod tests {
                 ended_at: None,
                 exit_code: None,
             }],
+            notes: Vec::new(),
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(
@@ -2490,8 +2538,9 @@ mod tests {
             "open run omits ended_at: {json}"
         );
         match serde_json::from_str::<ServerMessage>(&json).unwrap() {
-            ServerMessage::Response(Response::Task { task, runs }) => {
+            ServerMessage::Response(Response::Task { task, runs, notes }) => {
                 assert_eq!(task, Box::new(sample_task()));
+                assert!(notes.is_empty());
                 assert_eq!(runs.len(), 1);
                 assert_eq!(runs[0].session_id.as_deref(), Some("s1"));
             }
@@ -3733,6 +3782,8 @@ mod tests {
             snooze: None,
             file: PathBuf::from("/data/projects/p-0000abcd/project.md"),
             max_agents: 4,
+            branch: None,
+            rules: ProjectRules::default(),
         }
     }
 
@@ -3770,6 +3821,22 @@ mod tests {
                     from: None,
                 },
                 r#"{"type":"change_project","project":"checkout","changes":[{"name":"shop"},{"supervisor":"c-0000beef"}]}"#,
+            ),
+            (
+                Request::ChangeProject {
+                    project: name(),
+                    changes: vec![
+                        ProjectChange::Branch(Some("goal".into())),
+                        ProjectChange::Branch(None),
+                        ProjectChange::Rules {
+                            rules: vec!["Bash(gh pr create *)".into()],
+                            supervisor: false,
+                            off: true,
+                        },
+                    ],
+                    from: None,
+                },
+                r#"{"type":"change_project","project":"checkout","changes":[{"branch":"goal"},{"branch":null},{"rules":{"rules":["Bash(gh pr create *)"],"off":true}}]}"#,
             ),
             (
                 Request::PlaceInProject {

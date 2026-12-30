@@ -281,7 +281,7 @@ impl Client {
     /// A task and its run history. Errors if the task does not exist.
     pub async fn get_task(&mut self, name: &str) -> Result<(TaskInfo, Vec<RunInfo>)> {
         match self.send(Request::GetTask { name: name.into() }).await? {
-            Response::Task { task, runs } => Ok((*task, runs)),
+            Response::Task { task, runs, .. } => Ok((*task, runs)),
             Response::Error { message } => Err(script::error(ErrorKind::NotFound, message)),
             other => Err(unexpected("GetTask", other)),
         }
@@ -440,7 +440,8 @@ impl Client {
     /// or with `join` new members of the existing task `task`: all or
     /// nothing, git running in our environment. A new task is part of
     /// `project` (its id or name; by default that of the agent we are).
-    /// `starts`: their agents are started next. Returns the task.
+    /// `starts`: their agents are started next. Returns the task, and what the
+    /// user may not expect of the new worktrees.
     pub async fn create_members(
         &mut self,
         task: &str,
@@ -449,7 +450,7 @@ impl Client {
         join: bool,
         project: Option<&str>,
         starts: bool,
-    ) -> Result<TaskInfo> {
+    ) -> Result<(TaskInfo, Vec<String>)> {
         let request = Request::CreateMembers {
             task: task.into(),
             members,
@@ -462,7 +463,7 @@ impl Client {
             starts,
         };
         match self.send(request).await? {
-            Response::Task { task, .. } => Ok(*task),
+            Response::Task { task, notes, .. } => Ok((*task, notes)),
             other => Err(unexpected("CreateMembers", other)),
         }
     }

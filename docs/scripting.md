@@ -14,7 +14,7 @@ tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
 tam output SHELL --json        The last lines a shell shows
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
-tam project new NAME -d --json Make a project; print it (show, set, close: the same; list, add, remove)
+tam project new NAME -d --json Make a project; print it (show, set, allow, close too; list, add, remove)
 tam ask answer NAME ANSWER     Answer the question an agent waits on (tam ask: list them)
 tam snooze NAME WHEN --json    Put a task, a chat or a project out of the list for a time (tam wake: back)
 tam merge INTO FROM --json     Merge tasks (--name NAME: under that name); print who moved where
@@ -168,13 +168,18 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "created_at": 1763300000,
       "snooze": null,
       "file": "/home/me/.local/share/tam/projects/p-1a2b3c4d/project.md",
-      "max_agents": 4
+      "max_agents": 4,
+      "branch": "checkout-v2",
+      "rules": {
+        "tasks": ["Bash(git push origin {branch})"],
+        "supervisor": []
+      }
     }
   ]
 }
 ```
 
-- `project` (of a task, a chat and a shell) is the name of the [project](projects.md) it is in, else `null`. A project's `supervisor` is the id of the chat that supervises it, which is the first of its `chats` (ids); `tasks` are names; `shells` (ids) are those not in a worktree of its tasks. Its `status` is the most urgent of its tasks and chats that are not snoozed. `last_activity` is the latest activity of its tasks or prompt to its chats. `file` is [the project's file](projects.md#the-projects-file), `max_agents` how many of its agents, the supervising one apart, may run at once when an agent starts one.
+- `project` (of a task, a chat and a shell) is the name of the [project](projects.md) it is in, else `null`. A project's `supervisor` is the id of the chat that supervises it, which is the first of its `chats` (ids); `tasks` are names; `shells` (ids) are those not in a worktree of its tasks. Its `status` is the most urgent of its tasks and chats that are not snoozed. `last_activity` is the latest activity of its tasks or prompt to its chats. `file` is [the project's file](projects.md#the-projects-file), `max_agents` how many of its agents, the supervising one apart, may run at once when an agent starts one, `branch` [its branch](projects.md#the-projects-branch) (`null`: none), `rules` [what you let its agents do](projects.md#what-its-agents-do-without-asking), as you typed it: those of its tasks, and the one that supervises it.
 - `snooze` (of a task, of a chat and of a project) is `{"at", "until"}` while it is snoozed (`tam snooze`; `until` is `null` when it has no end), else `null`.
 - `status` (of a task: its most urgent member's) is `run`, `ready`, `block`, `question`, `error`, `idle`, `stale` or `gone`. `state` is the running agent's: `working`, `blocked`, `ready`, `idle`, `question` or `error`; `null` without one. A task's `dir`, `agent` and `context_percent` are its first member's.
 - `pending` (while `blocked` or `question`) is `{"tool", "summary"}`, `turn_error` (while `error`) `{"kind", "message"}`, `denied` (the last tool call auto mode refused in this turn) `{"tool", "summary", "reason"}`.
@@ -344,7 +349,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam project
 
-`tam project new --json`, `show`, `set` and `close`: the project, with the keys it has in `tam ps --json`, and `open`, `false` once closed (`file` is then where the project's file is kept, `null` if nothing was written in it). `tam project --json` (or `list`) has them all in `projects`, without `open`.
+`tam project new --json`, `show`, `set`, `allow` and `close`: the project, with the keys it has in `tam ps --json`, and `open`, `false` once closed (`file` is then where the project's file is kept, `null` if nothing was written in it). `tam project --json` (or `list`) has them all in `projects`, without `open`.
 
 ```json
 {

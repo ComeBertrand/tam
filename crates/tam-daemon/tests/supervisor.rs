@@ -1,13 +1,14 @@
 //! The chat that supervises a project (#116): what it is told of the
 //! project's agents, whom they wait for, how many run at once, what it may
-//! do, and what the agents that run are told of their project.
+//! do, and what the agents that run are told of their project; the branch its
+//! tasks start from, and what the user lets its agents do.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{a_look_later, Conn, World};
+use common::{a_look_later, git, Conn, World};
 use serde_json::{json, Value};
 use tam_proto::{
     AgentInfo, AgentState, AskAnswer, Event, MemberInfo, MessageInfo, ProjectChange, ProjectInfo,
@@ -737,28 +738,33 @@ async fn what_changes_is_told_to_the_agents_that_run() {
         assert!(compacted.contains(&line), "{line} in {compacted}");
     }
 
-    // Another chat takes over: both know, and those it supervises.
-    match change(&mut conn, ProjectChange::Supervisor(notes.clone()), None).await {
-        Response::Project { project, .. } => assert_eq!(project.supervisor, notes),
-        other => panic!("{other:?}"),
-    }
+    let hand_over = Request::ChangeProject {
+        project: "checkout".into(),
+        changes: vec![
+            ProjectChange::Supervisor(notes.clone()),
+            ProjectChange::Branch(Some("goal".into())),
+        ],
+        from: None,
+    };
+    let handed = project(&mut conn, &hand_over).await;
+    assert_eq!(handed.supervisor, notes);
     let role = told(&mut conn, &notes).await;
     // One change after the other: it was put in the project before.
     assert!(role.contains("[tam] This chat supervises project checkout from now on.\n"));
     assert!(role.contains("is your memory"), "{role}");
+    assert_eq!(role.matches("The project's branch is goal").count(), 1);
     let old = told(&mut conn, &lead).await;
     let end = format!("chat {notes} does, and keeps its file.\n");
     assert!(
         old.contains(&end) && !old.contains("is your memory"),
         "{old}"
     );
-    assert_eq!(
-        told(&mut conn, &form.id).await,
-        format!(
-            "[tam] This task has another supervisor from now on: chat {notes} supervises project \
-             checkout."
-        )
+    let news = told(&mut conn, &form.id).await;
+    let start = format!(
+        "[tam] This task has another supervisor from now on: chat {notes} supervises project \
+         checkout.\n[tam] The project's branch is goal: this task's work goes there"
     );
+    assert!(news.starts_with(&start), "{news}");
 
     std::fs::write(&checkout.file, "The goal: two clicks.\n").unwrap();
     let close = Request::CloseProject {
@@ -783,6 +789,16 @@ async fn what_changes_is_told_to_the_agents_that_run() {
     assert!(!note.await.unwrap().contains("project"));
 }
 
+/// Have the fake `claude` write down the settings it is given.
+fn writes_its_settings(world: &World) {
+    let script = format!(
+        "#!/bin/sh\nmkdir -p {dir}\nwhile [ $# -gt 0 ]; do [ \"$1\" = --settings ] && printf %s \
+         \"$2\" > {dir}/$TAM_AGENT_ID; shift; done\nwhile :; do printf .; sleep 1; done\n",
+        dir = world.root.join("settings").display()
+    );
+    std::fs::write(world.root.join("bin/claude"), script).unwrap();
+}
+
 /// The permissions in an agent's `--settings`, as its fake `claude` wrote
 /// them.
 async fn settings(world: &World, id: &str) -> Value {
@@ -801,13 +817,7 @@ async fn settings(world: &World, id: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_reads_all_of_the_project_and_writes_its_file() {
     let world = world().await;
-    // This one writes down the settings it is given.
-    let script = format!(
-        "#!/bin/sh\nmkdir -p {dir}\nwhile [ $# -gt 0 ]; do [ \"$1\" = --settings ] && printf %s \
-         \"$2\" > {dir}/$TAM_AGENT_ID; shift; done\nwhile :; do printf .; sleep 1; done\n",
-        dir = world.root.join("settings").display()
-    );
-    std::fs::write(world.root.join("bin/claude"), script).unwrap();
+    writes_its_settings(&world);
     let mut conn = world.conn().await;
     let (api, project) = supervised(&world, &mut conn).await;
     let lead = project.supervisor.as_str();
@@ -1033,5 +1043,279 @@ async fn what_others_do_in_the_project_is_told_once() {
             let ok = matches!(read, Response::Scrollback { .. });
             assert_eq!(ok, may, "{reader} reads {id}: {read:?}");
         }
+    }
+}
+
+/// `branch` of `repo`, made again from `main` with one commit that says
+/// `what` (two alike would be the same one); the checkout is on `main` after.
+fn commit_on(repo: &Path, branch: &str, what: &str) -> String {
+    git(repo, &["checkout", "-q", "-B", branch, "main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", what]);
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["rev-parse", branch])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_tasks_start_from_its_branch() {
+    let world = world().await;
+    let mut conn = world.conn().await;
+    let (api, project) = supervised(&world, &mut conn).await;
+    let lead = project.supervisor.as_str();
+    let web = world.repo("web");
+    let form = new_task(&world, &mut conn, None, &api, "form").await;
+    world.run(&mut conn, &form.id).await;
+    let (main, goal) = (
+        git(&api, &["rev-parse", "main"]),
+        commit_on(&api, "goal", "one"),
+    );
+    assert_ne!(main, goal);
+    let head = |dir: &Path| git(dir, &["rev-parse", "HEAD"]);
+    told(&mut conn, lead).await;
+    told(&mut conn, &form.id).await;
+
+    // The one that supervises gives it one, and learns how to merge there; the
+    // agents that run, where their work goes.
+    let bad = change(&mut conn, ProjectChange::Branch(Some("a b".into())), None).await;
+    assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
+    let set = ProjectChange::Branch(Some("goal".into()));
+    match change(&mut conn, set, Some(lead)).await {
+        Response::Project { project, .. } => assert_eq!(project.branch.as_deref(), Some("goal")),
+        other => panic!("{other:?}"),
+    }
+    let news = told(&mut conn, lead).await;
+    assert!(
+        news.starts_with("[tam] The project's branch is goal"),
+        "{news}"
+    );
+    assert!(news.contains("CI passed on its last commit"), "{news}");
+    let news = told(&mut conn, &form.id).await;
+    let start = "[tam] The project's branch is goal: this task's work goes there";
+    assert!(news.starts_with(start), "{news}");
+
+    // Whoever makes the task, and however it is in the project.
+    let page = new_task(&world, &mut conn, None, &api, "page").await;
+    assert_eq!(head(&page.dir), goal);
+    let list = world.new_task(&mut conn, Some(lead), &api, "list").await;
+    assert_eq!(head(&list.dir), goal);
+    let deep = world
+        .new_task(&mut conn, Some(&form.id), &api, "deep")
+        .await;
+    assert_eq!(head(&deep.dir), goal);
+    let alone = world.new_task(&mut conn, None, &api, "alone").await;
+    assert_eq!(head(&alone.dir), main);
+
+    // Not where the repository has no such branch: said before anything is
+    // made, also when the other repository of the task has it.
+    let mut both = world.create(Some(lead), &api, "both", false);
+    let of_web = world.create(None, &web, "both", false);
+    if let (Request::CreateMembers { members, .. }, Request::CreateMembers { members: more, .. }) =
+        (&mut both, of_web)
+    {
+        members.extend(more);
+    }
+    let join = world.create(None, &web, "page", true);
+    for request in [&both, &join] {
+        let why = conn.refused(request).await;
+        let how = format!(
+            "it has no branch 'goal', from which the tasks of project 'checkout' start. Make it \
+             there (git -C {} branch --no-track goal main), or say where to start (-s REF)\n\
+             Nothing was created.",
+            web.display()
+        );
+        assert!(why.ends_with(&how), "{why}");
+    }
+    assert_eq!(git(&web, &["branch", "--list", "page", "both"]), "");
+    assert_eq!(git(&api, &["branch", "--list", "both"]), "");
+    assert_eq!(conn.get_task("page").await.members.len(), 1);
+
+    // Unless told where to start, or on a branch that is there.
+    let mut from_main = world.create(None, &web, "page", true);
+    if let Request::CreateMembers { source, .. } = &mut from_main {
+        *source = Some("main".into());
+    }
+    let page = conn.task(&from_main).await;
+    assert_eq!(
+        head(&page.members[1].dir),
+        git(&web, &["rev-parse", "main"])
+    );
+    let old = commit_on(&web, "old", "old");
+    let on_old = world.new_task(&mut conn, Some(lead), &web, "old").await;
+    assert_eq!(head(&on_old.dir), old);
+
+    // Its own branch starts from the default one, with a worktree to merge in,
+    // whose agent has nowhere else to bring its work.
+    let trunk = world.new_task(&mut conn, Some(lead), &web, "goal").await;
+    assert_eq!(head(&trunk.dir), git(&web, &["rev-parse", "main"]));
+    world.run(&mut conn, &trunk.id).await;
+    let start = json!({ "source": "compact" });
+    let note = conn.hook(&trunk.id, "SessionStart", start.clone()).await;
+    assert!(!note.unwrap().contains("The project's branch"));
+    let note = conn.hook(&form.id, "SessionStart", start).await.unwrap();
+    assert!(note.contains("The project's branch is goal:"), "{note}");
+    git(
+        &trunk.dir,
+        &["commit", "-q", "--allow-empty", "-m", "merged"],
+    );
+    let next = world.new_task(&mut conn, Some(lead), &web, "next").await;
+    assert_eq!(head(&next.dir), head(&trunk.dir));
+
+    change(&mut conn, ProjectChange::Branch(None), None).await;
+    let news = told(&mut conn, lead).await;
+    let end = "[tam] Each task ends with a pull request of its own";
+    assert!(news.contains(end), "{news}");
+    let news = told(&mut conn, &form.id).await;
+    assert!(news.contains("goes to the default branch"), "{news}");
+    assert_eq!(told(&mut conn, &trunk.id).await, news);
+    let last = world.new_task(&mut conn, Some(lead), &api, "last").await;
+    assert_eq!(head(&last.dir), main);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_branch_is_the_one_of_the_remote_when_that_is_ahead() {
+    let world = world().await;
+    let mut conn = world.conn().await;
+    let (api, project) = supervised(&world, &mut conn).await;
+    let lead = project.supervisor.as_str();
+    let origin = world.root.join("origin.git");
+    git(&world.root, &["init", "-q", "--bare", "origin.git"]);
+    git(&api, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    let goal = commit_on(&api, "goal", "merged there");
+    git(&api, &["push", "-q", "origin", "main", "goal"]);
+    change(&mut conn, ProjectChange::Branch(Some("goal".into())), None).await;
+    let mut start = async |name: &str| match conn
+        .request(&world.create(Some(lead), &api, name, false))
+        .await
+    {
+        Response::Task { task, notes, .. } => {
+            let dir = &task.members[0].dir;
+            (git(dir, &["rev-parse", "HEAD"]), notes)
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // Merged through the forge: the local branch is behind, or not there.
+    git(&api, &["branch", "-q", "-f", "goal", "main"]);
+    assert_eq!(start("one").await, (goal.clone(), vec![]));
+    git(&api, &["branch", "-q", "-D", "goal"]);
+    assert_eq!(start("two").await, (goal, vec![]));
+
+    // Both have commits of their own: the local one, which is said.
+    let local = commit_on(&api, "goal", "merged here");
+    let said = "api: 'three' starts from the local 'goal' (1 commit not on origin/goal), without \
+                1 commit of origin/goal";
+    assert_eq!(start("three").await, (local, vec![said.to_string()]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_agents_do_what_the_user_lets_them() {
+    let world = world().await;
+    writes_its_settings(&world);
+    let mut conn = world.conn().await;
+    let (api, project) = supervised(&world, &mut conn).await;
+    let lead = project.supervisor.as_str();
+    let form = new_task(&world, &mut conn, Some(lead), &api, "fix/form").await;
+    world.run(&mut conn, &form.id).await;
+    let rules = |rules: &[&str], supervisor: bool, off: bool| ProjectChange::Rules {
+        rules: rules.iter().map(|r| r.to_string()).collect(),
+        supervisor,
+        off,
+    };
+    let start = json!({ "source": "compact" });
+    let note = conn.hook(lead, "SessionStart", start.clone()).await;
+    assert!(note.unwrap().contains("only the user allows"));
+
+    assert_eq!(settings(&world, &form.id).await.get("allow"), None);
+    let push = "Bash(git push origin {branch})";
+    for from in [lead, &form.id] {
+        let refused = change(&mut conn, rules(&[push], false, false), Some(from)).await;
+        let Response::Error { message } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(message.contains("only the user"), "{message}");
+    }
+    for (bad, why) in [
+        (
+            rules(&["git push"], false, false),
+            "is not a permission rule",
+        ),
+        (rules(&[push], true, false), "has no branch of its own"),
+        (rules(&[push], false, true), "is not one of its rules"),
+    ] {
+        let refused = change(&mut conn, bad, None).await;
+        let Response::Error { message } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(message.contains(why), "{message}");
+    }
+    match conn.request(&Request::ListProjects).await {
+        Response::Projects { projects } => assert!(projects[0].rules.is_empty()),
+        other => panic!("{other:?}"),
+    }
+
+    // The user does: both lists, each agent's from its next start.
+    told(&mut conn, lead).await;
+    change(&mut conn, rules(&[push, "WebSearch"], false, false), None).await;
+    change(
+        &mut conn,
+        rules(&["Bash(gh pr merge *)"], true, false),
+        None,
+    )
+    .await;
+    let news = told(&mut conn, lead).await;
+    let now = "Those of its tasks: Bash(git push origin {branch}), WebSearch. You: Bash(gh pr \
+               merge *). An agent gets it when it starts";
+    assert!(news.contains(now), "{news}");
+    // Neither has them yet: its note does not say so.
+    let note = conn.hook(&form.id, "SessionStart", start.clone()).await;
+    assert!(!note.unwrap().contains("without asking them"));
+    let note = conn
+        .hook(lead, "SessionStart", start.clone())
+        .await
+        .unwrap();
+    assert!(note.contains("without asking: Bash(git push origin {branch}), WebSearch."));
+    assert!(!note.contains("Bash(gh pr merge *)"), "{note}");
+
+    let again = async |conn: &mut Conn, id: &str| {
+        if world.root.join("settings").join(id).exists() {
+            stop(conn, id, None).await;
+            std::fs::remove_file(world.root.join("settings").join(id)).unwrap();
+        }
+        world.run(conn, id).await;
+        settings(&world, id).await["allow"].clone()
+    };
+    let allowed = again(&mut conn, &form.id).await;
+    assert_eq!(
+        allowed,
+        json!(["Bash(git push origin fix/form)", "WebSearch"])
+    );
+    let note = conn.hook(&form.id, "SessionStart", start.clone()).await;
+    let says = "typed as it is here: Bash(git push origin fix/form), WebSearch.";
+    assert!(note.unwrap().contains(says));
+    let file = format!("Edit(/{}/**)", project.file.parent().unwrap().display());
+    let allowed = again(&mut conn, lead).await;
+    assert_eq!(allowed, json!([file, "Bash(gh pr merge *)"]));
+    let note = conn.hook(lead, "SessionStart", start).await.unwrap();
+    assert!(note.contains("And you: Bash(gh pr merge *)."), "{note}");
+
+    // Those of the project's tasks alone, however they came in it.
+    let notes = world.chat_without_agent(&mut conn, &api, "notes").await.id;
+    let page = world.new_task(&mut conn, None, &api, "page").await;
+    assert_eq!(again(&mut conn, &page.id).await, Value::Null);
+    place(&mut conn, Some("checkout"), &notes, None).await;
+    place(&mut conn, Some("checkout"), "page", None).await;
+    assert_eq!(again(&mut conn, &notes).await, Value::Null);
+    let allowed = again(&mut conn, &page.id).await;
+    assert_eq!(allowed, json!(["Bash(git push origin page)", "WebSearch"]));
+
+    change(&mut conn, rules(&["WebSearch"], false, true), None).await;
+    let allowed = again(&mut conn, &page.id).await;
+    assert_eq!(allowed, json!(["Bash(git push origin page)"]));
+
+    // Not to push the default branch, wherever the main checkout is, nor by
+    // another name.
+    git(&api, &["checkout", "-q", "-b", "elsewhere"]);
+    for trunk in ["main", "+main", "heads/main"] {
+        let trunk = world.new_task(&mut conn, Some(lead), &api, trunk).await;
+        assert_eq!(again(&mut conn, &trunk.id).await, Value::Null);
     }
 }

@@ -974,6 +974,19 @@ pub struct PsProject {
     /// How many of its agents may run at once, the one that supervises it
     /// apart: past that no agent starts another, but the user may.
     pub max_agents: u32,
+    /// Its branch, from which its tasks start and where they are merged, the
+    /// same name in each repository; `null`: none.
+    pub branch: Option<String>,
+    pub rules: RulesView,
+}
+
+/// What the user lets a project's agents do without asking (`tam project
+/// allow`): permission rules, as Claude Code's settings take them.
+#[derive(Serialize)]
+pub struct RulesView {
+    /// Those of its tasks: `{branch}` is the branch of the agent's worktree.
+    pub tasks: Vec<String>,
+    pub supervisor: Vec<String>,
 }
 
 impl PsProject {
@@ -992,6 +1005,11 @@ impl PsProject {
             snooze: info.snooze.as_deref().map(SnoozeView::from),
             file: Some(info.file.display().to_string()),
             max_agents: info.max_agents,
+            branch: info.branch.clone(),
+            rules: RulesView {
+                tasks: info.rules.tasks.clone(),
+                supervisor: info.rules.supervisor.clone(),
+            },
         }
     }
 }
@@ -1012,8 +1030,8 @@ impl Projects {
     }
 }
 
-/// `tam project new`, `show`, `set` and `close --json`: the project as it is
-/// now (as it was, for `close`).
+/// `tam project new`, `show`, `set`, `allow` and `close --json`: the project
+/// as it is now (as it was, for `close`, but for its `file`).
 #[derive(Serialize)]
 pub struct ProjectDoc {
     pub schema_version: u32,

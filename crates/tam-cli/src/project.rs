@@ -368,6 +368,9 @@ fn shown(project: &Project, clock: Clock) -> Vec<String> {
         line("snoozed", until);
     }
     line("supervisor", supervisor(project));
+    if let Some(branch) = &info.branch {
+        line("branch", branch.clone());
+    }
     let others = project
         .chats
         .iter()
@@ -394,6 +397,16 @@ fn shown(project: &Project, clock: Clock) -> Vec<String> {
         "agents",
         format!("{running} running, at most {max} at once"),
     );
+    // A rule may be long, and is typed again to take it away: one a line.
+    for (whose, rules) in [
+        ("the agents of its tasks", &info.rules.tasks),
+        ("the one that supervises it", &info.rules.supervisor),
+    ] {
+        for (n, rule) in rules.iter().enumerate() {
+            let what = if n == 0 { "allowed" } else { "" };
+            line(what, format!("{rule} ({whose})"));
+        }
+    }
     let file = info.file.display().to_string();
     line("file", crate::shorten_home(&file));
     lines
@@ -482,6 +495,8 @@ pub struct Changes {
     pub name: Option<String>,
     pub supervisor: Option<String>,
     pub agents: Option<u32>,
+    /// `Some(None)`: no branch any more.
+    pub branch: Option<Option<String>>,
 }
 
 /// `tam project set NAME`: all of `changes`, or none.
@@ -498,6 +513,9 @@ pub async fn set(target: &str, changes: Changes, json: bool) -> Result<()> {
     }
     if let Some(agents) = changes.agents {
         list.push(ProjectChange::Agents(agents));
+    }
+    if let Some(branch) = changes.branch {
+        list.push(ProjectChange::Branch(branch));
     }
     let now = client.change_project(&before.id, list).await?;
     let project = with_content(&mut client, &now).await?;
@@ -526,10 +544,79 @@ pub async fn set(target: &str, changes: Changes, json: bool) -> Result<()> {
         );
         said = true;
     }
+    if now.branch != before.branch {
+        match &now.branch {
+            Some(branch) => println!(
+                "Project '{}' has a branch, '{branch}': the tasks started in it from now on start \
+                 from it, in each repository.",
+                now.name
+            ),
+            None => println!(
+                "Project '{}' has no branch any more: its tasks start from the default branch.",
+                now.name
+            ),
+        }
+        said = true;
+    }
     if !said {
         println!("Nothing to change: project '{}' is so already.", now.name);
     }
     Ok(())
+}
+
+/// `tam project allow NAME RULE...`: give its agents these rules, or take
+/// them away (`off`).
+pub async fn allow(
+    target: &str,
+    rules: Vec<String>,
+    supervisor: bool,
+    off: bool,
+    json: bool,
+) -> Result<()> {
+    let mut client = Client::connect().await?;
+    let before = find(&mut client, target).await?;
+    let change = ProjectChange::Rules {
+        rules,
+        supervisor,
+        off,
+    };
+    let now = client.change_project(&before.id, vec![change]).await?;
+    if json {
+        let project = with_content(&mut client, &now).await?;
+        return print_json(&schema::ProjectDoc::new(&project));
+    }
+    for line in allowed(&now, supervisor) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `tam project allow` prints: the rules of the agents of its tasks, or
+/// of the one that supervises it, which each has from its next start only.
+fn allowed(project: &ProjectInfo, supervisor: bool) -> Vec<String> {
+    let name = &project.name;
+    let (who, each, rules) = match supervisor {
+        true => (
+            "the agent that supervises it",
+            "from its next start",
+            &project.rules.supervisor,
+        ),
+        false => (
+            "the agents of its tasks",
+            "each from its next start",
+            &project.rules.tasks,
+        ),
+    };
+    if rules.is_empty() {
+        return vec![format!(
+            "Project '{name}' no longer lets {who} do anything without asking you, {each}."
+        )];
+    }
+    let mut lines = vec![format!(
+        "Project '{name}' lets {who} do this without asking you, {each}:"
+    )];
+    lines.extend(rules.iter().map(|rule| format!("  {rule}")));
+    lines
 }
 
 pub async fn close(target: &str, json: bool) -> Result<()> {
@@ -592,6 +679,8 @@ mod tests {
             snooze: None,
             file: "/d/projects/p-0000abcd/project.md".into(),
             max_agents: 4,
+            branch: None,
+            rules: Default::default(),
         }
     }
 
@@ -652,6 +741,36 @@ mod tests {
                 "  chats       'notes' (c-0000beef)",
                 "  agents      0 running, at most 4 at once",
                 "  file        /d/projects/p-0000abcd/project.md",
+            ]
+        );
+        let mut ready = project.clone();
+        ready.info.branch = Some("goal".into());
+        let rule = |rule: &str| rule.to_string();
+        ready.info.rules.tasks = vec![rule("Bash(git push origin {branch})"), rule("WebSearch")];
+        ready.info.rules.supervisor = vec![rule("Bash(gh pr merge *)")];
+        let lines = shown(&ready, clock);
+        assert_eq!(lines[2], "  branch      goal");
+        assert_eq!(
+            lines[6..9],
+            [
+                "  allowed     Bash(git push origin {branch}) (the agents of its tasks)",
+                "              WebSearch (the agents of its tasks)",
+                "  allowed     Bash(gh pr merge *) (the one that supervises it)",
+            ]
+        );
+        assert_eq!(
+            allowed(&ready.info, true),
+            [
+                "Project 'checkout' lets the agent that supervises it do this without asking you, \
+                 from its next start:",
+                "  Bash(gh pr merge *)",
+            ]
+        );
+        assert_eq!(
+            allowed(&project.info, false),
+            [
+                "Project 'checkout' no longer lets the agents of its tasks do anything without \
+                 asking you, each from its next start."
             ]
         );
         let mut asleep = project.clone();
@@ -720,10 +839,27 @@ mod tests {
                 })
             ))
         ));
+        assert!(matches!(
+            parse(&["set", "checkout", "--no-branch"]),
+            Ok((
+                _,
+                Some(ProjectCommand::Set {
+                    no_branch: true,
+                    ..
+                })
+            ))
+        ));
+        assert!(matches!(
+            parse(&["allow", "checkout", "Bash(git push)", "WebSearch", "--supervisor"]),
+            Ok((_, Some(ProjectCommand::Allow { rules, supervisor: true, off: false, .. })))
+                if rules.len() == 2
+        ));
         for refused in [
             &["add", "checkout"][..],
             &["remove"],
             &["set", "checkout"],
+            &["set", "checkout", "--branch", "goal", "--no-branch"],
+            &["allow", "checkout"],
             &["new"],
             &["new", "checkout", "--chat", "notes", "-r", "api"],
             &["new", "checkout", "--chat", "notes", "-p", "go"],

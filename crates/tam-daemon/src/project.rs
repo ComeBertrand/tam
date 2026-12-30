@@ -18,8 +18,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use tam_proto::ProjectInfo;
+use anyhow::{bail, Context, Result};
+use tam_proto::{MemberInfo, ProjectInfo};
 use tracing::warn;
 
 use crate::brief::{component, date, dir_name, free_path, rename, write, DROPPED};
@@ -49,6 +49,8 @@ pub const MAX_CONTEXT: usize = 10_000;
 const MAX_NOTE: usize = MAX_CONTEXT - 1000;
 /// Most characters of its list of what is in the project.
 const MAX_LIST: usize = 2500;
+/// Most characters of a list of rules in a note.
+const MAX_RULES: usize = 600;
 
 /// The directory holding the projects' directories: `projects/` next to the
 /// ledger.
@@ -207,6 +209,87 @@ impl AgentLimit {
     }
 }
 
+/// `name` as the name of a project's branch. Whether git has one of that name
+/// is for each repository, when a task starts from it.
+pub fn branch(name: &str) -> Result<String> {
+    let name = name.trim();
+    if !is_plain(name) {
+        bail!(
+            "'{}' cannot be a project's branch: letters, digits, '.', '_', '/' and '-' make its \
+             name, which does not start with '-' nor as git's own do (refs/, heads/, tags/, \
+             remotes/)",
+            name.escape_debug()
+        );
+    }
+    Ok(name.to_string())
+}
+
+/// Whether the name of a branch, typed in a command, can be nothing else: not
+/// to the shell (`a;b`), nor to git, which pushes `main` when it is told to
+/// push `+main`, or to `heads/main`. An agent names the branches it makes.
+fn is_plain(name: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || "._/-".contains(c);
+    let start = name.split('/').next().unwrap_or_default();
+    !start.is_empty()
+        && !start.starts_with('-')
+        && !["refs", "heads", "tags", "remotes"].contains(&start)
+        && name.chars().all(plain)
+}
+
+/// What stands for the branch of the agent's worktree in a rule.
+const BRANCH: &str = "{branch}";
+
+/// `rule` as one of `ProjectInfo::rules`, those of its supervisor or of its
+/// tasks: a tool, alone or with what it may be used for, as Claude's settings
+/// take it. Claude skips one it cannot read, and tells that agent's screen
+/// alone.
+pub fn rule(rule: &str, supervisor: bool) -> Result<String> {
+    let rule = rule.trim();
+    let (tool, what) = match rule.split_once('(') {
+        Some((tool, what)) => (tool, Some(what.strip_suffix(')').unwrap_or_default())),
+        None => (rule, None),
+    };
+    let mcp = tool.starts_with("mcp__");
+    let odd = |c: char| c.is_whitespace() || c == ')';
+    let reads = (mcp || tool.starts_with(|c: char| c.is_ascii_uppercase()))
+        && !tool.contains(odd)
+        && what.is_none_or(|what| !mcp && !what.trim().is_empty())
+        && !rule.contains(char::is_control);
+    if !reads {
+        bail!(
+            "'{}' is not a permission rule as Claude Code takes it: a tool, alone or with what it \
+             may be used for, such as Bash(gh pr create *)",
+            rule.escape_debug()
+        );
+    }
+    if supervisor && rule.contains(BRANCH) {
+        bail!(
+            "'{rule}': the agent that supervises a project has no branch of its own: write which \
+             one"
+        );
+    }
+    Ok(rule.to_string())
+}
+
+/// Whether one of these rules is about the branch of the agent's worktree.
+pub fn name_branch(rules: &[String]) -> bool {
+    rules.iter().any(|rule| rule.contains(BRANCH))
+}
+
+/// The rules of a project's tasks for the agent of a worktree on `branch`;
+/// `None`: without those about its branch, as for one whose name could be read
+/// as something else there.
+pub fn rules_on(branch: Option<&String>, rules: &[String]) -> Vec<String> {
+    let branch = branch.filter(|name| is_plain(name));
+    let rules = rules.iter();
+    let given = rules.filter_map(|rule| match branch {
+        _ if !rule.contains(BRANCH) => Some(rule.clone()),
+        Some(branch) => Some(rule.replace(BRANCH, branch)),
+        None => None,
+    });
+    given.collect()
+}
+
 /// The user's instructions for the agents that supervise a project.
 pub struct Instructions {
     path: PathBuf,
@@ -262,11 +345,12 @@ pub fn length(text: &str) -> usize {
 
 /// What the agent that supervises `project` is told when its session starts,
 /// is compacted or cleared, and as it becomes the one: who it is (`who`, a
-/// sentence), its role, and what is in the project now (`inside`, a line
-/// each).
+/// sentence), its role, the `rules` it was given, and what is in the project
+/// now (`inside`, a line each).
 pub fn supervisor_note(
     project: &ProjectInfo,
     who: &str,
+    rules: &[String],
     inside: &[String],
     instructions: Option<&Instructions>,
 ) -> String {
@@ -274,6 +358,7 @@ pub fn supervisor_note(
         name, max_agents, ..
     } = project;
     let file = project.file.display();
+    let (branch, rules) = (branch_note(project), rules_note(project, rules));
     let mut out = format!(
         "[tam] {who} It supervises project {name}: it takes the project to its goal through the \
          agents of its tasks, and writes no product code itself.\n\n\
@@ -289,7 +374,8 @@ pub fn supervisor_note(
          - choices of behaviour, interface, migration or scope within the goal: mark these for \
          review in the file;\n\
          - the answers to the agents' questions (tam ask);\n\
-         - the fixes, reviews and rebases to ask agents for.\n\
+         - the fixes, reviews and rebases to ask agents for;\n\
+         - whether the project has a branch, and what is merged there.\n\
          Decide on facts: read the code, or ask the agent that knows it. The same question gets \
          the same answer: look in the file first.\n\n\
          Leave these to the user:\n\
@@ -300,6 +386,8 @@ pub fn supervisor_note(
          - dropping a task with --force, and anything outside the project.\n\
          Ask them in the message that ends your turn, not in a dialog: nothing reaches you while \
          one is open. What depends on their answer waits; the rest goes on.\n\n\
+         {branch}\n\n\
+         {rules}\n\n\
          tam new <task> -r <repo> -d -p \"<prompt>\" starts a task in the project, and what its \
          agents start is part of it too. At most {max_agents} of its agents run at once, yours \
          apart, those at their prompt included: stop one that is done to make room (tam stop \
@@ -320,6 +408,92 @@ pub fn supervisor_note(
     out
 }
 
+/// Where the project's tasks go once they are done, and what the agent that
+/// supervises it makes sure of before it merges one: told with its role, and
+/// when that changes.
+pub fn branch_note(project: &ProjectInfo) -> String {
+    let name = &project.name;
+    let Some(branch) = &project.branch else {
+        return format!(
+            "Each task ends with a pull request of its own, which the user merges. When tasks have \
+             to land together, give the project a branch, the same name in each repository it \
+             changes: tam new <branch> -r <repo>... --no-start makes it from the default branch, \
+             with a worktree to merge in; push it where there is a remote; then tam project set \
+             {name} --branch <branch>. Its tasks start from it from then on, and you merge them \
+             there."
+        );
+    };
+    format!(
+        "The project's branch is {branch}, in each repository it changes: its tasks start from it, \
+         and their pull requests target it. Once a task is done, you merge it there: through the \
+         forge, else with git in a worktree that is on it (tam new {branch} -r <repo> --no-start \
+         makes one), never in a main checkout. Before each merge, check yourself, whatever its \
+         agent says: it targets {branch}; CI passed on its last commit (without CI, its tests do, \
+         there); no review thread is open. Then ask the agents still at work in that repository to \
+         rebase on it. Once every task is merged, open one pull request per repository, from \
+         {branch} to its default branch, that lists first the decisions the user is to review: \
+         they merge it."
+    )
+}
+
+/// What the project's agents may do without asking the user, for the one that
+/// supervises it, which was given `own` as it started.
+fn rules_note(project: &ProjectInfo, own: &[String]) -> String {
+    let name = &project.name;
+    let tasks = listed(&project.rules.tasks);
+    match (tasks.is_empty(), own.is_empty()) {
+        (true, true) => format!(
+            "What its agents need to do without asking the user each time, such as pushing their \
+             branch, only the user allows, once for the project: when the plan needs it, give them \
+             the command before you start the tasks, such as tam project allow {name} 'Bash(git \
+             push origin {BRANCH})' 'Bash(gh pr create *)'."
+        ),
+        (false, true) => format!(
+            "The user lets the agents of its tasks do this without asking: {tasks}. Only they \
+             change it (tam project allow)."
+        ),
+        (true, false) => format!(
+            "The user lets you do this without asking: {}. Only they change it, or allow the \
+             agents of its tasks anything (tam project allow).",
+            listed(own)
+        ),
+        (false, false) => format!(
+            "The user lets the agents of its tasks do this without asking: {tasks}. And you: {}. \
+             Only they change it (tam project allow).",
+            listed(own)
+        ),
+    }
+}
+
+/// Rules in a sentence, as many as fit.
+fn listed(rules: &[String]) -> String {
+    let mut out = String::new();
+    for (n, rule) in rules.iter().enumerate() {
+        if n > 0 && length(&out) + length(rule) > MAX_RULES {
+            out.push_str(&format!(" and {} more (tam project show)", rules.len() - n));
+            break;
+        }
+        out.push_str(if n > 0 { ", " } else { "" });
+        out.push_str(rule);
+    }
+    out
+}
+
+/// What the agent that supervises a project is told when the user changes what
+/// its agents may do.
+pub fn rules_changed(project: &ProjectInfo) -> String {
+    let say = |who: &str, rules: &[String]| match rules.is_empty() {
+        true => format!("{who}: nothing"),
+        false => format!("{who}: {}", listed(rules)),
+    };
+    format!(
+        "The user changed what the project's agents may do without asking them. {}. {}. An agent \
+         gets it when it starts: tam stop <task>, then tam run <task>, which resumes its session.",
+        say("Those of its tasks", &project.rules.tasks),
+        say("You", &project.rules.supervisor),
+    )
+}
+
 /// What is in project `name`: its lines, as many as fit, and how many more.
 fn list(name: &str, inside: &[String]) -> String {
     if inside.is_empty() {
@@ -335,6 +509,38 @@ fn list(name: &str, inside: &[String]) -> String {
             break;
         }
         out.push_str(line);
+    }
+    out
+}
+
+/// Which branch the work of a task on `own` goes to, for its agent; `None`
+/// when the project has no branch, and for the task that is on it.
+pub fn target_note(project: &ProjectInfo, own: &str) -> Option<String> {
+    let branch = project.branch.as_ref().filter(|b| *b != own)?;
+    Some(format!(
+        "The project's branch is {branch}: this task's work goes there, not to the default branch. \
+         Your pull request targets it, and you rebase on it when it moved."
+    ))
+}
+
+/// What the agent of a task is told of its project: `task` is its worktree,
+/// `rules` what it was given as it started, `started` whether the agent that
+/// supervises the project started it.
+pub fn task_note(
+    project: &ProjectInfo,
+    task: &MemberInfo,
+    rules: &[String],
+    started: bool,
+) -> String {
+    let mut out = member_note(project, "task", started);
+    if let Some(target) = target_note(project, &task.branch) {
+        out.push_str(&format!(" {target}"));
+    }
+    if !rules.is_empty() {
+        out.push_str(&format!(
+            " The user lets you do this without asking them, typed as it is here: {}.",
+            listed(rules)
+        ));
     }
     out
 }
@@ -388,6 +594,8 @@ mod tests {
             snooze: None,
             file: file(root, "p-0000abcd"),
             max_agents: 4,
+            branch: None,
+            rules: Default::default(),
         }
     }
 
@@ -507,10 +715,129 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_reads_as_claude_takes_it() {
+        for good in [
+            "Bash(gh pr create *)",
+            "Bash(git push:*)",
+            "Bash(git push origin feat(x))",
+            "WebSearch",
+            "mcp__github__create_pull_request",
+        ] {
+            assert_eq!(rule(&format!(" {good} "), true).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "git push",
+            "bash(git push)",
+            "Bash()",
+            "Bash( )",
+            "Bash(git push",
+            "Bash(git push) x",
+            "Ba sh(git push)",
+            "Bash(git push)\nBash",
+            "mcp__github__create(x)",
+        ] {
+            let e = rule(bad, false).unwrap_err().to_string();
+            assert!(e.contains("is not a permission rule"), "{bad}: {e}");
+        }
+        // Not in the rules of the one that supervises: it sets the project's
+        // branch itself, so it would choose what it may push.
+        let push = "Bash(git push origin {branch})";
+        assert!(rule(push, true).is_err());
+        let rules = [rule(push, false).unwrap(), "WebSearch".into()];
+        assert!(name_branch(&rules) && !name_branch(&rules[1..]));
+        let on = rules_on(Some(&"fix/a".into()), &rules);
+        assert_eq!(on, ["Bash(git push origin fix/a)", "WebSearch"]);
+        assert_eq!(rules_on(None, &rules), ["WebSearch"]);
+        // Names that git takes for a branch, and that would allow more.
+        for name in ["+main", "heads/main", "x;{gh,pr,merge,1}", "a$(id)", "a|b"] {
+            assert_eq!(rules_on(Some(&name.into()), &rules), ["WebSearch"]);
+        }
+    }
+
+    #[test]
+    fn a_branch_has_a_name() {
+        for good in ["goal/one", "v1.2_fix-3", "été", "my/heads/main"] {
+            assert_eq!(branch(&format!(" {good} ")).unwrap(), good);
+        }
+        for bad in [
+            "",
+            " ",
+            "/a",
+            "-f",
+            "a b",
+            "a\tb",
+            "+main",
+            "heads/main",
+            "refs/heads/main",
+            "a;b",
+            "a&b",
+            "a`b`",
+            "{a,b}",
+            "a'b",
+            "a:b",
+        ] {
+            let e = branch(bad).unwrap_err().to_string();
+            assert!(e.contains("cannot be a project's branch"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn what_the_agents_learn_of_the_branch_and_of_the_rules() {
+        let mut project = project(Path::new("/d/projects"));
+        let mut form: MemberInfo = serde_json::from_value(serde_json::json!({
+            "id": "m-0000abcd", "name": "api", "repo": "api", "repo_root": "/src/api",
+            "branch": "form", "dir": "/w/api--form",
+        }))
+        .unwrap();
+        let lead = |project: &ProjectInfo, own: &[String]| {
+            supervisor_note(project, "Who.", own, &[], None)
+        };
+        let bare = member_note(&project, "task", true);
+        assert_eq!(task_note(&project, &form, &[], true), bare);
+        let note = lead(&project, &[]);
+        assert!(note.contains("tam project set checkout --branch <branch>"));
+        assert!(note.contains("tam project allow checkout 'Bash(git push origin {branch})'"));
+
+        project.branch = Some("goal".into());
+        project.rules.tasks = vec!["Bash(git push origin {branch})".into()];
+        let own = vec!["Bash(git push origin form)".to_string()];
+        let note = task_note(&project, &form, &own, true);
+        assert_eq!(
+            note.strip_prefix(&bare).unwrap(),
+            " The project's branch is goal: this task's work goes there, not to the default \
+             branch. Your pull request targets it, and you rebase on it when it moved. The user \
+             lets you do this without asking them, typed as it is here: Bash(git push origin form)."
+        );
+        // The worktree the others are merged in.
+        form.branch = "goal".into();
+        assert_eq!(task_note(&project, &form, &[], true), bare);
+
+        let note = lead(&project, &[]);
+        assert!(note.contains("The project's branch is goal, in each repository"));
+        assert!(note.contains("it targets goal; CI passed on its last commit"));
+        let allowed = "The user lets the agents of its tasks do this without asking: Bash(git \
+                       push origin {branch}). Only they change it (tam project allow).";
+        assert!(note.contains(allowed), "{note}");
+        let merge = ["Bash(gh pr merge *)".to_string()];
+        assert!(lead(&project, &merge).contains(". And you: Bash(gh pr merge *). Only they"));
+        assert_eq!(
+            rules_changed(&project),
+            "The user changed what the project's agents may do without asking them. Those of its \
+             tasks: Bash(git push origin {branch}). You: nothing. An agent gets it when it starts: \
+             tam stop <task>, then tam run <task>, which resumes its session."
+        );
+    }
+
+    #[test]
     fn the_note_of_a_supervisor_fits_whatever_is_in_the_project() {
         let tmp = TempDir::new().unwrap();
         let mut project = project(&tmp.path().join("a-long-directory-name".repeat(4)));
         project.name = "a project whose name is long enough to matter".into();
+        project.branch = Some("a-branch-whose-name-is-long-enough-to-matter".into());
+        let rule = |n: usize| format!("Bash(git push --force-with-lease origin {{branch}} {n})");
+        let rules: Vec<String> = (0..40).map(rule).collect();
+        project.rules.tasks = rules.clone();
         let line = |n: usize| {
             format!(
                 "\n- a-task-with-a-long-name-{n}/frontend (m-0000{n:04}): repo frontend, branch \
@@ -522,7 +849,7 @@ mod tests {
         let path = tmp.path().join("supervisor.md");
         fs::write(&path, "Do as we said. ".repeat(100)).unwrap();
         let instructions = Instructions::read(path);
-        let note = supervisor_note(&project, "Who.", &lines, instructions.as_ref());
+        let note = supervisor_note(&project, "Who.", &rules, &lines, instructions.as_ref());
         assert!(length(&note) <= MAX_NOTE, "{}", length(&note));
         assert!(
             note.contains("\n- a-task-with-a-long-name-0/frontend"),
@@ -530,10 +857,17 @@ mod tests {
         );
         let more = note.lines().find(|l| l.contains(" more (tam ps ")).unwrap();
         assert!(more.starts_with("- and "), "{more}");
+        assert!(note.contains(" more (tam project show)"), "{note}");
 
-        let alone = supervisor_note(&project, "Who.", &[], None);
-        assert!(alone.ends_with("Nothing else is in it yet."), "{alone}");
-        // Room is left for instructions of a page.
-        assert!(length(&alone) < MAX_NOTE - 2500, "{}", length(&alone));
+        let few = |branch: Option<&str>| {
+            let mut project = self::project(Path::new("/home/somebody/.local/share/tam/projects"));
+            project.branch = branch.map(str::to_string);
+            supervisor_note(&project, "Who.", &[], &[], None)
+        };
+        for note in [few(None), few(Some("goal"))] {
+            assert!(note.ends_with("Nothing else is in it yet."), "{note}");
+            // Room is left for instructions of a page.
+            assert!(length(&note) < MAX_NOTE - 2500, "{}", length(&note));
+        }
     }
 }

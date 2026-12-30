@@ -463,15 +463,25 @@ async fn run(cli: Cli) -> Result<()> {
                     name,
                     supervisor,
                     agents,
+                    branch,
+                    no_branch,
                     json,
                 } => {
                     let changes = project::Changes {
                         name,
                         supervisor,
                         agents,
+                        branch: branch.map(Some).or(no_branch.then_some(None)),
                     };
                     project::set(&project, changes, json).await?
                 }
+                ProjectCommand::Allow {
+                    name,
+                    rules,
+                    supervisor,
+                    off,
+                    json,
+                } => project::allow(&name, rules, supervisor, off, json).await?,
                 ProjectCommand::Close { name, json } => project::close(&name, json).await?,
             }
         }
@@ -890,12 +900,8 @@ async fn new_members(
         approve::ensure(roots.iter().map(PathBuf::as_path))?;
     }
     let members = repos::new_members(&roots, name, &wt_config)?;
-    let notes = match source {
-        Some(_) => Vec::new(),
-        None => repos::diverged_notes(&members),
-    };
     let project = project.map(|p| p.id.as_str());
-    let task = client
+    let (task, notes) = client
         .create_members(name, members, source, join, project, starts)
         .await?;
     for note in notes {

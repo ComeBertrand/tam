@@ -783,6 +783,8 @@ fn project_change(change: &ProjectChange) -> &'static str {
         ProjectChange::Name(_) => "name",
         ProjectChange::Supervisor(_) => "supervisor",
         ProjectChange::Agents(_) => "agents",
+        ProjectChange::Branch(_) => "branch",
+        ProjectChange::Rules { .. } => "rules",
     }
 }
 

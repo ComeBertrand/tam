@@ -2446,7 +2446,7 @@ mod tests {
         Observation {
             state: Some(Ok(state)),
             at: Some(std::time::Instant::now()),
-            running: false,
+            ..Default::default()
         }
     }
 
@@ -4768,6 +4768,8 @@ mod tests {
             snooze: None,
             file: format!("/d/projects/{id}/project.md").into(),
             max_agents: 4,
+            branch: None,
+            rules: Default::default(),
         };
         let place = |inside: &str| match inside {
             "c-0000aaaa" | "c-0000bbbb" | "perf" | "unit-pricing" | "sh-0000000b" => Some(PRICING),
@@ -4951,6 +4953,9 @@ mod tests {
         let s = screen(&mut app, 100, 16);
         show("a project's pane, short", &s);
         assert!(s.contains("│and 3 more, 1 shell"), "{s}");
+        app.projects[0].branch = Some("goal".into());
+        let s = screen(&mut app, 160, 40);
+        assert!(s.contains("Its tasks are merged into the branch goal."));
         // A snoozed one inside, and a project where nothing runs.
         app.tasks.iter_mut().for_each(|t| {
             t.snooze = (t.name == "nav").then_some(tam_proto::Snooze { at: 0, until: None });

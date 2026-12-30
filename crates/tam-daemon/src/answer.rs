@@ -437,9 +437,10 @@ fn hook_output(decision: Value) -> String {
 
 /// What the `PermissionRequest` hook prints for a request (`payload`) for a
 /// file tam lets the agent reach (`access`), when its session does not know it
-/// yet: yes, and all of `access`, for the rest of the session, so that it asks
-/// for none of it again. `None`: the request is the user's to answer. So is a
-/// command: what one does, beside the files it names, is not for tam to say.
+/// yet: yes, and all of `access` but its `rules`, for the rest of the session,
+/// so that it asks for none of it again. `None`: the request is the user's to
+/// answer. So is a command: what one does, beside the files it names, is not
+/// for tam to say.
 pub fn granted(payload: &Value, access: &TaskAccess) -> Option<String> {
     let (path, writes) = file_asked_for(payload).filter(|_| lacks_permission(payload))?;
     let within = |dir: &PathBuf| leads_to(dir).is_some_and(|dir| path.starts_with(dir));
@@ -987,6 +988,7 @@ mod tests {
             dirs: vec![project.clone()],
             writable: vec![project.clone()],
             read_only: vec![peer.clone()],
+            rules: vec!["Bash(git push)".into()],
         };
         // As Claude 2.1.358 offers to open the directory of a file.
         let to_read = json!([{
@@ -1033,8 +1035,10 @@ mod tests {
         assert!(asks("Grep", json!({ "pattern": "/x", "path": peer })).is_some());
         assert!(asks("Glob", json!({ "pattern": "**/*.rs", "path": peer })).is_some());
 
-        // Not to write in what is read only, nor outside, however it is said.
+        // Not to write in what is read only, nor outside, however it is said;
+        // nor a command: the project's rules are Claude's to follow.
         for (tool, input) in [
+            ("Bash", json!({ "command": "git push" })),
             ("Edit", json!({ "file_path": peer.join("src/lib.rs") })),
             ("Write", json!({ "file_path": tmp.path().join("link/new") })),
             ("Read", json!({ "file_path": other.join("secret") })),

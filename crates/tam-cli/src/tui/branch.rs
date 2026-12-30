@@ -1,6 +1,6 @@
 //! What git says of a member's worktree for the task list and the detail
-//! pane: how its branch compares with the repository's default branch, and
-//! what it changed.
+//! pane: how its branch compares with the one its work goes to (its project's,
+//! else the repository's default branch), and what it changed.
 //!
 //! Read-only and lock-free (`GIT_OPTIONAL_LOCKS=0`: the agent may be running
 //! git in the same worktree). Run off the UI thread: git can be slow on a
@@ -8,6 +8,8 @@
 
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use tam_worktree::worktree;
 
 /// How often the focused member's worktree is looked at again while shown.
 pub const REFRESH: Duration = Duration::from_secs(10);
@@ -45,6 +47,9 @@ pub struct Observation {
     pub at: Option<Instant>,
     /// A look is under way.
     pub running: bool,
+    /// The branch its work went to then (`observe`): looked at again as soon as
+    /// that is another one.
+    pub target: Option<String>,
 }
 
 impl Observation {
@@ -54,12 +59,14 @@ impl Observation {
     }
 }
 
-/// Look at the worktree in `dir`.
-pub fn observe(dir: &Path) -> Result<BranchState, String> {
+/// Look at the worktree in `dir`, whose work goes to `target`: to the
+/// repository's default branch without one, or when it has no such branch.
+pub fn observe(dir: &Path, target: Option<&str>) -> Result<BranchState, String> {
     if !dir.is_dir() {
         return Err(format!("{} not found", dir.display()));
     }
-    let base = default_base(dir);
+    let base = target.and_then(|branch| latest(dir, branch));
+    let base = base.or_else(|| default_base(dir));
     let mut state = BranchState {
         base: base.clone(),
         ..Default::default()
@@ -133,6 +140,16 @@ fn had_commits(dir: &Path) -> bool {
             .take_while(|e| !e.starts_with("reset:") && !e.starts_with("branch: Reset to"))
             .any(|entry| entry.starts_with("commit") || entry.starts_with("cherry-pick"))
     })
+}
+
+/// `branch` as a new branch would start from it ([`worktree::branch_start`]):
+/// `origin/<branch>` when the local one is behind it or missing, else the
+/// local one. `None` when the repository has neither.
+fn latest(dir: &Path, branch: &str) -> Option<String> {
+    let (start, _) = worktree::branch_start(dir, branch).ok()?;
+    let name = start.strip_prefix("refs/remotes/");
+    let name = name.or_else(|| start.strip_prefix("refs/heads/"));
+    Some(name.unwrap_or(&start).to_string())
 }
 
 /// The repository's default branch, as `origin/<name>` when the remote has
@@ -242,7 +259,7 @@ mod tests {
         );
 
         // Nothing done yet.
-        let state = observe(&wt).unwrap();
+        let state = observe(&wt, None).unwrap();
         assert_eq!(
             state,
             BranchState {
@@ -257,7 +274,7 @@ mod tests {
         commit(&repo, "d.txt", "d\n");
         std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
         std::fs::write(wt.join("new.txt"), "new\n").unwrap();
-        let state = observe(&wt).unwrap();
+        let state = observe(&wt, None).unwrap();
         assert_eq!(state.ahead, 2);
         assert_eq!(state.behind, 1);
         // b, c and a: from the merge base, the uncommitted edit included.
@@ -285,7 +302,7 @@ mod tests {
     fn merged_once_every_commit_is_in_the_default_branch() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, wt) = repo_and_worktree(tmp.path());
-        let merged = || observe(&wt).unwrap().merged;
+        let merged = || observe(&wt, None).unwrap().merged;
 
         // Nothing committed yet, also once main went on or was pulled in.
         assert!(!merged());
@@ -302,7 +319,7 @@ mod tests {
         run(&repo, &["cherry-pick", "feat~1"]);
         assert!(!merged());
         run(&repo, &["cherry-pick", "feat"]);
-        let state = observe(&wt).unwrap();
+        let state = observe(&wt, None).unwrap();
         assert!(state.merged);
         assert_eq!(state.ahead, 2);
 
@@ -317,21 +334,39 @@ mod tests {
         let (repo, wt) = repo_and_worktree(tmp.path());
         commit(&wt, "b.txt", "b\n");
         run(&repo, &["merge", "-q", "--ff-only", "feat"]);
-        assert!(observe(&wt).unwrap().merged);
+        assert!(observe(&wt, None).unwrap().merged);
 
         commit(&wt, "c.txt", "c\n");
         run(&repo, &["merge", "-q", "--no-ff", "--no-edit", "feat"]);
-        let state = observe(&wt).unwrap();
+        let state = observe(&wt, None).unwrap();
         assert!(state.merged);
         assert_eq!((state.ahead, state.behind), (0, 1));
 
         // A commit thrown away is not a merged one.
         commit(&wt, "d.txt", "d\n");
         run(&wt, &["reset", "-q", "--hard", "main"]);
-        assert!(!observe(&wt).unwrap().merged);
+        assert!(!observe(&wt, None).unwrap().merged);
         commit(&wt, "e.txt", "e\n");
         run(&wt, &["checkout", "-q", "-B", "feat", "main"]);
-        assert!(!observe(&wt).unwrap().merged);
+        assert!(!observe(&wt, None).unwrap().merged);
+    }
+
+    #[test]
+    fn compared_with_the_projects_branch_where_it_has_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt) = repo_and_worktree(tmp.path());
+        let on = |target| observe(&wt, target).unwrap();
+        assert_eq!(on(Some("goal")).base.as_deref(), Some("main"));
+
+        run(&repo, &["checkout", "-q", "-b", "goal"]);
+        commit(&repo, "b.txt", "b\n");
+        commit(&wt, "c.txt", "c\n");
+        let state = on(Some("goal"));
+        assert_eq!(state.base.as_deref(), Some("goal"));
+        assert_eq!((state.ahead, state.behind, state.merged), (1, 1, false));
+        run(&repo, &["merge", "-q", "--no-edit", "feat"]);
+        assert!(on(Some("goal")).merged);
+        assert!(!on(None).merged);
     }
 
     #[test]
@@ -342,7 +377,7 @@ mod tests {
         commit(&wt, "c.txt", "c\n");
         run(&repo, &["merge", "-q", "--squash", "feat"]);
         run(&repo, &["commit", "-q", "-m", "squashed"]);
-        assert!(!observe(&wt).unwrap().merged);
+        assert!(!observe(&wt, None).unwrap().merged);
     }
 
     #[test]
@@ -354,12 +389,12 @@ mod tests {
         run(repo, &["config", "user.name", "Test"]);
         commit(repo, "a.txt", "a\n");
         std::fs::write(repo.join("a.txt"), "b\n").unwrap();
-        let state = observe(repo).unwrap();
+        let state = observe(repo, None).unwrap();
         assert_eq!(state.base, None);
         assert_eq!((state.files, state.insertions, state.deletions), (1, 1, 1));
         assert_eq!(state.uncommitted, 1);
 
         // No worktree there (any more): why, not a panic.
-        assert!(observe(&repo.join("gone")).is_err());
+        assert!(observe(&repo.join("gone"), None).is_err());
     }
 }

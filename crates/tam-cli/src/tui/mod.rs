@@ -503,12 +503,12 @@ async fn run_loop(
             client.seen(vec![shown]).await;
             phases.mark("seen");
         }
-        if let Some((id, dir)) = app.branch_due() {
+        if let Some((id, dir, target)) = app.branch_due() {
             let tx = branch_tx.clone();
             // A thread of its own: quitting never waits for a slow git (the
             // runtime would, for a blocking task).
             std::thread::spawn(move || {
-                let _ = tx.send((id, branch::observe(&dir)));
+                let _ = tx.send((id, branch::observe(&dir, target.as_deref())));
             });
         }
         draw_frame(terminal, app)?;
@@ -2502,10 +2502,8 @@ async fn do_new_task(
     if wt_config.auto_init && !commands_approved(app, roots.iter().map(PathBuf::as_path), then()) {
         return Ok(());
     }
-    let mut notes = Vec::new();
     let created = match repos::new_members(roots, name, &wt_config) {
         Ok(members) => {
-            notes = repos::diverged_notes(&members);
             // One that is there stays in the project it is in.
             let project = app.project.clone().filter(|_| !join);
             let project = project.as_deref();
@@ -2514,8 +2512,8 @@ async fn do_new_task(
         }
         Err(e) => Err(e),
     };
-    let task = match created {
-        Ok(task) => task,
+    let (task, notes) = match created {
+        Ok(created) => created,
         // E.g. what a failed worktree left behind: the whole message.
         Err(e) => {
             app.mode = Mode::Notice {
@@ -5985,7 +5983,7 @@ mod tests {
         // Git is not asked about its worktrees.
         select(&mut app, Pick::Task("other".into()));
         let mut asked = Vec::new();
-        while let Some((id, _)) = app.branch_due() {
+        while let Some((id, ..)) = app.branch_due() {
             app.set_branch(id.clone(), Err("no".into()));
             asked.push(id);
         }
@@ -6942,7 +6940,7 @@ mod tests {
         };
         // Never looked at: each in turn, one at a time.
         let mut seen = Vec::new();
-        while let Some((id, _)) = app.branch_due() {
+        while let Some((id, ..)) = app.branch_due() {
             assert_eq!(app.branch_due(), None, "one at a time");
             looked(&mut app, &id, 0);
             seen.push(id);
@@ -6958,16 +6956,16 @@ mod tests {
         app.selected = app.tasks.iter().position(|t| t.name == "feat").unwrap();
         app.sync_focus();
         let focused = app.focused_member().unwrap().1.id().to_string();
-        assert_eq!(app.branch_due().map(|(id, _)| id), Some(focused.clone()));
+        assert_eq!(app.branch_due().map(|(id, ..)| id), Some(focused.clone()));
         looked(&mut app, &focused, 0);
         assert_eq!(app.branch_due(), None);
 
         // The oldest look goes first; a state change asks for a new one.
         looked(&mut app, "m-3", 90);
         app.update_state("m-1", tam_proto::AgentState::Ready);
-        assert_eq!(app.branch_due().map(|(id, _)| id).as_deref(), Some("m-1"));
+        assert_eq!(app.branch_due().map(|(id, ..)| id).as_deref(), Some("m-1"));
         looked(&mut app, "m-1", 0);
-        assert_eq!(app.branch_due().map(|(id, _)| id).as_deref(), Some("m-3"));
+        assert_eq!(app.branch_due().map(|(id, ..)| id).as_deref(), Some("m-3"));
         looked(&mut app, "m-3", 0);
 
         // A gone worktree is not looked at.

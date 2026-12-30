@@ -13,9 +13,10 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use tam_proto::{ProjectChange, ProjectInfo, Snooze};
+use tam_proto::{ProjectChange, ProjectInfo, ProjectRules, Snooze};
 
 use super::{is_chat_id, new_id, now, Entry, Ledger, LedgerEvent, State};
+use crate::project;
 
 /// What can be changed of a project (`Ledger::change_project`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,10 @@ pub struct ProjectSettings {
     /// How many of its agents may run at once; `None`: what the config says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "ProjectRules::is_empty")]
+    pub rules: ProjectRules,
 }
 
 /// An open project folded from its events.
@@ -191,8 +196,10 @@ impl State {
             supervisor: project.settings.supervisor.clone(),
             created_at: project.created_at,
             snooze: project.snooze.map(Box::new),
-            file: crate::project::file(&self.projects_root, &project.id),
+            file: project::file(&self.projects_root, &project.id),
             max_agents: project.settings.agents.unwrap_or(self.project_agents),
+            branch: project.settings.branch.clone(),
+            rules: project.settings.rules.clone(),
         }
     }
 }
@@ -283,6 +290,8 @@ impl Ledger {
                 name,
                 supervisor: chat.clone(),
                 agents: None,
+                branch: None,
+                rules: ProjectRules::default(),
             },
             timestamp,
         });
@@ -313,6 +322,28 @@ impl Ledger {
                     bail!("at least one agent of a project may run at once");
                 }
                 ProjectChange::Agents(agents) => settings.agents = Some(*agents),
+                ProjectChange::Branch(branch) => {
+                    settings.branch = branch.as_deref().map(project::branch).transpose()?;
+                }
+                ProjectChange::Rules {
+                    rules,
+                    supervisor,
+                    off,
+                } => {
+                    let list = match supervisor {
+                        true => &mut settings.rules.supervisor,
+                        false => &mut settings.rules.tasks,
+                    };
+                    for rule in rules {
+                        let rule = project::rule(rule, *supervisor)?;
+                        match (list.iter().position(|r| *r == rule), off) {
+                            (Some(at), true) => drop(list.remove(at)),
+                            (None, false) => list.push(rule),
+                            (Some(_), false) => {}
+                            (None, true) => bail!("'{rule}' is not one of its rules"),
+                        }
+                    }
+                }
             }
         }
         // With the supervisor as it will be: it alone may have the same name.
@@ -640,7 +671,7 @@ mod tests {
         let supervisor = Supervisor::Chat(&lead);
         let id = ledger.create_project("checkout", supervisor).unwrap().id;
         let agents = |ledger: &Ledger| ledger.project(&id).unwrap().max_agents;
-        assert_eq!(agents(&ledger), crate::project::AGENTS);
+        assert_eq!(agents(&ledger), project::AGENTS);
         assert!(ledger.set_project_agents(6));
         assert!(!ledger.set_project_agents(6), "nothing changed");
         assert_eq!(agents(&ledger), 6);
@@ -670,8 +701,60 @@ mod tests {
         for _ in 0..2 {
             let project = files.open().project("p-0000abcd").unwrap();
             assert_eq!((&*project.name, &project.supervisor), ("checkout", &lead));
-            assert_eq!(project.max_agents, crate::project::AGENTS);
+            assert_eq!(project.max_agents, project::AGENTS);
+            assert_eq!((project.branch, project.rules.is_empty()), (None, true));
         }
+    }
+
+    #[test]
+    fn a_branch_and_rules_are_kept_and_taken_away() {
+        let files = Files::new();
+        let mut ledger = files.open();
+        let lead = chat(&mut ledger, None);
+        let supervisor = Supervisor::Chat(&lead);
+        let id = ledger.create_project("checkout", supervisor).unwrap().id;
+        let rules = |rules: &[&str], supervisor, off| ProjectChange::Rules {
+            rules: rules.iter().map(|r| r.to_string()).collect(),
+            supervisor,
+            off,
+        };
+        let (push, open) = ("Bash(git push origin {branch})", "Bash(gh pr create *)");
+        let merge = "Bash(gh pr merge *)";
+        let changes = [
+            ProjectChange::Branch(Some(" goal ".into())),
+            rules(&[push, open], false, false),
+            rules(&[merge], true, false),
+        ];
+        assert!(ledger.change_project(&id, &changes).unwrap());
+        assert!(!ledger.change_project(&id, &changes).unwrap(), "again");
+        drop(ledger);
+        for _ in 0..2 {
+            let project = files.open().project(&id).unwrap();
+            assert_eq!(project.branch.as_deref(), Some("goal"));
+            assert_eq!(project.rules.tasks, [push, open]);
+            assert_eq!(project.rules.supervisor, [merge]);
+        }
+
+        // One that is not there: none of the changes is made.
+        let mut ledger = files.open();
+        let both = [rules(&[push], false, true), rules(&[push], false, true)];
+        let e = ledger.change_project(&id, &both).unwrap_err().to_string();
+        assert_eq!(e, format!("'{push}' is not one of its rules"));
+        for wrong in [
+            rules(&["git push"], false, false),
+            rules(&[push], true, false),
+            ProjectChange::Branch(Some("a b".into())),
+        ] {
+            assert!(ledger.change_project(&id, &[wrong]).is_err());
+        }
+        assert_eq!(ledger.project(&id).unwrap().rules.tasks.len(), 2);
+        let changes = [rules(&[push], false, true), ProjectChange::Branch(None)];
+        assert!(ledger.change_project(&id, &changes).unwrap());
+        let project = ledger.project(&id).unwrap();
+        assert_eq!(
+            (project.branch, &*project.rules.tasks),
+            (None, &[open.to_string()][..])
+        );
     }
 
     #[test]

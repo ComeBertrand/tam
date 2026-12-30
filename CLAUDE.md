@@ -723,12 +723,14 @@ adopt). `tam-cli` depends on all three.
   waits on), how many messages wait for the agent, and when a chat in its
   last day closes. Without an agent
   there is no screen: `tui/triage.rs` says how its last run ended (`GetTask`
-  runs) or what is wrong with its worktree, its branch against the default
-  branch with its diff stat, and its latest messages (`ListMessages`, then
+  runs) or what is wrong with its worktree, its branch against the one its work
+  goes to with its diff stat, and its latest messages (`ListMessages`, then
   `MessageSent`/`MessageDelivered`). `tui/branch.rs` asks git, read-only
   with `GIT_OPTIONAL_LOCKS=0`, off the UI thread, one worktree at a time
   (`App::branch_due`: the focused member every 10s, the others every 60s for
-  the task list, any after its state changes). `BranchState::merged`
+  the task list, any after its state changes). It compares with the default
+  branch, or with that of the member's project where the repository has it
+  (`branch::latest`). `BranchState::merged`
   (`branch::is_merged`; the BRANCH cell, the triage): every commit ahead is
   in the base by patch (`rev-list --cherry-pick`), or none is ahead and the
   branch's reflog has a commit since its last reset or `checkout -B` (a branch just created
@@ -916,10 +918,12 @@ adopt). `tam-cli` depends on all three.
   member first (main checkout, directory free and not shared, branch not checked
   out elsewhere, start point present: `worktree::check_add`), then create them
   in order (`worktree::add`: local branch, else `origin/<branch>`, else a new
-  branch from `source` or the default one: `origin/<default>` when the local
-  one is strictly behind it or missing, else the local one
-  (`worktree::default_start`, #113; `--no-track`; diverged:
-  `diverged_default`, which the client says, `repos::diverged_notes`); it
+  branch from `worktrees::Base`: `source`, else the branch of the task's project
+  (but for that branch itself; a repository without it is refused, saying how to
+  make it), else the default one. A branch stands for `origin/<it>` when the
+  local one is strictly behind that or missing, else for the local one
+  (`worktree::branch_start`, #113; `--no-track`; diverged: `check_new` says so,
+  in `Response::Task.notes`, which the client prints); it
   reports whether it created the branch, and what git leaves when it fails: the worktree on a failing
   `post-checkout` hook, the branch alone when the directory cannot be
   created). A failure, or a ledger write that fails (a drop may
@@ -1223,14 +1227,15 @@ adopt). `tam-cli` depends on all three.
   `from-*`). A directory without a marker was made by hand before the task first
   needed it: the task's.
 - **What an agent may reach (#25, #116)** — `provider::TaskAccess { dirs,
-  writable, read_only }`, by `DaemonState::access` (`daemon/access.rs`): a
+  writable, read_only, rules }`, by `DaemonState::access` (`daemon/access.rs`): a
   member, its task's directory and its peers' worktrees (read only); in a
   project, the project's directory (read only, but for a chat: a rule holds for
   a whole session, in which it may come to supervise); the chat that supervises
   it, that directory (writable), the tasks' own and worktrees and the other
   chats' checkouts (read only). Given at every spawn, Claude's `--settings` JSON
   (`claude_access_settings`): `additionalDirectories`, `allow` and `deny` of
-  `Edit(//<dir>/**)`. Not `--add-dir`: variadic, it would take the prompt as a
+  `Edit(//<dir>/**)`, and the `rules` of its project in `allow` (see The
+  project's branch and rules). Not `--add-dir`: variadic, it would take the prompt as a
   directory. Claude restores none of it on `--resume` (`provider::grants_access`:
   Claude and pi, not a test's plain program). pi agents get the read only ones
   in tam's extension's flag, which refuses pi's `edit` and `write` there (see
@@ -1597,6 +1602,29 @@ adopt). `tam-cli` depends on all three.
   tests): `no_room` refuses an agent's
   `CreateMembers { starts }` and `RunAgent` before anything is made; the user's
   starts count, and are never refused; the supervisor's own does not count.
+- **The project's branch and rules (#116)** — `ProjectSettings::{branch, rules}`,
+  changed with `ChangeProject` (`ProjectChange::{Branch, Rules}`).
+  The branch (`tam project set --branch`, which the supervising agent may run
+  too) is a name, the same in each repository: checked for shape alone
+  (`project::branch`), looked for where a task starts from it
+  (`worktrees::Base::missing`). tam neither makes nor merges it: the supervisor
+  does, from `project::branch_note` (where to merge, the three checks before
+  each merge, the pull requests at the end), told with its role and at its next
+  step when the branch changes, by its own doing too; the agents of the tasks get
+  `target_note`, unless they are on that branch.
+  The rules (`tam project allow`, refused to every agent) are Claude's permission
+  rules, `ProjectRules { tasks, supervisor }`, two lists that share nothing:
+  other chats, and pi, get none. `project::rule` takes what Claude reads as one
+  (it skips any other by itself, and says so on that agent's screen alone; the
+  hooks of the same `--settings` stay). `{branch}` is the member's recorded
+  branch (`rules_on`). An agent may make a task on a branch it names, so a rule
+  with it is left out for one on the default branch, or on one whose name could
+  mean something else in a command (`is_plain`: `+main`, `heads/main`, `a;b`);
+  in a supervisor's list it is refused: that agent sets the project's branch, so
+  it would widen what it may do. Given at a start (`access::rules`, before the
+  lock: git says which branch is the default one) and kept with the agent
+  (`Agent::rules`): what a note says it may do is what it was started with,
+  never what changed since.
 - **Projects in the dashboard (#116)** — `tui/projects.rs`. `App::projects`, from
   `ListProjects` at start, then the events. The list shows one view at a time:
   `App::project` is the open one's id, `None` the main view.
@@ -1985,11 +2013,16 @@ cargo test
   says), the daemon's `tests/supervisor.rs` (`World`: what it is told of agents
   it did not start, both told of what an agent started, no limits, the wake-up
   once, how many agents at once, what is the user's again without it, a snoozed
-  task (what ends the snooze and what does not), what it may drop, what others
-  do in the project, the notes of agents that run, its shells, its file and
-  what it reads), the CLI's `peers.rs`,
+  task (what ends the snooze and what does not), what it may drop, what others do in the project, the notes of agents
+  that run, its shells, its file and what it reads; its branch: whose tasks start
+  from it and where, a repository without it, the remote's copy ahead or
+  diverged, who is told; its rules: refused, given at the next start, to whom,
+  what the notes say meanwhile), the CLI's `peers.rs`,
   `ask.rs` and `tests/supervisor.rs` (the real `tam` as its agent), `ui.rs` and
-  `task.rs` (what waits for it). A real Claude supervising: by hand in the
+  `task.rs` (what waits for it), `tests/project_branch.rs` (`set --branch`,
+  `allow`, what `show` and `ps` say of them), `tui/branch.rs` and
+  `tui/projects.rs` (compared with the project's branch). A real Claude
+  supervising, and one in auto mode that a rule lets push: by hand in the
   sandbox.
 - Projects: `ledger/projects.rs` (folding and compaction, a chat made with its
   project in one write, close, the supervisor and its clock, a snooze, merge

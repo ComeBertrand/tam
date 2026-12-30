@@ -321,6 +321,7 @@ pub fn access(brief: &TaskBrief, task: &TaskInfo, id: &str) -> TaskAccess {
             .filter(|m| m.id != id && m.dir.is_dir())
             .map(|m| m.dir.clone())
             .collect(),
+        rules: Vec::new(),
     }
 }
 

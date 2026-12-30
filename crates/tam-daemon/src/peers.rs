@@ -25,6 +25,7 @@ use tam_proto::{ChatInfo, MemberInfo, ProjectInfo, TaskBrief, TaskInfo};
 
 use crate::ledger::{Ledger, Owner};
 use crate::project;
+use crate::provider::TaskAccess;
 
 /// How many peers the note lists at most, and how many members the agent
 /// started; `tam peers` and `tam ps` list them all.
@@ -55,10 +56,11 @@ const REPORTS: &str = "tam tells you how they go in messages that wake you (the 
                        that ends before its work is done): end your turn rather than poll them. \
                        tam diff <name> --turn shows what one changed in its last turn.";
 
-/// The note for the agent of member (or chat) `id`, as the ledger is now, but
-/// for a chat that supervises a project; `readable` are the worktrees it can
-/// read (`daemon/access.rs`). `None` for an unknown id.
-pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<String> {
+/// The note for the agent of member (or chat) `id`, as the ledger is now; a
+/// chat that supervises a project has `project::supervisor_note` instead.
+/// `access`: what it may reach now, and the rules it was started with. `None`
+/// for an unknown id.
+pub fn session_note(ledger: &Ledger, id: &str, access: &TaskAccess) -> Option<String> {
     let mut started = started_note(ledger, id);
     let project = ledger.project_of(id);
     if let Some(chat) = ledger.chat(id) {
@@ -81,7 +83,7 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
     let root = crate::brief::tasks_root(ledger.path());
     let brief = crate::brief::info(&root, &task.name, ledger.brief(&task.name));
     let mut out = note(&task, &member, &peers);
-    out.push_str(&access_note(&peers, readable));
+    out.push_str(&access_note(&peers, &access.read_only));
     out.push_str(&brief_note(&brief, &member));
     out.push_str(MEMBER_SHELLS);
     let starter = ledger.starter(id);
@@ -93,7 +95,7 @@ pub fn session_note(ledger: &Ledger, id: &str, readable: &[PathBuf]) -> Option<S
         out.push_str(&starter_note(&starter, &ledger.address_of(id, &starter)));
     }
     if let Some(project) = &project {
-        out.push_str(&project::member_note(project, "task", same));
+        out.push_str(&project::task_note(project, &member, &access.rules, same));
     }
     out.push_str(&started);
     Some(out)
@@ -542,7 +544,7 @@ mod tests {
         let mut ledger = Ledger::open(&tmp.path().join("ledger.jsonl")).unwrap().0;
         let src = std::path::Path::new("/src/api");
         let id = ledger.create_chat(src, "claude", None, None).unwrap().id;
-        let bare = session_note(&ledger, &id, &[]).unwrap();
+        let bare = session_note(&ledger, &id, &TaskAccess::default()).unwrap();
         assert!(bare.ends_with(CHAT_SHELLS), "{bare}");
         let mut ids = Vec::new();
         for i in 0..10 {
@@ -557,7 +559,7 @@ mod tests {
                 .unwrap();
             ids.push(task.members[0].id.clone());
         }
-        let note = session_note(&ledger, &id, &[]).unwrap();
+        let note = session_note(&ledger, &id, &TaskAccess::default()).unwrap();
         let list = note.strip_prefix(&bare).unwrap();
         let first = format!(
             "\nStarted by you and still there:\n- fix-0 ({}): repo api, branch fix-0, worktree \
@@ -567,7 +569,7 @@ mod tests {
         assert!(list.starts_with(&first), "{list}");
         let end = "\n- and 2 more (tam ps lists every task)";
         assert!(list.ends_with(end), "{list}");
-        let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        let note = session_note(&ledger, &ids[0], &TaskAccess::default()).unwrap();
         assert!(note.contains(MEMBER_SHELLS), "{note}");
         let starter = format!("started by the agent of chat {id}. Each");
         assert!(note.contains(&starter), "{note}");
@@ -581,11 +583,11 @@ mod tests {
         ledger
             .create_task_by("sub", &[new], Some(&ids[0]), None)
             .unwrap();
-        let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        let note = session_note(&ledger, &ids[0], &TaskAccess::default()).unwrap();
         let sub = "worktree /w/api--sub\ntam tells you how they go";
         assert!(note.contains(sub) && note.ends_with(REPORTS), "{note}");
         ledger.close_chat(&id).unwrap();
-        let note = session_note(&ledger, &ids[0], &[]).unwrap();
+        let note = session_note(&ledger, &ids[0], &TaskAccess::default()).unwrap();
         assert!(!note.contains("started by"), "{note}");
     }
 

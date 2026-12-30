@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use tam_proto::{MemberHealth, NewMember, WorktreeReport};
 use tam_worktree::git::{self, WorktreeEntry};
-use tam_worktree::worktree::{self, WorktreeCheck};
+use tam_worktree::worktree::{self, Diverged, Start, WorktreeCheck};
 
 /// A task's worktree, checked before the drop.
 pub(crate) enum Checked {
@@ -288,11 +288,65 @@ pub(crate) fn adoptable(dir: &Path) -> Result<NewMember> {
     })
 }
 
+/// Where the branches created for new task members start (`CreateMembers`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Base {
+    /// The commit asked for.
+    pub source: Option<String>,
+    /// The project the task is part of, when it has a branch.
+    pub project: Option<ProjectBranch>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectBranch {
+    pub branch: String,
+    /// The project's name.
+    pub of: String,
+}
+
+impl Base {
+    fn start(&self, member: &NewMember) -> Start<'_> {
+        match (&self.source, &self.project) {
+            (Some(source), _) => Start::Ref(source),
+            // The project's branch itself starts as any other.
+            (None, Some(project)) if project.branch != member.branch => {
+                Start::Branch(&project.branch)
+            }
+            (None, _) => Start::Default,
+        }
+    }
+
+    /// Why a new branch of `member`'s cannot start where it should, in words
+    /// that say what to do about it.
+    fn missing(&self, member: &NewMember) -> Result<Option<String>> {
+        let repo = &member.repo_root;
+        let (Start::Branch(_), Some(ProjectBranch { branch, of })) =
+            (self.start(member), &self.project)
+        else {
+            return Ok(None);
+        };
+        if worktree::has_branch(repo, &member.branch)? || worktree::has_branch(repo, branch)? {
+            return Ok(None);
+        }
+        let default = git::default_branch(repo)?;
+        let (from, _) = worktree::branch_start(repo, &default)?;
+        let from = from.trim_start_matches("refs/remotes/");
+        let from = from.trim_start_matches("refs/heads/");
+        Ok(Some(format!(
+            "it has no branch '{branch}', from which the tasks of project '{of}' start. Make it \
+             there (git -C {} branch --no-track {branch} {from}), or say where to start (-s REF)",
+            repo.display(),
+        )))
+    }
+}
+
 /// Check the worktrees to create for new task members, before creating
 /// any: each repository is the main checkout of a repository, each
 /// directory is free and given once, each branch can be checked out (see
-/// [`worktree::check_add`]). Read-only.
-pub(crate) fn check_new(members: &[NewMember], source: Option<&str>) -> Result<()> {
+/// [`worktree::check_add`]). Read-only. Returns what the user may not expect of
+/// them: the branches that start without `origin`'s latest commits.
+pub(crate) fn check_new(members: &[NewMember], base: &Base) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
     for (i, m) in members.iter().enumerate() {
         let repo = &m.repo_root;
         let at = || repo.display().to_string();
@@ -314,9 +368,32 @@ pub(crate) fn check_new(members: &[NewMember], source: Option<&str>) -> Result<(
         {
             bail!("{} is given twice on branch '{}'", repo.display(), m.branch);
         }
-        worktree::check_add(repo, &m.dir, &m.branch, source).with_context(at)?;
+        if let Some(why) = base.missing(m).with_context(at)? {
+            bail!("{}: {why}", repo.display());
+        }
+        let diverged =
+            worktree::check_add(repo, &m.dir, &m.branch, base.start(m)).with_context(at)?;
+        notes.extend(diverged.map(|d| diverged_note(m, &d)));
     }
-    Ok(())
+    Ok(notes)
+}
+
+/// What to tell the user of a new branch that starts from a local branch which
+/// diverged from `origin`'s.
+fn diverged_note(member: &NewMember, diverged: &Diverged) -> String {
+    let commits = |n: u32| match n {
+        1 => "1 commit".to_string(),
+        n => format!("{n} commits"),
+    };
+    let repo = member.repo_root.file_name().unwrap_or_default();
+    format!(
+        "{}: '{new}' starts from the local '{b}' ({} not on origin/{b}), without {} of origin/{b}",
+        repo.to_string_lossy(),
+        commits(diverged.local),
+        commits(diverged.remote),
+        new = member.branch,
+        b = diverged.branch,
+    )
 }
 
 /// Errors unless `repo` is the main checkout of a repository (not a linked
@@ -348,13 +425,10 @@ pub(crate) struct Created {
 /// [`worktree::add`]). All or nothing: when one fails, the ones created
 /// before it (and that one, if git left it) are undone; `Err` says what
 /// failed, then what [`undo_all`] reported.
-pub(crate) fn create_all(
-    members: &[NewMember],
-    source: Option<&str>,
-) -> Result<Vec<Created>, String> {
+pub(crate) fn create_all(members: &[NewMember], base: &Base) -> Result<Vec<Created>, String> {
     let mut created = Vec::new();
     for m in members {
-        match worktree::add(&m.repo_root, &m.dir, &m.branch, source) {
+        match worktree::add(&m.repo_root, &m.dir, &m.branch, base.start(m)) {
             Ok(added) => created.push(Created {
                 repo: m.repo_root.clone(),
                 added,

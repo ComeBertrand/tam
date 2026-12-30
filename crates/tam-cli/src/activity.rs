@@ -287,6 +287,8 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                 name,
                 supervisor,
                 agents,
+                branch,
+                no_branch,
                 json,
             }) => (
                 "project set",
@@ -295,6 +297,24 @@ fn describe(command: &Commands) -> Option<(&'static str, Map<String, Value>)> {
                     "name": name,
                     "supervisor": supervisor,
                     "agents": agents,
+                    "branch": branch,
+                    "no_branch": no_branch,
+                    "json": json,
+                }),
+            ),
+            Some(ProjectCommand::Allow {
+                name,
+                rules,
+                supervisor,
+                off,
+                json,
+            }) => (
+                "project allow",
+                json!({
+                    "project": name,
+                    "rules": rules.len(),
+                    "supervisor": supervisor,
+                    "off": off,
                     "json": json,
                 }),
             ),

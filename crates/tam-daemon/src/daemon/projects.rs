@@ -3,17 +3,19 @@
 //! (`ledger/projects.rs`); a shell's project is with the shell, in memory. A
 //! shell in a member's worktree has none of its own: it is where its task is.
 //!
-//! What agents may do. The one that supervises a project gives it another
-//! name, puts what is in no project in it, takes out what is in it, and drops
-//! its tasks when nothing is lost with them. A chat's agent makes a project of
-//! its own chat. The rest is the user's: who supervises, how many agents run at
-//! once, closing, and moving things between projects, by a merge of tasks too.
-//! As for `tam ask`, who calls is what `$TAM_AGENT_ID` says: a guard, an agent
-//! that unsets it passes for the user.
+//! What agents may do. The one that supervises a project gives it another name
+//! or a branch, puts what is in no project in it, takes out what is in it, and
+//! drops its tasks when nothing is lost with them. A chat's agent makes a
+//! project of its own chat. The rest is the user's: who supervises, how many
+//! agents run at once, what they do without asking, closing, and moving things
+//! between projects, by a merge of tasks too. As for `tam ask`, who calls is
+//! what `$TAM_AGENT_ID` says: a guard, an agent that unsets it passes for the
+//! user.
 //!
 //! The agents that run are told of what changes for them (`Change`): that their
-//! task or chat is in a project, or no longer, who supervises it; and the one
-//! that supervises, what others change, put, drop or merge in it.
+//! task or chat is in a project, or no longer, who supervises it, which branch
+//! their work goes to; and the one that supervises, what others change, put,
+//! drop or merge in it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +26,7 @@ use tracing::{info, warn};
 
 use super::{main_checkout, run_git, Change, DaemonState};
 use crate::ledger::{now, Entry, Owner, Supervisor};
+use crate::provider::TaskAccess;
 use crate::shell::{Place, Shell};
 use crate::{peers, project};
 
@@ -150,15 +153,22 @@ impl DaemonState {
     /// What the agent of `id` (a member or a chat) is told when its session
     /// starts: what it is and who it works with.
     pub(super) fn session_note(&self, id: &str) -> Option<String> {
+        // Those of its start: it has no others until the next one.
+        let rules = self.agents.get(id).map(|agent| agent.rules().to_vec());
+        let rules = rules.unwrap_or_default();
         let Some(project) = self.ledger.supervised_by(id) else {
-            let readable = self.access(id).read_only;
-            return peers::session_note(&self.ledger, id, &readable);
+            let access = TaskAccess {
+                rules,
+                ..self.access(id)
+            };
+            return peers::session_note(&self.ledger, id, &access);
         };
         let who = peers::chat_is(&self.ledger.chat(id)?);
         let instructions = project::Instructions::load();
         Some(project::supervisor_note(
             &project,
             &who,
+            &rules,
             &self.inside(&project),
             instructions.as_ref(),
         ))
@@ -392,9 +402,10 @@ pub(super) async fn handle_change(
     if by.is_some() && supervising {
         for change in changes {
             let what = match change {
-                ProjectChange::Name(_) => continue,
+                ProjectChange::Name(_) | ProjectChange::Branch(_) => continue,
                 ProjectChange::Supervisor(_) => "who supervises a project",
                 ProjectChange::Agents(_) => "how many of a project's agents run at once",
+                ProjectChange::Rules { .. } => "what a project's agents do without asking",
             };
             return error(format!("only the user says {what}"));
         }
@@ -428,11 +439,19 @@ pub(super) async fn handle_change(
 
 impl DaemonState {
     fn tell_change(&mut self, before: &ProjectInfo, project: &ProjectInfo, by: Option<&str>) {
+        let new_branch = project.branch != before.branch;
         if project.supervisor != before.supervisor {
             // Its note says the rest.
             self.tell_new_supervisor(before, project);
         } else {
             self.tell_own_changes(before, project, by);
+            if new_branch {
+                // Also when it is its own doing: it is told how to merge there.
+                self.tell_supervisor(&project.id, None, &project::branch_note(project));
+            }
+        }
+        if new_branch {
+            self.tell_target(project);
         }
     }
 
@@ -463,8 +482,8 @@ impl DaemonState {
         }
     }
 
-    /// Tell the chat that supervises the project of what changed, by another
-    /// than itself.
+    /// Tell the chat that supervises the project of the changes to it that it
+    /// did not make itself, but for the branch's.
     fn tell_own_changes(&mut self, before: &ProjectInfo, project: &ProjectInfo, by: Option<&str>) {
         let ProjectInfo {
             id,
@@ -478,6 +497,33 @@ impl DaemonState {
         if *max_agents != before.max_agents {
             let text = format!("At most {max_agents} of the project's agents run at once now.");
             self.tell_supervisor(id, by, &text);
+        }
+        if project.rules != before.rules {
+            self.tell_supervisor(id, by, &project::rules_changed(project));
+        }
+    }
+
+    /// Tell the agents of the project's tasks where their work goes now.
+    fn tell_target(&mut self, project: &ProjectInfo) {
+        for entry in self.ledger.project_entries(&project.id) {
+            let Entry::Task(name) = entry else {
+                continue;
+            };
+            let members = self.ledger.task(&name).map(|task| task.members);
+            for member in members.into_iter().flatten() {
+                let text = match &project.branch {
+                    Some(_) => project::target_note(project, &member.branch),
+                    None => Some(
+                        "The project has no branch of its own any more: this task's work goes to \
+                         the default branch."
+                            .into(),
+                    ),
+                };
+                if let Some(text) = text {
+                    let (text, with_note) = (format!("[tam] {text}"), false);
+                    self.note_change(&member.id, Change { text, with_note });
+                }
+            }
         }
     }
 

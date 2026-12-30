@@ -26,13 +26,13 @@ use crate::inbox::{self, Handover, Inbox, PromptOrigin, ReplyOutcome};
 use crate::ledger::{ChatSession, Ledger, Owner};
 use crate::notify::{self, Notification, NotifyConfig};
 use crate::project;
-use crate::provider;
+use crate::provider::{self, TaskAccess};
 use crate::pty::{write_pty, CatchUp, Pty};
 use crate::scope;
 use crate::sessions;
 use crate::shell::{self, Place, Shell};
 use crate::turns::{Started, Turns, HOLD};
-use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
+use crate::worktrees::{self, Checked, Observation, ProjectBranch, Recorded, Removal};
 
 mod access;
 mod ask;
@@ -1379,6 +1379,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 Some(task) => Response::Task {
                     task: Box::new(task),
                     runs: state.ledger.runs(&name),
+                    notes: Vec::new(),
                 },
                 None => Response::Error {
                     message: format!("task '{}' not found", name),
@@ -1727,6 +1728,10 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
             provider::Prepared::new(&provider, &dir, resume_session.as_deref(), &agents)
         }
     };
+    let rules = match &member {
+        Some(member) => access::rules(state, member).await,
+        None => Vec::new(),
+    };
     let mut state = state.lock().await;
 
     // A member's agent runs in its worktree, under the member id; a chat's
@@ -1804,8 +1809,13 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
     // agents are also told what they may reach (see `daemon/access.rs`).
     let access = member
         .as_deref()
-        .map(|member| state.access(member))
+        .map(|member| TaskAccess {
+            rules,
+            ..state.access(member)
+        })
         .filter(|_| provider::grants_access(&provider));
+    let rules = access.as_ref().map(|access| access.rules.clone());
+    let rules = rules.unwrap_or_default();
     let resolved = Arc::from(prepared.provider(access));
     let started = Instant::now();
     let spawned = Agent::spawn(
@@ -1837,6 +1847,7 @@ async fn handle_spawn(state: &Arc<Mutex<DaemonState>>, spec: SpawnSpec) -> Respo
             info!(id = %id, provider = %provider, dir = %dir.display(), "spawned agent");
             let by = state.sender_member(from.as_deref());
             agent.set_owner(member.clone());
+            agent.set_rules(rules);
             agent.set_hold(state.background_hold);
             agent.set_prompt_given(prompt.is_some() && by.is_some());
             state.agents.insert(id.clone(), agent);
@@ -2200,6 +2211,7 @@ async fn handle_create_task(
             Response::Task {
                 task: Box::new(task),
                 runs: Vec::new(),
+                notes: Vec::new(),
             }
         }
         Err(e) => Response::Error {
@@ -2933,6 +2945,7 @@ async fn handle_adopt_worktree(
     Response::Task {
         task: Box::new(task),
         runs,
+        notes: Vec::new(),
     }
 }
 
@@ -3025,7 +3038,7 @@ async fn create_members(
         let there = state.ledger.task(task).and_then(|t| t.project);
         state.project_for(there.as_deref().or(project.0), project.1)
     };
-    {
+    let base = {
         let state = state.lock().await;
         let project = match can_create(&state) {
             Ok(_) if join => state.ledger.task(task).and_then(|t| t.project),
@@ -3034,26 +3047,35 @@ async fn create_members(
         };
         // Refused before anything is made: each start checks this too, but by
         // then its worktree is there.
-        let by_agent = project.filter(|_| starts && caller.is_some());
-        if let Some(why) = by_agent.and_then(|p| state.no_room(&p, members.len())) {
+        let by_agent = project.as_ref().filter(|_| starts && caller.is_some());
+        if let Some(why) = by_agent.and_then(|p| state.no_room(p, members.len())) {
             return error(format!("{why}. Nothing was created."));
         }
-    }
+        let project = project.and_then(|id| state.ledger.project(&id));
+        let project = project.and_then(|p| {
+            Some(ProjectBranch {
+                branch: p.branch?,
+                of: p.name,
+            })
+        });
+        worktrees::Base { source, project }
+    };
 
     let env = (!env.is_empty()).then_some(env);
-    let (check, from, in_env) = (members.clone(), source.clone(), env.clone());
+    let (check, from, in_env) = (members.clone(), base.clone(), env.clone());
     let checked = run_git(move || {
-        tam_worktree::git::with_env(in_env, || worktrees::check_new(&check, from.as_deref()))
+        tam_worktree::git::with_env(in_env, || worktrees::check_new(&check, &from))
     });
     let checked = checked.await;
     phases.mark("check");
-    if let Err(e) = checked {
-        return error(format!("{e:#}\nNothing was created."));
-    }
+    let notes = match checked {
+        Ok(notes) => notes,
+        Err(e) => return error(format!("{e:#}\nNothing was created.")),
+    };
     let (create, in_env) = (members.clone(), env.clone());
     let created = run_git(move || {
         Ok(tam_worktree::git::with_env(in_env, || {
-            worktrees::create_all(&create, source.as_deref())
+            worktrees::create_all(&create, &base)
         }))
     });
     let created = created.await;
@@ -3116,6 +3138,7 @@ async fn create_members(
     Response::Task {
         runs: state.ledger.runs(task),
         task: Box::new(info),
+        notes,
     }
 }
 

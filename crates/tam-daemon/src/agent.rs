@@ -141,10 +141,11 @@ impl Agent {
         self.prompt_given = given;
     }
 
-    /// Whether the next prompt its hooks report is the one another agent
-    /// started it with: not its user's.
-    pub fn awaits_given_prompt(&self) -> bool {
-        self.prompt_given && self.hook_data.prompt_pending
+    /// Whether the prompt its hooks report now is the one another agent
+    /// started it with, not its user's. True once: ask it only of a prompt
+    /// that is no message (one that waited for the agent may come first).
+    pub fn takes_given_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.prompt_given)
     }
 
     /// What the activity log says of the run so far: how long it ran, in

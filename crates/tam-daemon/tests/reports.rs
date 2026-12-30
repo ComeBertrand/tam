@@ -605,4 +605,16 @@ async fn a_prompt_an_agent_gives_is_not_the_user_s() {
     }
     assert!(!snoozed(&mut conn).await);
     assert!(conn.get_chat(&other.id).await.last_turn_at.is_some());
+
+    // Nor when a message that waited for the agent is taken before it.
+    let third = world.chat_without_agent(&mut conn, &api, "third").await.id;
+    conn.sends(Some(&chat), &third, "one thing first").await;
+    world.start_on(&mut conn, &third, "go", Some(&chat)).await;
+    let first = world.waits_for_messages(&third).await.inbox().await;
+    for (prompt, users) in [(&*first, false), ("go", false), ("and this", true)] {
+        conn.hook(&third, "UserPromptSubmit", json!({ "prompt": prompt }))
+            .await;
+        let turn = conn.get_chat(&third).await.last_turn_at;
+        assert_eq!(turn.is_some(), users, "{prompt}");
+    }
 }

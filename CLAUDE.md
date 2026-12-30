@@ -590,7 +590,8 @@ adopt). `tam-cli` depends on all three.
   hung up is over: `hung_up`), and `Seen` (sent by `tam result`, `tam wait
   --json`, `tam msg --wait` on a response, once printed) ends it, unless the
   agent is busy. A prompt an agent starts another on (`RunAgent.from`,
-  `Agent::awaits_given_prompt`) is not the user's: no wake of a snooze, no chat
+  `Agent::takes_given_prompt`: the first that is no message, as one that waited
+  for the agent is taken before it) is not the user's: no wake of a snooze, no chat
   turn, the hop chain goes on. Loop guard: a report has the hop of the turn it
   tells (`Inbox::report_hop`), so a round trip is one hop; it counts in the rate
   limit (neither with a project's supervisor); over either it stays due

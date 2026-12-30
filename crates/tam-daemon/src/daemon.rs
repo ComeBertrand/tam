@@ -3405,13 +3405,14 @@ async fn handle_inbox_hook(
             };
             // Whether its user asks for this turn. `None`: nobody does (its
             // own work coming back to it), it goes on with the last one.
-            let by_user = state.agents.get(agent_id).and_then(|agent| {
-                if !ids.is_empty() {
-                    return Some(ids.iter().all(from_user));
-                }
-                let origin = inbox::prompt_origin(prompt, agent.scheduled_prompts());
-                (origin == PromptOrigin::User).then(|| !agent.awaits_given_prompt())
-            });
+            let by_user = if !ids.is_empty() {
+                Some(ids.iter().all(from_user))
+            } else {
+                state.agents.get_mut(agent_id).and_then(|agent| {
+                    let origin = inbox::prompt_origin(prompt, agent.scheduled_prompts());
+                    (origin == PromptOrigin::User).then(|| !agent.takes_given_prompt())
+                })
+            };
             if by_user.is_some() {
                 turn = state.turn_started(&member);
             }

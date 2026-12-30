@@ -313,6 +313,40 @@ async fn a_drop_by_someone_else_is_told() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_starter_drops_it_need_not_read() {
+    let world = world().await;
+    let mut conn = world.conn().await;
+    let mut events = world.events().await;
+    let (chat, fix) = started(&world, &mut conn).await;
+    let api = world.root.join("src/api");
+    let other = world.new_task(&mut conn, Some(&chat), &api, "other").await;
+    world.run_on(&mut conn, &other.id, "go", Some(&chat)).await;
+    for (member, last) in [(&fix, "Rebased."), (&other, "Done.")] {
+        conn.ends_turn(&member.id, last).await;
+        report(&mut events).await;
+    }
+    // Written by the agent itself: it stays.
+    conn.sends(Some(&fix.id), &chat, "look at the last commit")
+        .await;
+
+    let drop = Request::DropTask {
+        name: "fix".into(),
+        force: false,
+        delete_branch: false,
+        from: Some(chat.clone()),
+    };
+    let dropped = conn.request(&drop).await;
+    assert!(matches!(dropped, Response::Dropped { .. }), "{dropped:?}");
+    assert_eq!(world.logged("message.withdrawn")[0]["why"], "dropped");
+    a_look_later().await;
+    let text = world.waits_for_messages(&chat).await.inbox().await;
+    assert!(!text.contains("Rebased."), "{text}");
+    for kept in ["Done.", "look at the last commit"] {
+        assert!(text.contains(kept), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_is_told_while_it_is_one() {
     let world = world().await;
     let mut conn = world.conn().await;

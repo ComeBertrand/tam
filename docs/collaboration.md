@@ -42,7 +42,7 @@ The end of a turn is told two seconds after it, or once what the agent left in t
 - The turns you prompt yourself, once the starter has a result: you go on with that agent on your own. When you step in before that, the next result still goes to the starter; so does the next one after each message the starter sends.
 - What the starter did or read itself: it stopped or dropped the agent, or ran `tam result`, `tam wait --json` or `tam msg --wait`.
 - What the agent wrote to its starter itself in that turn, with `tam msg`: only that the turn ended.
-- What is over before the starter reads it: a question already answered, a result a newer one follows. The message is taken back.
+- What is over before the starter reads it: a question already answered, a result a newer one follows, or that of an agent whose task it dropped since. The message is taken back.
 
 Reports are messages from the member, marked as tam's: `tam history` lists them, they wait for the starter's next agent when it runs none, and the limits of messages hold for them too (but between the agent that supervises a project and the project's others). An agent and what it started go back and forth 6 times at most, then wait for you to prompt one of them; starting an agent on a prompt counts as a message to it. A report over a limit is kept until it may go; an agent that goes on starting others past it is told by `tam new` to wait for them itself. A [snoozed](tasks.md#snoozing) task reports like any other.
 

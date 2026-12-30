@@ -413,15 +413,20 @@ impl DaemonState {
         })
     }
 
-    /// `members` are gone, dropped or closed: forget them, and tell those told
-    /// of them. Returns who is.
+    /// `members` are gone, dropped or closed for `by`: forget them, and tell
+    /// those told of them. Returns who is. `by` knew enough of them: what it
+    /// did not read yet is taken back.
     pub(super) fn report_dropped(
         &mut self,
         members: &[String],
+        by: Option<&str>,
         farewells: Vec<Farewell>,
     ) -> Vec<String> {
         for id in members {
             self.reports.forget(id);
+            if let Some(by) = by {
+                self.withdraw_reports(id, by, replaced_by(ReportKind::Finished), "dropped");
+            }
         }
         let told = farewells.iter().map(|f| f.to.clone()).collect();
         for farewell in farewells {

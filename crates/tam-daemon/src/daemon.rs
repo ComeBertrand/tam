@@ -2290,7 +2290,7 @@ async fn handle_drop_task(state: &Arc<Mutex<DaemonState>>, name: &str, how: &Dro
             message: format!("cannot record the drop of '{name}': {e:#}; drop it again to finish"),
         };
     }
-    let told = state.report_dropped(&members, farewells);
+    let told = state.report_dropped(&members, by, farewells);
     if let Some(project) = project {
         state.dropped_from(&project, &told, by, &format!("{who} dropped task {name}."));
     }
@@ -2491,7 +2491,7 @@ async fn handle_drop_member(
             }
         }
     };
-    let told = state.report_dropped(dropped, farewells);
+    let told = state.report_dropped(dropped, by, farewells);
     if let Some(project) = &info.project {
         state.dropped_from(project, &told, by, &format!("{who} dropped {label}."));
     }
@@ -4520,7 +4520,7 @@ impl DaemonState {
         let farewells = self.farewells(&ids, by, who);
         let closed = self.ledger.close_chat(id).map(|()| {
             self.broadcast(Event::ChatClosed { id: id.to_string() });
-            let told = self.report_dropped(&ids, farewells);
+            let told = self.report_dropped(&ids, by, farewells);
             if let Some(project) = &chat.project {
                 let text = format!("{who} closed {}.", crate::peers::chat_name(&chat));
                 self.dropped_from(project, &told, by, &text);

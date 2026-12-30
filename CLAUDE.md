@@ -599,8 +599,9 @@ adopt). `tam-cli` depends on all three.
   itself). The user's prompt resets the chains of an agent and of all it started
   (`reset_chains`). A report nobody got yet is taken back
   (`Ledger::withdraw_message`: `MessageWithdrawn`, the message leaves the folded
-  state) by a newer one (`replaced_by`), by `Seen`, or once its question is over
-  (`question_over`); not one handed to an inbox hook.
+  state) by a newer one (`replaced_by`), by `Seen`, once its question is over
+  (`question_over`) or its recipient dropped the member (`report_dropped`); not
+  one handed to an inbox hook.
 - **Questions from the command line (#114)** — `tam ask` (`tam-cli/src/ask.rs`:
   `list`, the default, `read`, `answer`), over the same `Answer`: questions
   only, whoever runs it, never a permission nor a plan. A name is an open

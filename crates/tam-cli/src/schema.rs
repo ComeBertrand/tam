@@ -8,7 +8,7 @@
 //!
 //! Every key is always present, `null` when it has no value.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tam_proto::{
@@ -117,6 +117,9 @@ pub struct AskView {
     /// The member (or chat) whose agent started it, which may answer; `null`
     /// when the user did.
     pub by: Option<String>,
+    /// Whether it waits for the agent that supervises its project, which may
+    /// answer too, rather than for the user.
+    pub with_supervisor: bool,
     /// Unix timestamp (seconds) of when it asked.
     pub since: Option<u64>,
     pub questions: Vec<QuestionView>,
@@ -159,6 +162,7 @@ impl AskView {
                 Target::Member(_, member) => member.by.clone(),
                 _ => None,
             },
+            with_supervisor: asking.agent.detail.with_supervisor,
             since: asking.agent.state_since,
             questions,
         }
@@ -310,6 +314,10 @@ pub struct PsMember {
     /// Whether the user saw how the agent's last turn ended, while `ready`;
     /// `null` without an agent.
     pub seen: Option<bool>,
+    /// Whether it is the chat that supervises its project that is to act on
+    /// this state (`ready`, `question` or `error`), not the user; `null`
+    /// without an agent.
+    pub with_supervisor: Option<bool>,
     /// The id of the member or chat whose agent started it (it may be gone
     /// since); `null` when the user did.
     pub by: Option<String>,
@@ -564,6 +572,7 @@ impl PsMember {
                 .and_then(|d| d.background.as_ref())
                 .map(BackgroundView::from),
             seen: detail.map(|d| d.seen),
+            with_supervisor: detail.map(|d| d.with_supervisor),
             by: info.by.clone(),
             last_run: last_run.map(Run::from),
         }
@@ -786,6 +795,7 @@ pub struct PsChat {
     pub last_message: Option<String>,
     pub background: Option<BackgroundView>,
     pub seen: Option<bool>,
+    pub with_supervisor: Option<bool>,
     pub last_run: Option<Run>,
 }
 
@@ -829,6 +839,7 @@ impl PsChat {
                 .and_then(|d| d.background.as_ref())
                 .map(BackgroundView::from),
             seen: detail.map(|d| d.seen),
+            with_supervisor: detail.map(|d| d.with_supervisor),
             last_run: runs.last().map(Run::from),
         }
     }
@@ -956,6 +967,26 @@ pub struct PsProject {
     pub created_at: u64,
     /// Out of the list for a time (`tam snooze`); `null` when awake.
     pub snooze: Option<SnoozeView>,
+    /// The project's file: its goal, plan and decisions, which the agent that
+    /// supervises it keeps. Of a project just closed, where it was moved;
+    /// `null` when it was not, as when nobody wrote in it.
+    pub file: Option<String>,
+    /// How many of its agents may run at once, the one that supervises it
+    /// apart: past that no agent starts another, but the user may.
+    pub max_agents: u32,
+    /// Its branch, from which its tasks start and where they are merged, the
+    /// same name in each repository; `null`: none.
+    pub branch: Option<String>,
+    pub rules: RulesView,
+}
+
+/// What the user lets a project's agents do without asking (`tam project
+/// allow`): permission rules, as Claude Code's settings take them.
+#[derive(Serialize)]
+pub struct RulesView {
+    /// Those of its tasks: `{branch}` is the branch tam made for the task.
+    pub tasks: Vec<String>,
+    pub supervisor: Vec<String>,
 }
 
 impl PsProject {
@@ -972,6 +1003,13 @@ impl PsProject {
             last_activity: project.last(),
             created_at: info.created_at,
             snooze: info.snooze.as_deref().map(SnoozeView::from),
+            file: Some(info.file.display().to_string()),
+            max_agents: info.max_agents,
+            branch: info.branch.clone(),
+            rules: RulesView {
+                tasks: info.rules.tasks.clone(),
+                supervisor: info.rules.supervisor.clone(),
+            },
         }
     }
 }
@@ -992,8 +1030,8 @@ impl Projects {
     }
 }
 
-/// `tam project new`, `show`, `set` and `close --json`: the project as it is
-/// now (as it was, for `close`).
+/// `tam project new`, `show`, `set`, `allow` and `close --json`: the project
+/// as it is now (as it was, for `close`, but for its `file`).
 #[derive(Serialize)]
 pub struct ProjectDoc {
     pub schema_version: u32,
@@ -1004,11 +1042,22 @@ pub struct ProjectDoc {
 }
 
 impl ProjectDoc {
-    pub fn new(project: &Project, open: bool) -> Self {
+    pub fn new(project: &Project) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
             project: PsProject::new(project),
-            open,
+            open: true,
+        }
+    }
+
+    /// One that was closed; `kept`: where its file is.
+    pub fn closed(project: &Project, kept: Option<&Path>) -> Self {
+        let mut project = PsProject::new(project);
+        project.file = kept.map(|file| file.display().to_string());
+        Self {
+            schema_version: SCHEMA_VERSION,
+            project,
+            open: false,
         }
     }
 }

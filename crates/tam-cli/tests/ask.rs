@@ -5,11 +5,9 @@
 
 mod common;
 
-use std::io::Write;
-use std::process::{Child, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Child;
 
-use common::{document, output, stderr, stdout, words, Env, SESSION};
+use common::{document, output, stderr, stdout, until, words, Env};
 use serde_json::{json, Value};
 
 /// `AskUserQuestion`, as hooks tell of it.
@@ -22,24 +20,10 @@ fn questions() -> Value {
     ] } })
 }
 
-/// The hook of agent `agent` that waits for the answer to `request`, as
-/// Claude runs it.
-fn waits(env: &Env, agent: &str, request: Value) -> Child {
-    let mut payload = json!({ "hook_event_name": "PermissionRequest", "session_id": SESSION });
-    let fields = payload.as_object_mut().unwrap();
-    fields.extend(request.as_object().unwrap().clone());
-    let mut hook = env.as_agent(agent, &["hook-notify"]);
-    hook.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut hook = hook.spawn().unwrap();
-    let mut stdin = hook.stdin.take().unwrap();
-    stdin.write_all(payload.to_string().as_bytes()).unwrap();
-    hook
-}
-
 /// Agent `agent` asks its questions: the hook that waits for the answer, and
 /// what `tam ask list --json` has of them.
 async fn asks(env: &Env, agent: &str) -> (Child, Value) {
-    let hook = waits(env, agent, questions());
+    let hook = env.waits(agent, &questions());
     let ask = until(async || {
         let (code, doc) = env.json(&["ask", "list", "--json"]).await;
         assert_eq!(code, Some(0), "{doc}");
@@ -48,18 +32,6 @@ async fn asks(env: &Env, agent: &str) -> (Child, Value) {
         listed.iter().find(asked).cloned()
     });
     (hook, ask.await)
-}
-
-/// What `seen` finds, once it does.
-async fn until<T>(mut seen: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(seen) = seen().await {
-            return seen;
-        }
-        assert!(Instant::now() < deadline, "not in 30 s");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 /// The answers a hook that waited gives Claude.
@@ -113,7 +85,8 @@ async fn questions_are_listed_read_and_answered() {
     assert!(since(&doc) - since(&listed) <= 2, "{listed} {doc}");
     let expected = json!({
         "schema_version": 1,
-        "ask": ask, "task": "fix", "id": fix, "label": "fix", "by": chat, "since": doc["since"],
+        "ask": ask, "task": "fix", "id": fix, "label": "fix", "by": chat, "with_supervisor": false,
+        "since": doc["since"],
         "questions": [
             { "question": "Which database?", "header": "DB", "multi_select": false, "options": [
                 { "label": "Postgres", "description": "what prod has" },
@@ -207,7 +180,7 @@ async fn questions_are_listed_read_and_answered() {
     assert!(stderr(&out).contains(why), "{}", stderr(&out));
 
     let make = json!({ "tool_name": "Bash", "tool_input": { "command": "make" } });
-    let hook = waits(&env, &docs, make.clone());
+    let hook = env.waits(&docs, &make);
     until(async || (env.task("docs").await["members"][0]["state"] == "blocked").then_some(()))
         .await;
     let shell = env.json(&["shell", "docs", "-d", "--json"]).await.1;

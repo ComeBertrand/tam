@@ -27,7 +27,8 @@ below); ask only when the repositories or the work itself are unclear:
   that owns it, and add the others to the same task later (see "Adding a repository
   later").
 - **The prompt** — what the agents should do (see "Writing the prompt").
-- **Base** — the remote's default branch, unless the caller names another ref.
+- **Base** — the remote's default branch, or the project's branch in a project that has
+  one, unless the caller names another ref.
 
 ## Creating the task
 
@@ -48,9 +49,10 @@ EOF
   same way.
 - Each `-r` gets a worktree on branch `<name>` and an agent, all on the same prompt.
   Without `-r`: the repository of the current directory.
-- tam fetches, then branches from the remote's default branch, or from the local one
-  when it has commits the remote does not. `-s <ref>` starts elsewhere; one `-s` serves
-  every `-r`, so check that the ref exists in each.
+- tam fetches, then branches from the remote's default branch (in a project that has a
+  branch, from that one), or from the local one when it has commits the remote does not.
+  `-s <ref>` starts elsewhere; one `-s` serves every `-r`, so check that the ref exists
+  in each.
 - The prompt is each agent's **first message**: it starts an interactive session with
   the prompt already submitted.
 - `-d` starts the agents without attaching. The exit status is reliable: 0 means the
@@ -78,18 +80,45 @@ several.
 ### A goal of several tasks: a project
 
 When the user asks for a project, or a goal needs several tasks that they want to follow
-as one, keep them together:
+as one, a project keeps them together, and the agent of one chat supervises it: it takes
+the goal to its end through the agents of the tasks.
 
 ```bash
 tam project new <name>                  # with $TAM_AGENT_ID set, from a chat: this chat supervises it
 tam project new <name> -r <repo> -d -p "<prompt>"   # a new chat on <repo> does
 tam project add <name> <task> ...       # tasks, chats and shells that are there already
 tam ps <name>                           # what is in it, with its status
+tam project show <name>                 # its supervisor, its file, how many agents may run
 ```
 
-What this chat starts from then on joins the project by itself, and so does what those
-agents start. `tam new <task> --project <name>` puts a task in one from anywhere else.
-Closing a project (`tam project close`) removes nothing, and is the user's to do.
+Making one from this chat gives this session that role: tam then tells it what it decides,
+what it leaves to the user, and where the project's file is. Follow that note. What this
+chat starts from then on joins the project by itself, and so does what those agents start.
+`tam new <task> --project <name>` puts a task in one from anywhere else.
+
+Only so many agents of a project run at once. `tam new` and `tam run` past that are
+refused, and name the agents at their prompt: `tam stop <task>` one that is done (its
+session is kept), or wait for one to end.
+
+When its tasks have to land together, a project has a branch, the same name in each
+repository: they start from it, and are merged there rather than into the default branch.
+
+```bash
+tam new <branch> -r <repo> [-r <repo2> ...] --no-start   # makes it, with a worktree to merge in
+tam project set <name> --branch <branch>
+```
+
+What its agents may do without asking (push their branch, open a pull request) is the
+user's to allow, once for the project. No agent can: suggest the command to the user.
+`{branch}` is the branch tam made for the task: when one of its repositories had a branch
+of that name before, its agents do not get that rule, and ask the user.
+
+```bash
+tam project allow <name> 'Bash(git push origin {branch})' 'Bash(gh pr create *)'
+```
+
+Closing a project (`tam project close`) removes nothing, and is the user's to do, as is
+saying who supervises it and how many of its agents run at once.
 
 ### Adding a repository later
 
@@ -146,6 +175,7 @@ terminal.
 tells it how the agents it started go: a turn that ended, with the agent's last message;
 a turn that failed; a question; an agent gone before its work was done. The message wakes
 this session, so end your turn once the work is handed over: no polling, no `tam wait`.
+A session that supervises a project is told the same of all of the project's agents.
 
 **Without it**, no message can reach this session. Wait, then read:
 
@@ -191,7 +221,8 @@ tam msg <name> "<text>" --wait   # ...and print its reply (--timeout SECS, defau
 A message to a member with no running agent waits for its next start: use `tam run`
 there. Long or multi-line text: pipe it to `tam msg <name>` on stdin rather than quoting
 it. Two agents answering each other are stopped after 6 messages, until the user prompts
-one of them: put what you have to say in one message.
+one of them: put what you have to say in one message. The agent that supervises a project
+and the project's others have no such limit.
 
 ### Answering a question
 
@@ -204,7 +235,8 @@ tam ask answer <name> <answer>   # an option's number, its text, or other words;
 Answer only what this conversation already settles (a path, a finding, an agreed
 contract). A decision is the user's: give them the question and its options, then answer
 with what they say, or tell them to attach. An agent can answer only the agents it
-started itself. Permissions and plans are never answered this way.
+started itself, or those of the project it supervises (where it decides more by itself:
+its note says what). Permissions and plans are never answered this way.
 
 ### Putting a task aside
 
@@ -224,7 +256,8 @@ tam output                  # the last lines of the shell here that wrote last
 tam output <shell> -n 200   # of that one, by its id (tam peers lists them)
 ```
 
-An agent can read the shells of its own task, a chat those of its checkout.
+An agent can read the shells of its own task, a chat those of its checkout, and the one
+that supervises a project all of the project's.
 
 ## Cleanup
 

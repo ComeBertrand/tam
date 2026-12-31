@@ -131,7 +131,7 @@ async fn a_starter_is_told_what_its_task_did() {
     let told = report(&mut events).await;
     assert!(told.text.ends_with("\n\n/login"), "{}", told.text);
 
-    conn.chat(&Request::CloseChat { chat }).await;
+    conn.chat(&Request::CloseChat { chat, from: None }).await;
     conn.sends(Some(&docs.id), "fix", "and the port?").await;
     conn.ends_turn(&fix.id, "443").await;
     a_look_later().await;
@@ -310,6 +310,40 @@ async fn a_drop_by_someone_else_is_told() {
     assert_eq!(reports(&mut conn).await.len(), 4);
     let text = world.waits_for_messages(&chat).await.inbox().await;
     assert_eq!(text.matches(" from tam:\n").count(), 4, "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_starter_drops_it_need_not_read() {
+    let world = world().await;
+    let mut conn = world.conn().await;
+    let mut events = world.events().await;
+    let (chat, fix) = started(&world, &mut conn).await;
+    let api = world.root.join("src/api");
+    let other = world.new_task(&mut conn, Some(&chat), &api, "other").await;
+    world.run_on(&mut conn, &other.id, "go", Some(&chat)).await;
+    for (member, last) in [(&fix, "Rebased."), (&other, "Done.")] {
+        conn.ends_turn(&member.id, last).await;
+        report(&mut events).await;
+    }
+    // Written by the agent itself: it stays.
+    conn.sends(Some(&fix.id), &chat, "look at the last commit")
+        .await;
+
+    let drop = Request::DropTask {
+        name: "fix".into(),
+        force: false,
+        delete_branch: false,
+        from: Some(chat.clone()),
+    };
+    let dropped = conn.request(&drop).await;
+    assert!(matches!(dropped, Response::Dropped { .. }), "{dropped:?}");
+    assert_eq!(world.logged("message.withdrawn")[0]["why"], "dropped");
+    a_look_later().await;
+    let text = world.waits_for_messages(&chat).await.inbox().await;
+    assert!(!text.contains("Rebased."), "{text}");
+    for kept in ["Done.", "look at the last commit"] {
+        assert!(text.contains(kept), "{text}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -605,4 +639,16 @@ async fn a_prompt_an_agent_gives_is_not_the_user_s() {
     }
     assert!(!snoozed(&mut conn).await);
     assert!(conn.get_chat(&other.id).await.last_turn_at.is_some());
+
+    // Nor when a message that waited for the agent is taken before it.
+    let third = world.chat_without_agent(&mut conn, &api, "third").await.id;
+    conn.sends(Some(&chat), &third, "one thing first").await;
+    world.start_on(&mut conn, &third, "go", Some(&chat)).await;
+    let first = world.waits_for_messages(&third).await.inbox().await;
+    for (prompt, users) in [(&*first, false), ("go", false), ("and this", true)] {
+        conn.hook(&third, "UserPromptSubmit", json!({ "prompt": prompt }))
+            .await;
+        let turn = conn.get_chat(&third).await.last_turn_at;
+        assert_eq!(turn.is_some(), users, "{prompt}");
+    }
 }

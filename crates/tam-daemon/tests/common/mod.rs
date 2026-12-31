@@ -264,6 +264,7 @@ impl World {
             env: BTreeMap::new(),
             from: from.map(str::to_string),
             project: None,
+            starts: false,
         }
     }
 
@@ -297,6 +298,20 @@ impl World {
         prompt: &str,
         from: Option<&str>,
     ) -> bool {
+        let held = self.start_on(conn, id, prompt, from).await;
+        conn.hook(id, "UserPromptSubmit", json!({ "prompt": prompt }))
+            .await;
+        held
+    }
+
+    /// [`World::run_on`], before the agent takes the prompt.
+    pub async fn start_on(
+        &self,
+        conn: &mut Conn,
+        id: &str,
+        prompt: &str,
+        from: Option<&str>,
+    ) -> bool {
         let resp = conn
             .request(&Request::RunAgent {
                 member: id.into(),
@@ -313,8 +328,6 @@ impl World {
             panic!("{resp:?}");
         };
         conn.hook(id, "SessionStart", json!({ "source": "startup" }))
-            .await;
-        conn.hook(id, "UserPromptSubmit", json!({ "prompt": prompt }))
             .await;
         held
     }

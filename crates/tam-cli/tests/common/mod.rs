@@ -9,9 +9,10 @@
 
 #![allow(dead_code)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tam_daemon::daemon::Daemon;
@@ -136,7 +137,6 @@ impl Env {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = tokio::task::spawn_blocking(move || {
-            use std::io::Write;
             let mut child = cmd.spawn().unwrap();
             let mut stdin = child.stdin.take().unwrap();
             stdin.write_all(payload.to_string().as_bytes()).unwrap();
@@ -147,6 +147,20 @@ impl Env {
         .unwrap();
         assert!(out.status.success(), "{event}: {}", stderr(&out));
         stdout(&out)
+    }
+
+    /// The hook of agent `agent` that waits for the answer to `request`, as
+    /// Claude runs it.
+    pub fn waits(&self, agent: &str, request: &Value) -> Child {
+        let mut payload = json!({ "hook_event_name": "PermissionRequest", "session_id": SESSION });
+        let fields = payload.as_object_mut().unwrap();
+        fields.extend(request.as_object().unwrap().clone());
+        let mut hook = self.as_agent(agent, &["hook-notify"]);
+        hook.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut hook = hook.spawn().unwrap();
+        let mut stdin = hook.stdin.take().unwrap();
+        stdin.write_all(payload.to_string().as_bytes()).unwrap();
+        hook
     }
 
     /// The user types `prompt`, and the agent ends its turn on `response`.
@@ -185,6 +199,17 @@ impl Env {
         found
             .unwrap_or_else(|| panic!("no {value} in {doc}"))
             .clone()
+    }
+}
+
+pub async fn until<T>(mut seen: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(seen) = seen().await {
+            return seen;
+        }
+        assert!(Instant::now() < deadline, "not in 30 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

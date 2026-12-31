@@ -141,6 +141,7 @@ async fn run(cli: Cli) -> Result<()> {
                 repos: &repo,
                 join,
                 project: project.as_ref(),
+                starts: !no_start,
                 json,
             };
             let (task, members) = new_members(&mut client, &name, new).await?;
@@ -461,11 +462,26 @@ async fn run(cli: Cli) -> Result<()> {
                     project,
                     name,
                     supervisor,
+                    agents,
+                    branch,
+                    no_branch,
                     json,
                 } => {
-                    let changes = project::Changes { name, supervisor };
+                    let changes = project::Changes {
+                        name,
+                        supervisor,
+                        agents,
+                        branch: branch.map(Some).or(no_branch.then_some(None)),
+                    };
                     project::set(&project, changes, json).await?
                 }
+                ProjectCommand::Allow {
+                    name,
+                    rules,
+                    supervisor,
+                    off,
+                    json,
+                } => project::allow(&name, rules, supervisor, off, json).await?,
                 ProjectCommand::Close { name, json } => project::close(&name, json).await?,
             }
         }
@@ -845,6 +861,8 @@ struct NewMembers<'a> {
     repos: &'a [String],
     join: bool,
     project: Option<&'a tam_proto::ProjectInfo>,
+    /// Their agents are started next.
+    starts: bool,
     json: bool,
 }
 
@@ -863,6 +881,7 @@ async fn new_members(
         repos,
         join,
         project,
+        starts,
         json,
     } = new;
     // Before fetching anything (the daemon checks again).
@@ -881,13 +900,9 @@ async fn new_members(
         approve::ensure(roots.iter().map(PathBuf::as_path))?;
     }
     let members = repos::new_members(&roots, name, &wt_config)?;
-    let notes = match source {
-        Some(_) => Vec::new(),
-        None => repos::diverged_notes(&members),
-    };
     let project = project.map(|p| p.id.as_str());
-    let task = client
-        .create_members(name, members, source, join, project)
+    let (task, notes) = client
+        .create_members(name, members, source, join, project, starts)
         .await?;
     for note in notes {
         eprintln!("Note: {note} (-s REF starts it elsewhere)");

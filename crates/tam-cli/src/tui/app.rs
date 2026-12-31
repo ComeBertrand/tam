@@ -1575,8 +1575,9 @@ impl App {
     }
 
     /// The agents of every task and chat (also those the filter hides, or in
-    /// another view; not the snoozed ones: put aside) that wait on an answer, a
-    /// question or a permission: the one that has waited the longest first.
+    /// another view; not the snoozed ones: put aside) that wait on the user for
+    /// an answer, to a question or a permission: the one that has waited the
+    /// longest first.
     pub fn requests(&self) -> Vec<&AgentInfo> {
         let awake = |project| !self.is_project_snoozed(project);
         let tasks = self.tasks.iter();
@@ -1588,6 +1589,7 @@ impl App {
             .filter_map(|m| m.agent_info.as_ref())
             .chain(chats.filter_map(|c| c.agent.as_ref()))
             .filter(|a| matches!(a.state, AgentState::Blocked | AgentState::Question))
+            .filter(|a| !a.detail.with_supervisor)
             .collect();
         agents.sort_by_key(|a| a.state_since.unwrap_or(u64::MAX));
         agents
@@ -1955,34 +1957,47 @@ impl App {
     }
 
     /// The next member worktree git should be asked about (marked as being
-    /// looked at), one at a time: `(member id, dir)`. The focused member
-    /// while the pane shows it, every [`branch::REFRESH`]; else the member
-    /// looked at longest ago (never, or before its agent's state changed,
-    /// first), every [`branch::BACKGROUND`]. Gone worktrees are left out,
-    /// those of snoozed tasks folded away, and those of another view.
-    pub fn branch_due(&mut self) -> Option<(String, PathBuf)> {
+    /// looked at), one at a time: `(member id, dir, target)`, the last as
+    /// [`branch::observe`] takes it. The focused member while the pane shows
+    /// it, every [`branch::REFRESH`]; else the member looked at longest ago
+    /// (never, or before its agent's state changed, first), every
+    /// [`branch::BACKGROUND`]; either at once when its target is another one.
+    /// Gone worktrees are left out, those of snoozed tasks folded away, and
+    /// those of another view.
+    pub fn branch_due(&mut self) -> Option<(String, PathBuf, Option<String>)> {
         if self.branches.values().any(|o| o.running) {
             return None;
         }
-        let due = |member: &Member, every| {
-            !member.is_unhealthy() && self.branches.get(member.id()).is_none_or(|o| o.due(every))
+        let due = |task: &Task, member: &Member, every| {
+            let seen = self.branches.get(member.id());
+            !member.is_unhealthy()
+                && seen.is_none_or(|o| o.due(every) || o.target != self.target(task, member))
         };
-        let focused = self
-            .focused_member()
-            .map(|(_, m)| m)
-            .filter(|m| due(m, branch::REFRESH));
+        let focused = self.focused_member();
+        let focused = focused.filter(|(t, m)| due(t, m, branch::REFRESH));
         let snoozed = self.snoozed_shown();
-        let member = focused.or_else(|| {
+        let (task, member) = focused.or_else(|| {
             self.tasks
                 .iter()
                 .filter(|t| self.in_view(&t.project) && (snoozed || t.snooze.is_none()))
-                .flat_map(|t| &t.members)
-                .filter(|m| due(m, branch::BACKGROUND))
-                .min_by_key(|m| self.branches.get(m.id()).and_then(|o| o.at))
+                .flat_map(|t| t.members.iter().map(move |m| (t, m)))
+                .filter(|(t, m)| due(t, m, branch::BACKGROUND))
+                .min_by_key(|(_, m)| self.branches.get(m.id()).and_then(|o| o.at))
         })?;
+        let target = self.target(task, member);
         let (id, dir) = (member.id().to_string(), member.info.dir.clone());
-        self.branches.entry(id.clone()).or_default().running = true;
-        Some((id, dir))
+        let observation = self.branches.entry(id.clone()).or_default();
+        observation.running = true;
+        observation.target = target.clone();
+        Some((id, dir, target))
+    }
+
+    /// The branch the work of a member goes to: its project's, unless it is on
+    /// that very one; `None`: the default branch.
+    fn target(&self, task: &Task, member: &Member) -> Option<String> {
+        let project = self.find_project(task.project.as_deref()?)?;
+        let branch = project.branch.as_ref();
+        branch.filter(|b| **b != member.info.branch).cloned()
     }
 
     /// What git said of a member's worktree.

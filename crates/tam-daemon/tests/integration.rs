@@ -952,7 +952,7 @@ impl Conn {
             })
             .await
         {
-            Response::Task { task, runs } => {
+            Response::Task { task, runs, .. } => {
                 assert!(runs.is_empty());
                 *task
             }
@@ -2040,7 +2040,7 @@ async fn adopted_worktree_behaves_like_any_task() {
 
     // From a directory inside it; named after its branch.
     let task = match cmd.adopt(&wt.join("src"), None, None).await {
-        Response::Task { task, runs } => {
+        Response::Task { task, runs, .. } => {
             assert!(runs.is_empty());
             task
         }

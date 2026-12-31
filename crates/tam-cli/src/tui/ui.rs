@@ -2446,7 +2446,7 @@ mod tests {
         Observation {
             state: Some(Ok(state)),
             at: Some(std::time::Instant::now()),
-            running: false,
+            ..Default::default()
         }
     }
 
@@ -4766,6 +4766,10 @@ mod tests {
             supervisor: supervisor.into(),
             created_at: crate::task::now() - 3 * 86400,
             snooze: None,
+            file: format!("/d/projects/{id}/project.md").into(),
+            max_agents: 4,
+            branch: None,
+            rules: Default::default(),
         };
         let place = |inside: &str| match inside {
             "c-0000aaaa" | "c-0000bbbb" | "perf" | "unit-pricing" | "sh-0000000b" => Some(PRICING),
@@ -4900,6 +4904,36 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_for_the_supervisor_is_not_for_the_user() {
+        let mut app = project_dashboard();
+        let task = app.tasks.iter_mut().find(|t| t.name == "unit-pricing");
+        for member in &mut task.unwrap().members {
+            if let Some(agent) = &mut member.agent_info {
+                agent.detail.with_supervisor = agent.state == AgentState::Question;
+            }
+        }
+        let lead = app.chats.iter_mut().find(|c| c.info.id == "c-0000aaaa");
+        let lead = lead.unwrap().agent.as_mut().unwrap();
+        lead.state = AgentState::Working;
+        let s = screen(&mut app, 80, 60);
+        show("with the supervisor 80x60", &s);
+        assert!(s.contains("  3 need you "), "{s}");
+        assert!(list_of(&s)[1].starts_with("▌● run "), "{s}");
+
+        app.open_project(PRICING);
+        let s = screen(&mut app, 110, 60);
+        show("open, with the supervisor 110x60", &s);
+        assert!(!s.contains("need you"), "{s}");
+        let row = list_of(&s).into_iter().find(|r| r.contains("? question"));
+        assert!(row.unwrap().contains("supervisor · "), "{s}");
+        let cells = cells_of(&mut app, 110, 60, "? question");
+        let muted = theme::get().muted;
+        assert!(cells.iter().all(|cell| cell.1 == muted), "{cells:?}");
+        let theirs = app.requests().iter().any(|a| a.detail.with_supervisor);
+        assert!(!theirs && !app.requests().is_empty());
+    }
+
+    #[test]
     fn the_pane_on_a_project_lists_what_is_in_it() {
         let mut app = with_pane(project_dashboard());
         let s = screen(&mut app, 160, 40);
@@ -4919,6 +4953,9 @@ mod tests {
         let s = screen(&mut app, 100, 16);
         show("a project's pane, short", &s);
         assert!(s.contains("│and 3 more, 1 shell"), "{s}");
+        app.projects[0].branch = Some("goal".into());
+        let s = screen(&mut app, 160, 40);
+        assert!(s.contains("Its tasks are merged into the branch goal."));
         // A snoozed one inside, and a project where nothing runs.
         app.tasks.iter_mut().for_each(|t| {
             t.snooze = (t.name == "nav").then_some(tam_proto::Snooze { at: 0, until: None });
@@ -5133,7 +5170,7 @@ mod tests {
         for text in [
             " Close Project ",
             "Close project pricing?",
-            "No agent stops, and nothing on disk changes.",
+            "No agent stops. The project's file is kept if it says anything.",
             "y close · n cancel",
         ] {
             assert!(s.contains(text), "{text}: {s}");

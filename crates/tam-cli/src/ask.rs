@@ -2,7 +2,7 @@
 //! list them, read one, answer it. Questions only: a permission or a plan is
 //! approved in the agent's terminal, by its user. The daemon says who else
 //! than the user may answer (`tam_daemon`'s `daemon/ask.rs`: the agent that
-//! started the one that asks).
+//! started the one that asks, and the one that supervises its project).
 //!
 //! An answer names the question by its id, so that it reaches no other one;
 //! given an agent's name instead, it is for what that agent asks now.
@@ -83,11 +83,15 @@ pub async fn list(json: bool) -> Result<()> {
             }
             _ => a.target(),
         };
+        let theirs = match a.agent.detail.with_supervisor {
+            true => "supervisor · ",
+            false => "",
+        };
         rows.push([
             a.questions().map_or("-", |(id, _)| id).to_string(),
             from,
             format_age(a.agent.state_since),
-            cut(a.summary()),
+            format!("{theirs}{}", cut(a.summary())),
         ]);
     }
     for line in ps::table(&rows, [false, false, true, false]) {
@@ -97,6 +101,9 @@ pub async fn list(json: bool) -> Result<()> {
     println!("tam ask read ID shows one with its options, and how to answer it.");
     if asking.iter().any(|a| a.questions().is_none()) {
         println!("Without an ID, it takes the answer in its terminal only: tam attach FROM.");
+    }
+    if asking.iter().any(|a| a.agent.detail.with_supervisor) {
+        println!("supervisor: the agent that supervises its project answers it, or asks you.");
     }
     Ok(())
 }

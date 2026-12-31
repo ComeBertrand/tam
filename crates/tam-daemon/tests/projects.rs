@@ -55,7 +55,7 @@ fn close(project: &str, from: Option<&str>) -> Request {
 
 async fn project(conn: &mut Conn, request: &Request) -> ProjectInfo {
     match conn.request(request).await {
-        Response::Project { project } => *project,
+        Response::Project { project, .. } => *project,
         other => panic!("expected Project for {request:?}, got {other:?}"),
     }
 }
@@ -314,9 +314,18 @@ async fn an_agent_changes_only_the_project_it_supervises() {
     let again = conn.refused(&place(None, &["form"], by_lead)).await;
     assert_eq!(again, "'form' is not part of project 'shop'");
 
-    // The rest is the user's, and nothing is for the other agents.
+    // The rest is the user's, and nothing is for the other agents. A merge
+    // moves tasks too.
     let second = project(&mut conn, &create("search", new_chat(&api), None)).await;
     placed(&mut conn, &place(Some("search"), &["form"], None)).await;
+    world.new_task(&mut conn, by_lead, &api, "mine").await;
+    world.new_task(&mut conn, None, &api, "loose").await;
+    let merge = |into: &str, from: &str, by: Option<&str>| Request::MergeTasks {
+        into: into.into(),
+        from: vec![from.into()],
+        name: None,
+        by: by.map(str::to_string),
+    };
     let by_task = Some(task.as_str());
     let supervisor = || ProjectChange::Supervisor(other.clone());
     for (request, why) in [
@@ -345,6 +354,18 @@ async fn an_agent_changes_only_the_project_it_supervises() {
             place(Some("search"), &["form"], by_task),
             "only the user, and the chat",
         ),
+        (
+            merge("form", "mine", by_lead),
+            "you supervise project 'shop'",
+        ),
+        (
+            merge("mine", "form", by_lead),
+            "'form' is part of project 'search': only the user",
+        ),
+        (
+            merge("loose", "form", by_task),
+            "only the user, and the chat",
+        ),
         (close("shop", Some("m-gone")), "no task member's nor chat's"),
         (
             create("more", chat(&other), Some(&other)),
@@ -354,6 +375,10 @@ async fn an_agent_changes_only_the_project_it_supervises() {
         let refused = conn.refused(&request).await;
         assert!(refused.contains(why), "{request:?}: {refused}");
     }
+    let merged = conn.request(&merge("mine", "loose", by_lead)).await;
+    assert!(matches!(merged, Response::Moved { .. }), "{merged:?}");
+    let mine = conn.get_task("mine").await;
+    assert_eq!((mine.members.len(), mine.project), (2, some(&made.id)));
     // Nor does an agent start something in another project than its own, or a
     // worktree in a task there.
     let mut elsewhere = world.create(by_lead, &api, "page", false);
@@ -397,6 +422,7 @@ async fn an_agent_changes_only_the_project_it_supervises() {
     // A chat that supervises stays open, its agent running.
     let shut = Request::CloseChat {
         chat: other.clone(),
+        from: None,
     };
     let refused = conn.refused(&shut).await;
     assert!(refused.contains("supervises project 'shop'"), "{refused}");

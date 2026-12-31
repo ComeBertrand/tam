@@ -121,6 +121,7 @@ async fn a_drop_ends_what_was_detached_and_a_stop_does_not() {
         env: Default::default(),
         from: None,
         project: None,
+        starts: false,
     };
     let task: TaskInfo = match request(&sock, &create).await {
         Response::Task { task, .. } => *task,

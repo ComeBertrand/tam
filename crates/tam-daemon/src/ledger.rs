@@ -74,6 +74,11 @@ pub enum LedgerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_root: Option<PathBuf>,
         branch: String,
+        /// tam made the branch with the worktree: there was none of that name.
+        /// Absent when it was there, and in ledgers from before it was
+        /// recorded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_branch: bool,
         dir: PathBuf,
         /// The member or chat whose agent started it (`tam new`); absent
         /// when the user did, and in ledgers from before it was recorded.
@@ -135,8 +140,8 @@ pub enum LedgerEvent {
         /// The message this one answers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
-        /// Set on a report: tam wrote it, not the agent of `from`, to tell the
-        /// agent that started that member how it goes.
+        /// Set on a report: tam wrote it, to tell the agent of `to` how `from`
+        /// (a member, a chat, a project) goes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<ReportKind>,
         timestamp: u64,
@@ -379,6 +384,7 @@ struct MemberRecord {
     repo: String,
     repo_root: Option<PathBuf>,
     branch: String,
+    new_branch: bool,
     dir: PathBuf,
     /// Who started it (a member's or chat's id, which may be gone).
     by: Option<String>,
@@ -468,6 +474,10 @@ struct State {
     /// Seconds without a turn after which autoclean closes a chat (`None`:
     /// off), set by the daemon from `[chat] autoclean`. In memory only.
     chat_limit: Option<u64>,
+    /// How many agents of a project may run at once when it has no number of
+    /// its own, set by the daemon from `[project] agents`. In memory only.
+    project_agents: u32,
+    projects_root: PathBuf,
 }
 
 /// What Claude's files say of a chat's session (see `crate::sessions`).
@@ -541,7 +551,11 @@ impl Ledger {
         let lock = lock_exclusive(&sibling(path, ".lock"))?;
 
         let mut report = LoadReport::default();
-        let mut state = State::default();
+        let mut state = State {
+            project_agents: crate::project::AGENTS,
+            projects_root: crate::project::root(path),
+            ..State::default()
+        };
         let mut migration = Migration::default();
         let mut seq = 0;
         if path.exists() {
@@ -679,6 +693,12 @@ impl Ledger {
         self.state.members.get(id).map(|m| m.task.as_str())
     }
 
+    /// Whether tam made the branch of member `id` with its worktree: `false`
+    /// for one that was there before, and when that was not recorded.
+    pub fn has_new_branch(&self, id: &str) -> bool {
+        self.state.members.get(id).is_some_and(|m| m.new_branch)
+    }
+
     /// Runs of a member or a chat, oldest first.
     pub fn runs_of(&self, id: &str) -> Vec<RunInfo> {
         self.state
@@ -775,15 +795,17 @@ impl Ledger {
 
     /// Record a new task with its members, which the user started.
     pub fn create_task(&mut self, name: &str, members: &[NewMember]) -> Result<TaskInfo> {
-        self.create_task_by(name, members, None, None)
+        self.create_task_by(name, members, &[], None, None)
     }
 
     /// Record a new task with its members, started by the agent of member
-    /// (or chat) `by`, part of `project` (its id) from the start.
+    /// (or chat) `by`, part of `project` (its id) from the start. `new` are the
+    /// directories of those whose branch tam made with them.
     pub fn create_task_by(
         &mut self,
         name: &str,
         members: &[NewMember],
+        new: &[PathBuf],
         by: Option<&str>,
         project: Option<&str>,
     ) -> Result<TaskInfo> {
@@ -801,7 +823,7 @@ impl Ledger {
             name: name.into(),
             timestamp,
         }];
-        events.extend(self.member_events(name, members, by, timestamp)?);
+        events.extend(self.member_events(name, members, new, by, timestamp)?);
         if let Some(project) = project {
             self.require_project(project)?;
             events.push(LedgerEvent::TaskInProject {
@@ -815,12 +837,13 @@ impl Ledger {
     }
 
     /// `MemberAdded` events for new members of `task`, in order, started by
-    /// `by`. Refused for a directory that is already a member's, or given
-    /// twice.
+    /// `by`, those in the directories `new` on a branch made with them. Refused
+    /// for a directory that is already a member's, or given twice.
     fn member_events(
         &self,
         task: &str,
         members: &[NewMember],
+        new: &[PathBuf],
         by: Option<&str>,
         timestamp: u64,
     ) -> Result<Vec<LedgerEvent>> {
@@ -850,6 +873,7 @@ impl Ledger {
                 repo: repo.to_string_lossy().into_owned(),
                 repo_root: Some(m.repo_root.clone()),
                 branch: m.branch.clone(),
+                new_branch: new.contains(&m.dir),
                 dir: m.dir.clone(),
                 by: by.map(str::to_string),
                 timestamp,
@@ -1025,13 +1049,13 @@ impl Ledger {
         Some(task.member_label(&member))
     }
 
-    /// How messages name a member (its label) or a chat (its id: it always
-    /// resolves back to the chat, which a name may not).
+    /// How messages name a member (its label), a chat (its id: it always
+    /// resolves back to the chat, which a name may not) or a project (its
+    /// name).
     pub fn message_label(&self, id: &str) -> Option<String> {
-        match self.member_label(id) {
-            Some(label) => Some(label),
-            None => self.state.chats.contains_key(id).then(|| id.to_string()),
-        }
+        let chat = || self.state.chats.contains_key(id).then(|| id.to_string());
+        let project = || self.project(id).map(|p| p.name);
+        self.member_label(id).or_else(chat).or_else(project)
     }
 
     /// Record a message to member (or chat) `to`, from member (or chat)
@@ -1047,8 +1071,8 @@ impl Ledger {
         self.record_message(from, to, text, hop, reply_to, None)
     }
 
-    /// Record a report about member `from`, which may be gone, to the member
-    /// (or chat) `to` that started it.
+    /// Record a report about `from` (a member, a chat, a project), which may
+    /// be gone, to the member (or chat) `to`.
     pub fn send_report(
         &mut self,
         from: &str,
@@ -1099,18 +1123,19 @@ impl Ledger {
         Ok(true)
     }
 
-    /// Whether member `member` still owes a result to the member (or chat)
-    /// `starter` that started it: no report of a turn it finished went out
-    /// since `starter` last wrote to it, or at all.
-    pub fn owes_result(&self, member: &str, starter: &str) -> bool {
+    /// Whether member (or chat) `member` still owes a result to `reader`: no
+    /// report of a turn it finished went out since that one last wrote to it,
+    /// or at all when it is the one that started it.
+    pub fn owes_result(&self, member: &str, reader: &str) -> bool {
         let last = |to: &str, from: &str, report: Option<ReportKind>| {
             let mut messages = self.state.history(to)?.messages.iter().rev();
             messages
                 .find(|m| m.from.as_deref() == Some(from) && m.report == report)
                 .map(|m| m.seq)
         };
-        let result = last(starter, member, Some(ReportKind::Finished));
-        result.is_none() || result < last(member, starter, None)
+        let result = last(reader, member, Some(ReportKind::Finished));
+        let started = self.starter_id(member) == Some(reader);
+        (started && result.is_none()) || result < last(member, reader, None)
     }
 
     /// Record that a message reached its recipient's agent. Returns the
@@ -1251,6 +1276,7 @@ impl State {
                 repo,
                 repo_root,
                 branch,
+                new_branch,
                 dir,
                 by,
                 ..
@@ -1268,6 +1294,7 @@ impl State {
                     repo: repo.clone(),
                     repo_root: repo_root.clone(),
                     branch: branch.clone(),
+                    new_branch: *new_branch,
                     dir: dir.clone(),
                     by: by.clone(),
                     history: History::default(),
@@ -1767,22 +1794,23 @@ impl Ledger {
     /// Add worktrees to an existing task as new members (they join last, in
     /// order), all or none. Returns the updated task.
     pub fn add_members(&mut self, task: &str, members: &[NewMember]) -> Result<TaskInfo> {
-        self.add_members_by(task, members, None)
+        self.add_members_by(task, members, &[], None)
     }
 
     /// [`Ledger::add_members`], started by the agent of member (or chat)
-    /// `by`.
+    /// `by`; `new` as in [`Ledger::create_task_by`].
     pub fn add_members_by(
         &mut self,
         task: &str,
         members: &[NewMember],
+        new: &[PathBuf],
         by: Option<&str>,
     ) -> Result<TaskInfo> {
         self.require(task)?;
         if members.is_empty() {
             bail!("no member to add to task '{}'", task);
         }
-        let mut events = self.member_events(task, members, by, now())?;
+        let mut events = self.member_events(task, members, new, by, now())?;
         // There is something to do in it now.
         if self.snoozed(&Entry::Task(task.into())).is_some() {
             events.push(LedgerEvent::TaskWoken {
@@ -2691,6 +2719,7 @@ impl Migration {
                         repo: legacy_repo_name(&dir, &name),
                         repo_root: None,
                         branch: name,
+                        new_branch: false,
                         dir,
                         by: None,
                         timestamp,
@@ -2917,6 +2946,7 @@ mod tests {
             repo: "app".into(),
             repo_root: None,
             branch: task.into(),
+            new_branch: false,
             dir: dir.into(),
             by: None,
             timestamp: ts,
@@ -3027,6 +3057,7 @@ mod tests {
             repo: "api".into(),
             repo_root: None,
             branch: "main".into(),
+            new_branch: false,
             dir: "/1".into(),
             by: None,
             history: History::default(),
@@ -4036,9 +4067,13 @@ mod tests {
         let path = tmp.path().join("ledger.jsonl");
         let mut ledger = open(&tmp);
         let a = create(&mut ledger, "a", "/w/a");
-        let b = create(&mut ledger, "b", "/w/b");
+        let other = create(&mut ledger, "other", "/w/other");
+        let member = new_member("app", "b", "/w/b");
+        let b = ledger.create_task_by("b", &[member], &[], Some(&a), None);
+        let b = b.unwrap().members[0].id.clone();
         let finished = ReportKind::Finished;
         assert!(ledger.owes_result(&b, &a), "it never gave one");
+        assert!(!ledger.owes_result(&b, &other), "it did not start it");
         let first = ledger.send_report(&b, &a, "one", 1, finished).unwrap();
         assert_eq!((first.report, first.reply_to), (Some(finished), None));
         assert!(!ledger.owes_result(&b, &a));
@@ -4216,10 +4251,12 @@ mod tests {
         assert_eq!((ledger.starter(&own), ledger.started(&own)), (None, vec![]));
 
         let feat = [new_member("app", "feat", "/w/app--feat")];
-        let feat = ledger.create_task_by("feat", &feat, Some(&chat.id), None);
+        let feat = ledger.create_task_by("feat", &feat, &[], Some(&chat.id), None);
         let app = feat.unwrap().members[0].id.clone();
         let web = [new_member("web", "feat", "/w/web--feat")];
-        let web = ledger.add_members_by("feat", &web, Some(&app)).unwrap();
+        let web = ledger
+            .add_members_by("feat", &web, &[], Some(&app))
+            .unwrap();
         let web = web.members[1].id.clone();
         let starter = |ledger: &Ledger, id: &str| ledger.starter(id).map(|o| o.id().to_string());
         let started = |ledger: &Ledger, id: &str| -> Vec<String> {
@@ -4255,6 +4292,46 @@ mod tests {
         let lines = fs::read_to_string(&path).unwrap();
         let line = lines.lines().find(|l| l.contains(&own)).unwrap();
         assert!(!line.contains("\"by\""), "{line}");
+    }
+
+    #[test]
+    fn a_branch_tam_made_is_kept_as_such() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ledger.jsonl");
+        let mut ledger = open(&tmp);
+        let two = [
+            new_member("app", "feat", "/w/app--feat"),
+            new_member("web", "feat", "/w/web--feat"),
+        ];
+        let new = [two[0].dir.clone()];
+        let feat = ledger.create_task_by("feat", &two, &new, None, None);
+        let feat = feat.unwrap().members;
+        let api = [new_member("api", "feat", "/w/api--feat")];
+        let new = [api[0].dir.clone()];
+        let api = ledger.add_members_by("feat", &api, &new, None).unwrap();
+        let ids = [&feat[0].id, &feat[1].id, &api.members[2].id];
+        let old = create(&mut ledger, "old", "/w/app--old");
+        let made = |ledger: &Ledger| ids.map(|id| ledger.has_new_branch(id));
+        assert_eq!(made(&ledger), [true, false, true]);
+        assert!(!ledger.has_new_branch(&old));
+
+        // Moved to other tasks, under another name, and over a restart (which
+        // compacts).
+        ledger.split_member(ids[0], "solo").unwrap();
+        let merged = ledger.merge_tasks("old", &["feat".into()], Some("all"));
+        merged.unwrap();
+        drop(ledger);
+        let ledger = open(&tmp);
+        assert_eq!(ledger.member_task(ids[2]), Some("all"));
+        assert_eq!(made(&ledger), [true, false, true]);
+        drop(ledger);
+
+        // As a tam that did not record it wrote them.
+        let lines = fs::read_to_string(&path).unwrap();
+        let field = ",\"new_branch\":true";
+        assert_eq!(lines.matches("new_branch").count(), 2, "{lines}");
+        fs::write(&path, lines.replace(field, "")).unwrap();
+        assert_eq!(made(&open(&tmp)), [false; 3]);
     }
 
     #[test]

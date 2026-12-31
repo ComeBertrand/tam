@@ -6,8 +6,9 @@
 //! - its time is up (looked at every second, and at start before anything
 //!   else looks at the tasks and chats);
 //! - an agent of it needs the user for something new: a question or a
-//!   permission it did not wait on yet, a turn that failed, a crash. Not a
-//!   turn that ends: the result is there when it comes back;
+//!   permission it did not wait on yet, a turn that failed, a crash. Not what
+//!   its project's supervisor sees to (`daemon/supervisor.rs`), nor a turn
+//!   that ends: the result is there when it comes back;
 //! - the user types a prompt, or an answer, to one of its agents (a `tam
 //!   msg` is none, nor is looking at it);
 //! - a worktree joins the task, or a task that is awake is merged into it
@@ -35,6 +36,15 @@ pub(super) enum Need {
 }
 
 impl Need {
+    pub(super) fn of(state: AgentState) -> Option<Self> {
+        match state {
+            AgentState::Question => Some(Self::Question),
+            AgentState::Blocked => Some(Self::Permission),
+            AgentState::Error => Some(Self::Failure),
+            _ => None,
+        }
+    }
+
     fn why(self) -> &'static str {
         match self {
             Self::Question => "question",
@@ -59,13 +69,8 @@ pub(super) fn newly_needs(
     let HookResult::Handled { state: Some(state) } = result else {
         return None;
     };
-    let need = match state {
-        AgentState::Question => Need::Question,
-        AgentState::Blocked => Need::Permission,
-        AgentState::Error => return Some(Need::Failure),
-        _ => return None,
-    };
-    (was != state || before != pending).then_some(need)
+    let need = Need::of(state)?;
+    (need == Need::Failure || was != state || before != pending).then_some(need)
 }
 
 impl DaemonState {
@@ -192,6 +197,7 @@ impl DaemonState {
                 Response::Task {
                     task: Box::new(task),
                     runs,
+                    notes: Vec::new(),
                 }
             }),
             Entry::Chat(id) => self.ledger.chat(id).map_or_else(gone, |chat| {
@@ -199,8 +205,8 @@ impl DaemonState {
                 Response::Chat { chat, runs }
             }),
             Entry::Project(id) => self.ledger.project(id).map_or_else(gone, |project| {
-                let project = Box::new(project);
-                Response::Project { project }
+                let (project, kept) = (Box::new(project), None);
+                Response::Project { project, kept }
             }),
         }
     }

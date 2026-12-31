@@ -14,7 +14,7 @@ tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
 tam output SHELL --json        The last lines a shell shows
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
-tam project new NAME -d --json Make a project; print it (show, set, close: the same; list, add, remove)
+tam project new NAME -d --json Make a project; print it (show, set, allow, close too; list, add, remove)
 tam ask answer NAME ANSWER     Answer the question an agent waits on (tam ask: list them)
 tam snooze NAME WHEN --json    Put a task, a chat or a project out of the list for a time (tam wake: back)
 tam merge INTO FROM --json     Merge tasks (--name NAME: under that name); print who moved where
@@ -88,6 +88,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
           "last_message": "Fixed the bug: …",
           "background": null,
           "seen": false,
+          "with_supervisor": false,
           "by": "c-1a2b3c4d",
           "last_run": {
             "provider": "claude",
@@ -165,22 +166,30 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "shells": [],
       "last_activity": 1763400000,
       "created_at": 1763300000,
-      "snooze": null
+      "snooze": null,
+      "file": "/home/me/.local/share/tam/projects/p-1a2b3c4d/project.md",
+      "max_agents": 4,
+      "branch": "checkout-v2",
+      "rules": {
+        "tasks": ["Bash(git push origin {branch})"],
+        "supervisor": []
+      }
     }
   ]
 }
 ```
 
-- `project` (of a task, a chat and a shell) is the name of the [project](projects.md) it is in, else `null`. A project's `supervisor` is the id of the chat that supervises it, which is the first of its `chats` (ids); `tasks` are names; `shells` (ids) are those not in a worktree of its tasks. Its `status` is the most urgent of its tasks and chats that are not snoozed. `last_activity` is the latest activity of its tasks or prompt to its chats.
+- `project` (of a task, a chat and a shell) is the name of the [project](projects.md) it is in, else `null`. A project's `supervisor` is the id of the chat that supervises it, which is the first of its `chats` (ids); `tasks` are names; `shells` (ids) are those not in a worktree of its tasks. Its `status` is the most urgent of its tasks and chats that are not snoozed. `last_activity` is the latest activity of its tasks or prompt to its chats. `file` is [the project's file](projects.md#the-projects-file), `max_agents` how many of its agents, the supervising one apart, may run at once when an agent starts one, `branch` [its branch](projects.md#the-projects-branch) (`null`: none), `rules` [what you let its agents do](projects.md#what-its-agents-do-without-asking), as you typed it: those of its tasks, and the one that supervises it.
 - `snooze` (of a task, of a chat and of a project) is `{"at", "until"}` while it is snoozed (`tam snooze`; `until` is `null` when it has no end), else `null`.
 - `status` (of a task: its most urgent member's) is `run`, `ready`, `block`, `question`, `error`, `idle`, `stale` or `gone`. `state` is the running agent's: `working`, `blocked`, `ready`, `idle`, `question` or `error`; `null` without one. A task's `dir`, `agent` and `context_percent` are its first member's.
 - `pending` (while `blocked` or `question`) is `{"tool", "summary"}`, `turn_error` (while `error`) `{"kind", "message"}`, `denied` (the last tool call auto mode refused in this turn) `{"tool", "summary", "reason"}`.
 - `background` is what goes on after the agent's turn, `null` when nothing does: `{"busy", "work": [{"kind", "summary", "at"}]}`. `busy` says whether the agent is not done because of it (for ten minutes at most); `kind` is Claude's own name for it (`shell`, `subagent`, `monitor`, …), else `wakeup` or `schedule` for a prompt it scheduled, once or again and again; `at` is when that prompt comes, if known.
 - `seen` says whether the user has [seen how the agent's last turn ended](tasks.md#results-you-have-seen): `false` in any state but `ready`, `null` without an agent.
+- `with_supervisor` says whether the agent that supervises the project is to act on this state (`ready`, `question` or `error`) [rather than the user](projects.md#what-needs-you); `null` without an agent.
 - `session_id` is the running agent's session, else the last run's. `last_message` is the start of the agent's last response: `tam result` has all of it. A run's `exit_code` is -1 when it was stopped.
 - `health` is what the daemon saw in git: `{"state": "ok", "branch"}`, `{"state": "gone", "cannot_repair"}` or `{"state": "broken", "problem"}`; `null` until checked.
 - `by` is the id of the member or chat whose agent started the member with `tam new`, which may be gone since; `null` when you did. `tam peers --json` has it for the caller (`self`) and its peers.
-- `tam peers --json` also has the `shells` open in the worktree of each of them: `[{"id", "name", "command", "cwd"}]`, as below.
+- `tam peers --json` also has the `shells` open in the worktree of each of them: `[{"id", "name", "command", "cwd"}]`, as below, and the `project` the caller's task is in: `{"id", "name", "supervisor", "file"}`, `null` for none.
 - A chat's `id` is how to name it to tam; `label` is how tam shows it (its `name`, else its `title`, else its id) and may not be a name tam takes back. `title` (in Claude the user's `/rename`, else Claude's title; in pi the user's `/name`, else its first prompt) and `last_prompt` come from the files of its agent, of the session it is in; `provider` is that agent (`claude` or `pi`). `status` is its agent's (`run`, `ready`, `block`, `question`, `error`), else `idle`. `last_turn_at` is when the user last prompted its agent; `closes_at` when autoclean closes it (`null` when kept or snoozed, or autoclean is off); `session_id` the running agent's session, else the one it resumes next. The keys from `agent` on are those of a task member.
 - A shell's `id` is how to name it to tam (`tam attach`, `tam stop`, `tam rename`); `name` is how tam shows it: the name it was given (`tam rename`), else `Shell #` and its `number` among the shells of its place. `task` and `member` are those of the worktree it runs in, `null` elsewhere; `repo` is `null` in a directory in neither a worktree nor a main checkout (a home); `dir` is where it opened, `cwd` where it is now (`null` when unknown); `command` what runs in its foreground (`null` at its prompt; on macOS the program's name only); `pid` its process's (the wrapper's, which `exec`s the shell); `viewers` the clients attached to it or typing into it. A shell has no status.
 - Before version 1, `tam ps --json` printed the `tasks` array alone, with the keys up to `last_activity` (tasks) and `health` (members).
@@ -265,6 +274,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "id": "m-1a2b3c4d",
       "label": "feat",
       "by": "c-1a2b3c4d",
+      "with_supervisor": false,
       "since": 1763400000,
       "questions": [
         {
@@ -283,7 +293,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 ```
 
 - `ask` names the question to `tam ask answer`; `null` when only the agent's terminal takes the answer.
-- `task` is the member's task; for a chat's question, `chat` (its id) comes instead. `id` is the member's or the chat's, `by` as in `tam ps --json`: the agent of that one may answer too.
+- `task` is the member's task; for a chat's question, `chat` (its id) comes instead. `id` is the member's or the chat's, `by` as in `tam ps --json`: the agent of that one may answer too. `with_supervisor` says whether the question waits for the agent that supervises the project, which may answer it as well.
 - `header` is a label of a word or two, `null` without one. `multi_select` says whether the question takes several options.
 
 `tam ask answer --json`: what was sent. `answer` is the text the agent gets: the options, then your own words, joined by `, `.
@@ -339,7 +349,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam project
 
-`tam project new --json`, `show`, `set` and `close`: the project, with the keys it has in `tam ps --json`, and `open`, `false` once closed. `tam project --json` (or `list`) has them all in `projects`, without `open`.
+`tam project new --json`, `show`, `set`, `allow` and `close`: the project, with the keys it has in `tam ps --json`, and `open`, `false` once closed (`file` is then where the project's file is kept, `null` if nothing was written in it). `tam project --json` (or `list`) has them all in `projects`, without `open`.
 
 ```json
 {
@@ -354,6 +364,8 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
   "last_activity": 1763400000,
   "created_at": 1763300000,
   "snooze": null,
+  "file": "/home/me/.local/share/tam/projects/p-1a2b3c4d/project.md",
+  "max_agents": 4,
   "open": true
 }
 ```

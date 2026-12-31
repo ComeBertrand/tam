@@ -141,6 +141,7 @@ async fn hook_notify_prints_the_change_at_the_next_step() {
         into: "back".into(),
         from: vec!["front".into()],
         name: None,
+        by: None,
     };
     assert!(matches!(
         send(&mut stream, &merge).await,

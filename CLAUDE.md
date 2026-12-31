@@ -468,7 +468,8 @@ adopt). `tam-cli` depends on all three.
   sentinel) passes for the user's.
 - **Answering requests from a client (#33)** — `tam-daemon/src/answer.rs`.
   Claude's `PermissionRequest` hook is `tam hook-notify` like the others,
-  with a 24h timeout (`CLAUDE_PERMISSION_TIMEOUT`): after its `HookEvent` it
+  with a 24h timeout (`CLAUDE_PERMISSION_TIMEOUT`): after its `HookEvent`
+  (unless tam answered that itself: see What an agent may reach) it
   sends `WaitAnswer` on the same connection (handled like `WaitInbox`:
   `handle_wait_answer`) and waits. Claude shows its own dialog meanwhile and
   takes the first answer. Only a request the provider took as pending is
@@ -510,8 +511,8 @@ adopt). `tam-cli` depends on all three.
   (`tui/answer.rs`, `Mode::Answer`) has no key since #98: the agent's own
   dialog is answered, in the pane. `a` goes there (#115,
   `App::next_request`): the agent `blocked` or on a `question` for the
-  longest (`App::requests`: every task and chat but the snoozed ones, the
-  filter emptied if it hides it) is selected, its member focused, and its pane has the keyboard
+  longest (`App::requests`: every task and chat but the snoozed ones and what
+  waits for a project's supervisor, the filter emptied if it hides it) is selected, its member focused, and its pane has the keyboard
   at the live screen. Pressed again on the one it went to last, still
   waiting (`request_shown`), it goes on to the next. Never on by itself once
   answered: keys still coming would answer another agent's. The dialog is
@@ -533,8 +534,10 @@ adopt). `tam-cli` depends on all three.
   `HookContext` to that `HookEvent` with `peers::session_note` (task, own
   name and id, each peer's address, id, repo, branch and worktree, how to
   reach them; with peers, how to share the work and when to message one
-  unasked: `WORKING_TOGETHER`, #122), and `tam hook-notify` prints it as `additionalContext`
-  (nothing else ever goes to its stdout). The note is a snapshot that says
+  unasked: `WORKING_TOGETHER`, #122; in a project, `project::member_note`; the
+  chat that supervises one gets `project::supervisor_note` instead), and
+  `tam hook-notify` prints it as `additionalContext` (else its stdout has
+  what answers a permission request, and nothing else ever). The note is a snapshot that says
   so; what changes by the second (what peers' agents are doing) and later
   membership changes are for `tam peers [--all] [--json]` (`peers.rs` in
   `tam-cli`: the caller is the member of `$TAM_AGENT_ID`, else of the cwd;
@@ -560,7 +563,10 @@ adopt). `tam-cli` depends on all three.
 - **Reports to the starter (#104, #114)** — `tam-daemon/src/daemon/reports.rs`,
   a child module of `daemon.rs` as `snooze.rs`: what the starter of a member is
   told of its agent, as a message from the member (`MessageInfo::report`:
-  `ReportKind`, `MessageSent.report`; printed `from tam`, no reply line). A turn
+  `ReportKind`, `MessageSent.report`; printed `from tam`, no reply line). The
+  chat that supervises its project is told the same (#116: `told_of`, the
+  starter then the supervisor, once when it is both): what follows is kept for
+  each of them apart (`Followed::told`, a `Recipient` each). A turn
   that ended (`Stop`: its last message, `MAX_QUOTE` characters at most, else a
   `tam result` command; one line when it wrote to its starter in that turn) or
   failed (`StopFailure`); a question (`snooze::Need::Question`, decided in the
@@ -576,23 +582,26 @@ adopt). `tam-cli` depends on all three.
   last; `Asked`. Told: every turn but those whose prompt is the user's
   (`by_user`, from `handle_inbox_hook`) unless the starter is owed a result
   (`owed`; after a restart `Ledger::owes_result`: no `finished` report since it
-  last wrote to the member). `Kill`, `DropTask`, `RunAgent`, `WaitAgents` and
+  last wrote to the member; a member made in a project owes its supervisor a
+  first one). `Kill`, `DropTask`, `RunAgent`, `WaitAgents` and
   `Seen` have `from`: the starter is not told what it did itself; a wait of its
   holds the report of each member that is where it wants it, others or not, for
   30 × `SETTLE` after its last look (`report_waited`; the wait of a client that
   hung up is over: `hung_up`), and `Seen` (sent by `tam result`, `tam wait
   --json`, `tam msg --wait` on a response, once printed) ends it, unless the
   agent is busy. A prompt an agent starts another on (`RunAgent.from`,
-  `Agent::awaits_given_prompt`) is not the user's: no wake of a snooze, no chat
+  `Agent::takes_given_prompt`: the first that is no message, as one that waited
+  for the agent is taken before it) is not the user's: no wake of a snooze, no chat
   turn, the hop chain goes on. Loop guard: a report has the hop of the turn it
   tells (`Inbox::report_hop`), so a round trip is one hop; it counts in the rate
-  limit; over either it stays due (`report.held` in the log; past the hops
-  already at its start, `Running.held` has `tam new` tell the starter to wait
+  limit (neither with a project's supervisor); over either it stays due
+  (`report.held` in the log; past the hops already at its start, `Running.held` has `tam new` tell the starter to wait
   itself). The user's prompt resets the chains of an agent and of all it started
   (`reset_chains`). A report nobody got yet is taken back
   (`Ledger::withdraw_message`: `MessageWithdrawn`, the message leaves the folded
-  state) by a newer one (`replaced_by`), by `Seen`, or once its question is over
-  (`question_over`); not one handed to an inbox hook.
+  state) by a newer one (`replaced_by`), by `Seen`, once its question is over
+  (`question_over`) or its recipient dropped the member (`report_dropped`); not
+  one handed to an inbox hook.
 - **Questions from the command line (#114)** — `tam ask` (`tam-cli/src/ask.rs`:
   `list`, the default, `read`, `answer`), over the same `Answer`: questions
   only, whoever runs it, never a permission nor a plan. A name is an open
@@ -606,11 +615,11 @@ adopt). `tam-cli` depends on all three.
   with a digit) says whether options go by number, for that parser and for the
   text `tam ask read` and the starter's report print. `Answer.from`
   (`Client::from`) makes the answer an agent's: `daemon/ask.rs` takes it from
-  the asker's starter alone (`Ledger::starter_id`; a `from` that names nobody
-  is refused), for questions alone, not while the asker is viewed, within the
+  those told of the asker alone (`is_told_of`: its starter, its project's
+  supervisor; a `from` that names nobody is refused), for questions alone, not while the asker is viewed, within the
   loop guard and the rate limit (`agent_sends`, shared with `send_message`; the
   asker gets the hop). It is not the user's word (`user_answered` is: a snooze
-  ends, a chat has a turn); the starter is owed that turn's result
+  ends, a chat has a turn); who answered is owed that turn's result
   (`agent_wrote`); the asker is told whose answer it got
   (`peers::answered_by`) at the `PostToolUse` of that `AskUserQuestion`,
   unless its `tool_input.answers` are not those sent: the user's came first.
@@ -715,12 +724,14 @@ adopt). `tam-cli` depends on all three.
   waits on), how many messages wait for the agent, and when a chat in its
   last day closes. Without an agent
   there is no screen: `tui/triage.rs` says how its last run ended (`GetTask`
-  runs) or what is wrong with its worktree, its branch against the default
-  branch with its diff stat, and its latest messages (`ListMessages`, then
+  runs) or what is wrong with its worktree, its branch against the one its work
+  goes to with its diff stat, and its latest messages (`ListMessages`, then
   `MessageSent`/`MessageDelivered`). `tui/branch.rs` asks git, read-only
   with `GIT_OPTIONAL_LOCKS=0`, off the UI thread, one worktree at a time
   (`App::branch_due`: the focused member every 10s, the others every 60s for
-  the task list, any after its state changes). `BranchState::merged`
+  the task list, any after its state changes). It compares with the default
+  branch, or with that of the member's project where the repository has it
+  (`branch::latest`). `BranchState::merged`
   (`branch::is_merged`; the BRANCH cell, the triage): every commit ahead is
   in the base by patch (`rev-list --cherry-pick`), or none is ahead and the
   branch's reflog has a commit since its last reset or `checkout -B` (a branch just created
@@ -908,11 +919,14 @@ adopt). `tam-cli` depends on all three.
   member first (main checkout, directory free and not shared, branch not checked
   out elsewhere, start point present: `worktree::check_add`), then create them
   in order (`worktree::add`: local branch, else `origin/<branch>`, else a new
-  branch from `source` or the default one: `origin/<default>` when the local
-  one is strictly behind it or missing, else the local one
-  (`worktree::default_start`, #113; `--no-track`; diverged:
-  `diverged_default`, which the client says, `repos::diverged_notes`); it
-  reports whether it created the branch, and what git leaves when it fails: the worktree on a failing
+  branch from `worktrees::Base`: `source`, else the branch of the task's project
+  (but for that branch itself; a repository without it is refused, saying how to
+  make it), else the default one. A branch stands for `origin/<it>` when the
+  local one is strictly behind that or missing, else for the local one
+  (`worktree::branch_start`, #113; `--no-track`; diverged: `check_new` says so,
+  in `Response::Task.notes`, which the client prints); it
+  reports whether it created the branch, whether that one is new (`Added::new_branch`: none of that name
+  here nor on a remote), and what git leaves when it fails: the worktree on a failing
   `post-checkout` hook, the branch alone when the directory cannot be
   created). A failure, or a ledger write that fails (a drop may
   claim a joined task meanwhile: checked again), undoes what was created
@@ -1198,15 +1212,7 @@ adopt). `tam-cli` depends on all three.
   and reply `Brief { task, brief: TaskBrief }`; `TaskInfo` does not carry
   it. The `SessionStart` note (`peers::session_note`) adds the brief, the
   heading to write under, the scratch directory, and the peers' worktrees
-  the agent can read: those granted at its spawn (`Agent::readable`), not
-  later joiners. Claude agents get `provider::TaskAccess` in the
-  `--settings` JSON (`claude_access_settings`): `additionalDirectories` (the
-  task directory, the peers' existing worktrees) and `deny` of
-  `Edit(//<peer>/**)`. Not `--add-dir`: variadic, it would take the prompt
-  as a directory. Claude restores neither on `--resume`: every spawn passes
-  them (`provider::grants_access`: Claude and pi, not a test's plain
-  program). pi agents get the peers' worktrees in tam's extension's flag,
-  which refuses pi's `edit` and `write` there (see pi).
+  the agent can read (see What an agent may reach).
   CLI (`tam-cli/src/brief.rs`): `tam new --brief REF` (set after
   `CreateMembers`, before the agents start), `tam brief [NAME] [--set REF |
   --local] [--json]`, and `tam peers` shows it. `[[brief.patterns]]`
@@ -1222,17 +1228,47 @@ adopt). `tam-cli` depends on all three.
   the `brief.md`s written in there too (`retire`, at any depth: `from-*` in
   `from-*`). A directory without a marker was made by hand before the task first
   needed it: the task's.
-- **Merge and split** — `MergeTasks { into, from, name }` (`tam merge INTO FROM...
+- **What an agent may reach (#25, #116)** — `provider::TaskAccess { dirs,
+  writable, read_only, rules }`, by `DaemonState::access` (`daemon/access.rs`): a
+  member, its task's directory and its peers' worktrees (read only); in a
+  project, the project's directory (read only, but for a chat: a rule holds for
+  a whole session, in which it may come to supervise); the chat that supervises
+  it, that directory (writable), the tasks' own and worktrees and the other
+  chats' checkouts (read only). Given at every spawn, Claude's `--settings` JSON
+  (`claude_access_settings`): `additionalDirectories`, `allow` and `deny` of
+  `Edit(//<dir>/**)`, and the `rules` of its project in `allow` (see The
+  project's branch and rules). Not `--add-dir`: variadic, it would take the prompt as a
+  directory. Claude restores none of it on `--resume` (`provider::grants_access`:
+  Claude and pi, not a test's plain program). pi agents get the read only ones
+  in tam's extension's flag, which refuses pi's `edit` and `write` there (see
+  pi).
+  What comes later (a peer joins, a task its project) is not asked of the user
+  either: `access::granted` answers a `PermissionRequest` at its `HookEvent`
+  (`Response::HookOutput`, printed by `tam hook-notify`) before the agent shows
+  as blocked, when it asks for nothing but a file there (`answer::granted`:
+  Claude's file tools, never a command; the path resolved, links followed)
+  for want of a permission (`lacks_permission`: Claude then offers to give it, in
+  `permission_suggestions`; a request that an `ask` rule raises for a file in a
+  directory of the session comes without an offer, and is the user's), with all
+  of the access for the rest of the session (`updatedPermissions`:
+  `addDirectories`, the rules). In the log: `access.given`. Known limits: in a
+  directory the session has not, the offer is there also when an `ask` rule of
+  the user's matches the file, so that first request is answered all the same;
+  in auto mode Claude asks nothing, so it reads there at once, and the rule
+  against edits comes at its next start, as pi's does.
+- **Merge and split** — `MergeTasks { into, from, name, by }` (`tam merge INTO FROM...
   [--name NAME]`; `name` is #122's, protocol 8)
-  and `SplitMember { member, name }` (`tam split TASK/MEMBER [NAME]`, by default
+  and `SplitMember { member, name, by }` (`tam split TASK/MEMBER [NAME]`, by default
   named after the member's branch) move members between tasks: one ledger
   append (`Ledger::merge_tasks`: a `MemberMoved` per member of each `from` task,
   then its `TaskDropped`, then `TaskRenamed` for another name than INTO's: a new
   one, or a `from` task's, free by then; `State::rename_task` rewrites the kept
   events, so compaction writes the new name only and no rename;
   `Ledger::split_member`: `TaskCreated`, `MemberMoved`),
-  no git, agents keep running. A moved member joins last: no member already in
-  the task is renamed. Compaction must fold a member whose first task is gone:
+  no git, agents keep running. A merge into another project moves tasks there:
+  for an agent, the rule of `PlaceInProject` (`may_not_merge`). A moved member
+  joins last: no member already in the task is renamed. Compaction must fold a
+  member whose first task is gone:
   `State::move_member` rewrites its kept `MemberAdded` to name its current task,
   keeps only its latest `MemberMoved` (a move into its own task, as a compacted
   ledger has, puts it last again: join order, so short names), and lowers the
@@ -1251,21 +1287,21 @@ adopt). `tam-cli` depends on all three.
   Reply `Moved` (tasks, moved ids, labels before, members told; JSON
   `schema::Moved`). Running Claude agents of the members involved are told
   without being woken: `DaemonState::peer_changes` keeps what changed
-  (`peers::Merge`: `here`, `away`; `split_away`, `split_off`), and their next
-  `UserPromptSubmit` or `PostToolUse` (not a subagent's: payload `agent_id`) gets
-  `HookContext` with it and `peers::session_note` (`peers::change_note`); a
-  `SessionStart` or the agent's exit forgets it. A member that joins
+  (`Change`s, `note_change`; `peers::Merge`: `here`, `away`; `split_away`,
+  `split_off`), and their next `UserPromptSubmit` or `PostToolUse` (not a
+  subagent's: payload `agent_id`) gets `HookContext` with it and the note of a
+  session start as it is then (`DaemonState::session_note`, unless none of the
+  changes calls for it: `Change::with_note`); a `SessionStart` or the agent's
+  exit forgets it. A member that joins
   (`CreateMembers { join }`, `AdoptWorktree { join }`) is told of the same way to
   the agents of the members before it (#122: `note_joined`, `peers::joined`). Names through a merged task stop resolving; member ids do not. Briefs
   (#25): the target keeps its brief, a source's `BriefSet` goes with its task,
   and a task split off starts with the local brief. The directories move at once
   (`merge_task_dirs`: see Brief and task directory), the new task's is made
-  (`ensure_moved_dirs`): the note names it, and where a source's went. A Claude
-  agent keeps what its spawn granted (task directory, readable worktrees:
-  `Agent::readable`, which `change_note` passes on, so the note says which peers
-  it can read) until its next start: known limit, it asks before it uses the
-  directory of the task it moved to, or its own task's under another name (a
-  link left at the old path would not help: Claude resolves it). A drop
+  (`ensure_moved_dirs`): the note names it, and where a source's went. What an
+  agent may read follows it (see What an agent may reach); known limit: Claude
+  asks before it writes in the directory of the task it moved to, or its own
+  task's under another name, until its next start. A drop
   of one member checks under its claim that the member is still in the task it
   claimed.
 - **Chats (#63, tracking #70)** — an agent session on a repository's main
@@ -1310,8 +1346,8 @@ adopt). `tam-cli` depends on all three.
   `ChatTurn` at a `UserPromptSubmit` the user typed (`handle_inbox_hook`,
   `inbox::prompt_origin`), `ChatInfo::last_turn_at`.
   What does not apply: worktree creation, reconciliation and health, repair,
-  adopt, drop, brief and task directory, `TaskAccess` (`member_access` is
-  members only), merge and split. Its start note is its own
+  adopt, drop, brief and task directory, merge and split; nor `TaskAccess`, but
+  in a project. Its start note is its own
   (`peers::chat_note`). Answers, screen, keys, attach and the inbox go by agent id:
   unchanged. Messages: `SendMessage.to` takes a chat's id or name after every
   other kind of target (`Ledger::resolve_recipient`: a target naming a task
@@ -1490,8 +1526,9 @@ adopt). `tam-cli` depends on all three.
   opened there, the one selected when the filter is emptied).
 - **Projects (#116)** — a goal: a name, the chat that supervises it, and the
   tasks, chats and shells that are part of it (`ProjectInfo { id, name,
-  supervisor, created_at, snooze }`; `project`, its id, on `TaskInfo`,
-  `ChatInfo` and `ShellInfo`). Protocol 9. In the ledger
+  supervisor, created_at, snooze, file, max_agents }`; `project`, its id, on
+  `TaskInfo`, `ChatInfo` and `ShellInfo`). Protocol 9, 10 for what its
+  supervisor does. In the ledger
   (`ledger/projects.rs`, a child module as `daemon/projects.rs` is):
   `ProjectCreated`, `ProjectChanged` (both with all of `ProjectSettings`, so
   compaction keeps the latest), `ProjectClosed`, `ProjectSnoozed`/
@@ -1512,7 +1549,8 @@ adopt). `tam-cli` depends on all three.
   (`Ledger::supervised_by`); a chat's autoclean clock starts again when it
   joins or leaves a project or no longer supervises one (`placed_at`). Closing
   forgets the project alone. What agents may do: `daemon/projects.rs`'s head;
-  a guard as `tam ask`'s, on `from`. A project is an `Entry` like a task and a
+  a guard as `tam ask`'s, on `from` (in `DropTask` too: the one that supervises
+  drops its project's tasks, never with `--force`). A project is an `Entry` like a task and a
   chat, so a snooze is `daemon/snooze.rs`'s: asleep, so are all its agents
   (`is_snoozed`), and any of them wakes it; not what joins it, which its own
   agents add meanwhile.
@@ -1525,6 +1563,82 @@ adopt). `tam-cli` depends on all three.
   what the daemon lists with its projects: `ps::ps` prints a row per project
   and the rest, `tam ps PROJECT` its content alone; `ps --json` keeps
   everything, with `project` (its name) on each entry and `projects`.
+- **The project's supervisor (#116)** — the agent of the chat that supervises:
+  tam tells it what it decides and what it leaves to the user, wakes it with
+  what happens, and bounds what it starts. `tam-daemon/src/project.rs`: the
+  project's file, `projects/<id>/project.md` next to the ledger (by the id: a
+  name changes), its memory: made with the project or when first needed
+  (`ensure`; a template nobody wrote in follows the name), kept in
+  `projects/.dropped/<name>-<date>/` when the project closes if anything was
+  written in it (`retire`, the reply's `kept`); the notes: `supervisor_note`
+  (role, what is in the project now, the user's own `supervisor.md` next to the
+  config, whole or as a path to read: `Instructions`) under `MAX_NOTE`
+  characters, since Claude replaces an `additionalContext` over 10,000 by a file
+  it does not say to read; `member_note`; `quiet_text`. Told at a
+  `SessionStart`, and as a `Change` when a chat comes to supervise, a task or
+  chat is put in or taken out (`daemon/projects.rs`: `tell_entry`), and to the
+  supervisor what others do in it (`tell_supervisor`: never what it did itself,
+  nor what a report tells). Changes told with a note stay under Claude's limit
+  too (`peers::told`, `MAX_CONTEXT`): the oldest make room.
+  `daemon/supervisor.rs`: it and the project's agents write to each other
+  without the hop limit nor the rate (`unlimited`), and its word resets the
+  chains as the user's does (`reached`); not the user's word otherwise. What an
+  agent ends, fails or asks is with it rather than with the user
+  (`AgentDetail::with_supervisor`, `waits_with`) as long as its agent runs with
+  tam's hooks and is told of it, or about to be (`reports::is_supervisors`):
+  never a permission, a turn the user prompted, a guessed `ready`, nor a
+  question `tam ask` cannot answer. Then no notification and no wake of a
+  snooze, nor for a crash it is told of (`crash_is_supervisors`); clients show
+  `TaskStatus::WithSupervisor` (dim, not `needs_attention`). `watch_waits`, each
+  second, tells clients when it comes back to the user, and notifies if the
+  supervisor ended by itself (`Supervision::lost`); what then ends the snooze is
+  kept meanwhile (`slept_through`, `wake_returned`, before the notifications).
+  Woken, never polling: the reports of every agent of the project, then once
+  nothing runs any more (`watch_quiet`, `ReportKind::Quiet`, from the project's
+  id): no other agent at work or with messages coming, itself at its prompt,
+  unseen, its last turn not the user's, for `QUIET` (60 s, `Daemon::quiet_after`
+  in tests); once, until another of its agents has work (`has_work`).
+  How many agents run at once (`max_agents`: `ProjectSettings::agents`, else
+  `[project] agents`, 4, read again every 10 s and at each start by an agent,
+  before the lock: `read_agent_limit`; `AgentLimit`, `Daemon::project_agents` in
+  tests): `no_room` refuses an agent's
+  `CreateMembers { starts }` and `RunAgent` before anything is made; the user's
+  starts count, and are never refused; the supervisor's own does not count.
+- **The project's branch and rules (#116)** — `ProjectSettings::{branch, rules}`,
+  changed with `ChangeProject` (`ProjectChange::{Branch, Rules}`).
+  The branch (`tam project set --branch`, which the supervising agent may run
+  too) is a name, the same in each repository: checked for shape alone
+  (`project::branch`), looked for where a task starts from it
+  (`worktrees::Base::missing`). tam neither makes nor merges it: the supervisor
+  does, from `project::branch_note` (where to merge, the three checks before
+  each merge, the pull requests at the end), told with its role and at its next
+  step when the branch changes, by its own doing too; the agents of the tasks get
+  `target_note`, unless they are on that branch.
+  The rules (`tam project allow`, refused to every agent) are Claude's permission
+  rules, `ProjectRules { tasks, supervisor }`, two lists that share nothing:
+  other chats, and pi, get none. `project::rule` takes what Claude reads as one
+  (it skips any other by itself, and says so on that agent's screen alone; the
+  hooks of the same `--settings` stay). `{branch}` is the member's recorded
+  branch (`rules_on`). An agent may make a task on a branch it names, a release
+  one too, so a rule with it is only given for a branch that tam made with the
+  worktree (`MemberAdded.new_branch`, `Ledger::has_new_branch`: the daemon's word,
+  never in a request; absent, so no, for a worktree adopted or recorded by an
+  older tam). It has to hold in each repository of the task
+  (`access::another_branch`): its agents have each other's worktrees in their
+  sessions, and Claude (2.1.358) takes an allowed command after a `cd` there in an
+  earlier call (a `cd` out of the session's directories is refused, in auto mode
+  undone). So when a repository that has a branch of that name from before joins the
+  task of an agent started with such a rule, `access::granted` leaves it to the user
+  whether that agent goes there. Known limits: a clone or a submodule inside a
+  worktree, and that user's yes for the session, to a question that names the file
+  alone.
+  It is left out too for the default branch, which one tam made may be by now, and
+  for one whose name could mean something else in a command (`is_plain`: `+main`,
+  `heads/main`, `a;b`); in a supervisor's list it is refused: that agent sets the
+  project's branch, so it would widen what it may do. Given at a start
+  (`access::rules`, before the lock: git says which branch is the default one) and
+  kept with the agent (`Agent::rules`): what a note says it may do is what it was
+  started with, never what changed since.
 - **Projects in the dashboard (#116)** — `tui/projects.rs`. `App::projects`, from
   `ListProjects` at start, then the events. The list shows one view at a time:
   `App::project` is the open one's id, `None` the main view.
@@ -1676,7 +1790,8 @@ adopt). `tam-cli` depends on all three.
   `ShellInfo::last_output_at` (milliseconds, from its `Pty`, as of the reply: no
   event is sent for it). `Scrollback.from` (`Client::from`) makes it an agent's:
   `DaemonState::refuse_reading` gives it shells alone, those of its task's members,
-  or a chat's checkout's; the dashboard sends none. A guard, like `tam ask`'s. The
+  or a chat's checkout's, or its project's when it supervises one; the dashboard
+  sends none. A guard, like `tam ask`'s. The
   start notes name the command (`peers::MEMBER_SHELLS`, `CHAT_SHELLS`), `tam
   peers` lists the shells (`shell::listed`, `ps`'s wording). The log's `cli` line
   gets counts only (`activity::note`).
@@ -1904,6 +2019,27 @@ cargo test
   dialogs, the footer and help, every mode), `log.rs`. Making one, with a chat of
   its own or not, what is created inside, an agent that cannot start: by hand in
   the sandbox, against a live daemon and `scripts/demo/bin/claude`.
+- The project's supervisor: `project.rs` (the file made, kept and retired, the
+  config, the user's instructions, the note under Claude's limit in the worst
+  case), `peers.rs` (the changes told with one, the oldest left out),
+  `answer.rs` (what tam answers for and what it does not: links, `..`,
+  commands, a file in reach), `daemon/supervisor.rs` (what a refusal
+  says), the daemon's `tests/supervisor.rs` (`World`: what it is told of agents
+  it did not start, both told of what an agent started, no limits, the wake-up
+  once, how many agents at once, what is the user's again without it, a snoozed
+  task (what ends the snooze and what does not), what it may drop, what others do in the project, the notes of agents
+  that run, its shells, its file and what it reads; its branch: whose tasks start
+  from it and where, a repository without it, the remote's copy ahead or
+  diverged, who is told; its rules: refused, given at the next start, to whom,
+  on which branches, in each repository of the task and one that joins later, what
+  the notes say meanwhile), `ledger.rs` (a branch tam made: kept across
+  compaction, a merge and a split), the CLI's `peers.rs`,
+  `ask.rs` and `tests/supervisor.rs` (the real `tam` as its agent), `ui.rs` and
+  `task.rs` (what waits for it), `tests/project_branch.rs` (`set --branch`,
+  `allow`, what `show` and `ps` say of them), `tui/branch.rs` and
+  `tui/projects.rs` (compared with the project's branch). A real Claude
+  supervising, and one in auto mode that a rule lets push: by hand in the
+  sandbox.
 - Projects: `ledger/projects.rs` (folding and compaction, a chat made with its
   project in one write, close, the supervisor and its clock, a snooze, merge
   and split, names, a lost line), the daemon's `tests/projects.rs` (`World`:

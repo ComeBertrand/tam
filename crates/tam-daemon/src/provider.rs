@@ -203,7 +203,7 @@ pub struct ClaudeProvider {
     /// Shell command the injected inbox hooks run (`tam inbox-wait`), with
     /// `hook_command`. `None`: messages are typed into the PTY instead.
     inbox_command: Option<String>,
-    /// Directories the agent may reach outside its worktree.
+    /// What the agent is given beyond the directory it runs in.
     access: Option<TaskAccess>,
     /// The directory of the plugin that has tam's skill (see `skill`).
     plugin: Option<PathBuf>,
@@ -879,9 +879,9 @@ const PI_TRUST_QUESTION: &str = "Trust project folder?";
 /// folder. Nothing of it is answered through tam (no `Ask`): the user
 /// types into the agent. The context use comes with the extension's
 /// reports (pi's session file has the tokens but not the model's limit).
-/// A member's agent gets its `TaskAccess` as the extension's flag: pi
+/// An agent gets its `TaskAccess::read_only` as the extension's flag: pi
 /// reaches any directory already, and the extension refuses its `edit` and
-/// `write` tools in the read-only ones (its bash still writes there).
+/// `write` tools there (its bash still writes there).
 pub struct PiProvider {
     /// The executable the extension runs (`hook-notify`, `inbox-wait`).
     /// `None` (`current_exe` failed): no extension, so no hooks.
@@ -889,7 +889,7 @@ pub struct PiProvider {
     /// The directory the extension is written in
     /// (`$XDG_DATA_HOME/tam/agents`).
     agents: Option<PathBuf>,
-    /// The other members' worktrees (`TaskAccess::read_only`).
+    /// Where its `edit` and `write` are refused (`TaskAccess::read_only`).
     read_only: Vec<PathBuf>,
     /// What one agent's start found on disk ([`PiProvider::prepare`]),
     /// before the daemon's state lock was taken: `build_command` reads no
@@ -1310,20 +1310,44 @@ pub fn resolve(name: &str) -> Box<dyn Provider> {
     }
 }
 
-/// Directories a member's agent may reach outside its worktree: its task's
-/// directory (brief, scratch), and the other members' worktrees, read only.
+/// What an agent is given beyond the directory it runs in
+/// (`daemon/access.rs`): other directories (a member: its task's, with brief
+/// and scratch, and the other members' worktrees, read only; more in a
+/// project), and its project's rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskAccess {
     /// Read, and written as the agent's permission mode allows.
     pub dirs: Vec<PathBuf>,
+    /// Those of `dirs` written without asking.
+    pub writable: Vec<PathBuf>,
     /// Read, never written.
     pub read_only: Vec<PathBuf>,
+    /// What the user lets the agents of its project do without asking, as
+    /// Claude's settings take it (`ProjectInfo::rules`).
+    pub rules: Vec<String>,
 }
 
-/// Whether the agent `name` is given a member's `TaskAccess`: Claude, in
-/// its settings (directories added, edits denied), and pi, to tam's
-/// extension (its `edit` and `write` tools refused in the read-only
-/// directories). Not a test's plain program.
+impl TaskAccess {
+    pub fn readable(&self) -> impl Iterator<Item = &PathBuf> {
+        self.dirs.iter().chain(&self.read_only)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.readable().next().is_none() && self.rules.is_empty()
+    }
+}
+
+/// The path of an `Edit` rule of Claude's for all that is below `dir`. Such a
+/// rule holds for its file tools, and the file commands it recognises in Bash.
+/// An absolute path has two slashes there: `//path`.
+pub fn claude_below(dir: &Path) -> String {
+    format!("/{}/**", dir.display())
+}
+
+/// Whether the agent `name` is given its `TaskAccess`: Claude, in its settings
+/// (directories added, edits there allowed or denied, its project's rules),
+/// and pi, to tam's extension (its `edit` and `write` tools refused in the
+/// read-only directories). Not a test's plain program.
 pub fn grants_access(name: &str) -> bool {
     matches!(name, "claude" | "pi")
 }
@@ -1332,9 +1356,8 @@ pub fn grants_access(name: &str) -> bool {
 /// (`handle_run_agent`, `handle_spawn`): what it does on disk is done here,
 /// never under the lock. For a Claude agent, the plugin with tam's skill is
 /// written; for a pi agent, its extension is written and the file of the
-/// session it resumes is found. The access a member's agent gets is added at
-/// the spawn ([`Prepared::provider`]: known under the lock), and touches no
-/// file.
+/// session it resumes is found. The access the agent gets is added at the
+/// spawn ([`Prepared::provider`]: known under the lock), and touches no file.
 pub struct Prepared {
     name: String,
     pi: Option<PiProvider>,
@@ -1370,8 +1393,8 @@ impl Prepared {
         }
     }
 
-    /// The provider the agent runs with, for a member that may reach
-    /// `access` (see [`grants_access`]).
+    /// The provider the agent runs with, given `access` if it takes it (see
+    /// [`grants_access`]).
     pub fn provider(self, access: Option<TaskAccess>) -> Box<dyn Provider> {
         match (self.pi, self.name.as_str()) {
             (Some(pi), _) => Box::new(PiProvider {
@@ -1389,34 +1412,31 @@ impl Prepared {
 }
 
 /// `settings` (the `--settings` JSON, if any) with `access` added: Claude's
-/// additional working directories, which it reads without asking, and a
-/// rule denying edits to the read-only ones (its file tools, and the file
-/// commands it recognises in Bash). Paths in rules are absolute: `//path`.
+/// additional working directories, which it reads without asking, and rules
+/// that allow edits in the writable ones and deny them in the read-only ones,
+/// then the project's.
 pub fn claude_access_settings(
     settings: Option<String>,
     access: Option<&TaskAccess>,
 ) -> Option<String> {
-    let Some(access) = access.filter(|a| !a.dirs.is_empty() || !a.read_only.is_empty()) else {
+    let Some(access) = access.filter(|a| !a.is_empty()) else {
         return settings;
     };
     let mut settings: Value = match settings {
         Some(json) => serde_json::from_str(&json).expect("settings are JSON"),
         None => serde_json::json!({}),
     };
-    let dirs: Vec<String> = access
-        .dirs
-        .iter()
-        .chain(&access.read_only)
-        .map(|d| d.display().to_string())
-        .collect();
-    let deny: Vec<String> = access
-        .read_only
-        .iter()
-        .map(|d| format!("Edit(/{}/**)", d.display()))
-        .collect();
+    let dirs: Vec<String> = access.readable().map(|d| d.display().to_string()).collect();
     settings["permissions"] = serde_json::json!({ "additionalDirectories": dirs });
-    if !deny.is_empty() {
-        settings["permissions"]["deny"] = serde_json::json!(deny);
+    let edits = |dirs: &[PathBuf]| -> Vec<String> {
+        let rules = dirs.iter().map(|d| format!("Edit({})", claude_below(d)));
+        rules.collect()
+    };
+    let allow = [edits(&access.writable), access.rules.clone()].concat();
+    for (behavior, rules) in [("allow", allow), ("deny", edits(&access.read_only))] {
+        if !rules.is_empty() {
+            settings["permissions"][behavior] = serde_json::json!(rules);
+        }
     }
     Some(settings.to_string())
 }
@@ -1520,15 +1540,17 @@ mod tests {
             plugin: None,
         };
         let access = TaskAccess {
-            dirs: vec![],
             read_only: vec![PathBuf::from("/w/web--feat")],
+            // pi has no such rules.
+            rules: vec!["Bash(git push)".into()],
+            ..TaskAccess::default()
         };
         let p = prepared.provider(Some(access));
         assert_eq!(p.name(), "pi");
         let cmd = p.build_command(Path::new("/tmp"), &[], None, None);
-        assert!(cmd
-            .get_args()
-            .any(|a| a.to_string_lossy() == r#"--tam-read-only=["/w/web--feat"]"#));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert!(args.contains(&r#"--tam-read-only=["/w/web--feat"]"#.into()));
+        assert!(!args.iter().any(|a| a.contains("git push")), "{args:?}");
     }
 
     fn pi_provider() -> (PiProvider, tempfile::TempDir) {
@@ -2462,6 +2484,7 @@ mod tests {
         let access = TaskAccess {
             dirs: vec![PathBuf::from("/data/tasks/feat")],
             read_only: vec![PathBuf::from("/w/web--feat")],
+            ..TaskAccess::default()
         };
         let p = ClaudeProvider {
             access: Some(access.clone()),
@@ -2492,6 +2515,23 @@ mod tests {
         assert_eq!(
             alone["permissions"]["additionalDirectories"],
             serde_json::json!(["/data/tasks/feat", "/w/web--feat"])
+        );
+        let project = PathBuf::from("/data/projects/p-1");
+        let supervisor = TaskAccess {
+            dirs: vec![project.clone()],
+            writable: vec![project],
+            read_only: vec![PathBuf::from("/w/web--feat")],
+            rules: vec!["Bash(gh pr merge *)".into()],
+        };
+        let settings = claude_access_settings(None, Some(&supervisor)).unwrap();
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["permissions"],
+            serde_json::json!({
+                "additionalDirectories": ["/data/projects/p-1", "/w/web--feat"],
+                "allow": ["Edit(//data/projects/p-1/**)", "Bash(gh pr merge *)"],
+                "deny": ["Edit(//w/web--feat/**)"],
+            })
         );
         assert_eq!(claude_access_settings(None, None), None);
         let none = TaskAccess::default();

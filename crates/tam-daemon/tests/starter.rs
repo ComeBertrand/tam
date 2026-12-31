@@ -53,7 +53,10 @@ async fn agents_are_told_who_started_whom() {
     assert!(text.contains(&started), "{text}");
     assert!(!text.contains(&joined.id), "{text}");
 
-    let close = Request::CloseChat { chat: chat.clone() };
+    let close = Request::CloseChat {
+        chat: chat.clone(),
+        from: None,
+    };
     other.chat(&close).await;
     let text = note(&fix.id).await;
     assert!(!text.contains("You were started"), "{text}");

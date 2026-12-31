@@ -74,7 +74,9 @@ fn heading(project: &Project) -> String {
     let info = &project.info;
     let chat = project.chats.iter().find(|c| c.info.id == info.supervisor);
     let chat = chat.map_or(info.supervisor.clone(), |c| describe(&c.info));
-    format!("Project '{}', supervised by chat {chat}", info.name)
+    let branch = info.branch.as_ref();
+    let branch = branch.map_or_else(String::new, |b| format!(" on branch '{b}'"));
+    format!("Project '{}'{branch}, supervised by chat {chat}", info.name)
 }
 
 /// `listing` as `tam ps` prints it, line by line: its tables that have rows,
@@ -600,6 +602,10 @@ mod tests {
             supervisor: supervisor.into(),
             created_at: 0,
             snooze: None,
+            file: format!("/d/projects/{id}/project.md").into(),
+            max_agents: 4,
+            branch: None,
+            rules: Default::default(),
         }
     }
 
@@ -690,6 +696,12 @@ mod tests {
         assert_eq!(
             heading(&checkout),
             "Project 'checkout', supervised by chat c-0000lead"
+        );
+        let mut branched = checkout.clone();
+        branched.info.branch = Some("goal".into());
+        assert_eq!(
+            heading(&branched),
+            "Project 'checkout' on branch 'goal', supervised by chat c-0000lead"
         );
         let own: Vec<&str> = checkout.own_shells().map(|s| &*s.id).collect();
         assert_eq!(own, ["sh-0000logs"]);

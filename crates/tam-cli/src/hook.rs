@@ -69,13 +69,19 @@ pub async fn notify(agent: Option<String>, socket: Option<PathBuf>, legacy_event
             let _ = writeln!(std::io::stdout().lock(), "{}", hook_output(&event, context));
         }
         // A permission request waits for the dashboard's answer, while
-        // Claude shows its own dialog (the first answer wins). Anything but
-        // an answer prints nothing: the dialog stays, nothing approved.
-        if event == "PermissionRequest" && matches!(reply, Ok(tam_proto::Response::Ok)) {
-            let wait = tam_proto::Request::WaitAnswer { agent_id, payload };
-            if let Ok(tam_proto::Response::HookOutput { output }) = client.send(wait).await {
-                let _ = writeln!(std::io::stdout().lock(), "{output}");
+        // Claude shows its own dialog (the first answer wins), unless tam
+        // answered at once: what it asks for is what tam lets it reach.
+        // Anything but an answer prints nothing: the dialog stays, nothing
+        // approved.
+        let answer = match reply {
+            Ok(tam_proto::Response::Ok) if event == "PermissionRequest" => {
+                let wait = tam_proto::Request::WaitAnswer { agent_id, payload };
+                client.send(wait).await
             }
+            reply => reply,
+        };
+        if let Ok(tam_proto::Response::HookOutput { output }) = answer {
+            let _ = writeln!(std::io::stdout().lock(), "{output}");
         }
     }
 }

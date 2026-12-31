@@ -4,7 +4,7 @@ use std::os::unix::process::CommandExt;
 use anyhow::{Context, Result};
 use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg, Termios};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tam_proto::{
     AgentInfo, AskAnswer, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Placed,
@@ -281,7 +281,7 @@ impl Client {
     /// A task and its run history. Errors if the task does not exist.
     pub async fn get_task(&mut self, name: &str) -> Result<(TaskInfo, Vec<RunInfo>)> {
         match self.send(Request::GetTask { name: name.into() }).await? {
-            Response::Task { task, runs } => Ok((*task, runs)),
+            Response::Task { task, runs, .. } => Ok((*task, runs)),
             Response::Error { message } => Err(script::error(ErrorKind::NotFound, message)),
             other => Err(unexpected("GetTask", other)),
         }
@@ -440,7 +440,8 @@ impl Client {
     /// or with `join` new members of the existing task `task`: all or
     /// nothing, git running in our environment. A new task is part of
     /// `project` (its id or name; by default that of the agent we are).
-    /// Returns the task.
+    /// `starts`: their agents are started next. Returns the task, and what the
+    /// user may not expect of the new worktrees.
     pub async fn create_members(
         &mut self,
         task: &str,
@@ -448,7 +449,8 @@ impl Client {
         source: Option<&str>,
         join: bool,
         project: Option<&str>,
-    ) -> Result<TaskInfo> {
+        starts: bool,
+    ) -> Result<(TaskInfo, Vec<String>)> {
         let request = Request::CreateMembers {
             task: task.into(),
             members,
@@ -458,9 +460,10 @@ impl Client {
             env: crate::repos::git_env(),
             from: self.from.clone(),
             project: project.map(str::to_string),
+            starts,
         };
         match self.send(request).await? {
-            Response::Task { task, .. } => Ok(*task),
+            Response::Task { task, notes, .. } => Ok((*task, notes)),
             other => Err(unexpected("CreateMembers", other)),
         }
     }
@@ -738,6 +741,7 @@ impl Client {
             into: into.into(),
             from: from.to_vec(),
             name: name.map(str::to_string),
+            by: self.from.clone(),
         };
         let mut moved = moved("MergeTasks", self.send(request).await?)?;
         let renamed = moved.tasks.first().is_some_and(|t| t.name != into);
@@ -751,6 +755,7 @@ impl Client {
         let request = Request::SplitMember {
             member: member.into(),
             name: name.map(str::to_string),
+            by: self.from.clone(),
         };
         moved("SplitMember", self.send(request).await?)
     }
@@ -908,7 +913,10 @@ impl Client {
     /// Close a chat (its agent stopped and waited for). Returns it as it
     /// was, its session to make it again.
     pub async fn close_chat(&mut self, chat: &str) -> Result<(ChatInfo, Vec<RunInfo>)> {
-        let request = Request::CloseChat { chat: chat.into() };
+        let request = Request::CloseChat {
+            chat: chat.into(),
+            from: self.from.clone(),
+        };
         Ok(chat_reply("CloseChat", self.send(request).await?)?)
     }
 }
@@ -944,7 +952,8 @@ impl Client {
     }
 
     /// The text of a shell's terminal: its history, then its screen, wrapped
-    /// lines joined. An agent reads those where it works only.
+    /// lines joined. Refused to an agent for a shell that is neither where it
+    /// works nor in the project it supervises.
     pub async fn shell_text(&mut self, id: &str) -> Result<String> {
         let request = Request::Scrollback {
             id: id.into(),
@@ -1050,19 +1059,23 @@ impl Client {
         }
     }
 
-    /// Close a project: what is in it stays. Returns it as it was.
-    pub async fn close_project(&mut self, target: &str) -> Result<ProjectInfo> {
+    /// Close a project: what is in it stays. Returns where its file is kept,
+    /// if somebody wrote in it.
+    pub async fn close_project(&mut self, target: &str) -> Result<Option<PathBuf>> {
         let request = Request::CloseProject {
             project: target.into(),
             from: self.from.clone(),
         };
-        project("CloseProject", self.send(request).await?)
+        match self.send(request).await? {
+            Response::Project { kept, .. } => Ok(kept),
+            other => Err(unexpected("CloseProject", other)),
+        }
     }
 }
 
 fn project(request: &str, response: Response) -> Result<ProjectInfo> {
     match response {
-        Response::Project { project } => Ok(*project),
+        Response::Project { project, .. } => Ok(*project),
         other => Err(unexpected(request, other)),
     }
 }
@@ -1088,7 +1101,7 @@ fn listed(request: &str, response: Response) -> Result<Listed> {
     match response {
         Response::Task { task, .. } => Ok(Listed::Task(*task)),
         Response::Chat { chat, .. } => Ok(Listed::Chat(chat)),
-        Response::Project { project } => Ok(Listed::Project(project)),
+        Response::Project { project, .. } => Ok(Listed::Project(project)),
         other => Err(unexpected(request, other)),
     }
 }

@@ -126,6 +126,54 @@ pub enum ProjectCommand {
         #[arg(long, value_name = "CHAT", group = "change")]
         supervisor: Option<String>,
 
+        /// How many of its agents may run at once, the one that supervises it
+        /// apart (default: [project] agents in the config, else 4): past
+        /// that, its agents start no other. What you start counts, but is
+        /// never refused
+        #[arg(long, value_name = "N", group = "change",
+            value_parser = clap::value_parser!(u32).range(1..))]
+        agents: Option<u32>,
+
+        /// Give it a branch, the same name in each repository it changes: the
+        /// tasks started in it from then on start from it, to be merged there
+        #[arg(long, group = "change", conflicts_with = "no_branch")]
+        branch: Option<String>,
+
+        /// Take its branch away: its tasks start from the default branch
+        #[arg(long, group = "change")]
+        no_branch: bool,
+
+        /// Output as JSON (see README, Scripting)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Let a project's agents do something without asking you
+    ///
+    /// RULE is a permission rule as Claude Code's settings take it: a tool,
+    /// alone or with what it may be used for. The agents of the project's
+    /// tasks get it when they start (those that run now, at their next
+    /// start), and tam project show lists what they have. Your own settings
+    /// still hold: what they deny stays denied. Only you allow something: no
+    /// agent does.
+    Allow {
+        /// The project's name or id
+        name: String,
+
+        /// A rule, in quotes: 'Bash(gh pr create *)'. {branch} in it is the
+        /// branch tam made for the agent's task: 'Bash(git push origin
+        /// {branch})'. Not given where there was one of that name before
+        #[arg(value_name = "RULE", required = true)]
+        rules: Vec<String>,
+
+        /// Give it to the agent that supervises the project instead
+        #[arg(long)]
+        supervisor: bool,
+
+        /// Take these rules away again
+        #[arg(long)]
+        off: bool,
+
         /// Output as JSON (see README, Scripting)
         #[arg(long)]
         json: bool,
@@ -133,7 +181,8 @@ pub enum ProjectCommand {
 
     /// Close a project: what is in it stays, on its own
     ///
-    /// No task, chat or shell is closed and no agent stops.
+    /// No task, chat or shell is closed and no agent stops. The project's file
+    /// is kept if anything was written in it.
     Close {
         /// The project's name or id
         name: String,
@@ -200,8 +249,9 @@ pub enum Commands {
         #[arg(required_unless_present = "join")]
         name: Option<String>,
 
-        /// Branch from a specific ref (default: the repository's default branch,
-        /// origin's when the local one is only behind it)
+        /// Branch from a specific ref (default: the branch of the project the
+        /// task is part of, if it has one, else the repository's default
+        /// branch; origin's when the local one is only behind it)
         #[arg(short, long)]
         source: Option<String>,
 
@@ -611,8 +661,9 @@ pub enum Commands {
     ///
     /// Questions only: what an agent asks its user to approve, a permission
     /// or a plan, is answered in its terminal (tam attach). You answer any
-    /// question; an agent only those of the agents it started. Exit status:
-    /// 0 done, 1 refused, 3 no such question or agent, 5 daemon unreachable.
+    /// question; an agent only those of the agents it started, or of the
+    /// project it supervises. Exit status: 0 done, 1 refused, 3 no such
+    /// question or agent, 5 daemon unreachable.
     #[command(args_conflicts_with_subcommands = true)]
     Ask {
         /// Output the list as JSON (see README, Scripting)

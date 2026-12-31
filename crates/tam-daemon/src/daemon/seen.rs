@@ -78,13 +78,13 @@ pub(super) async fn handle_seen(
         if from.is_none() {
             state.seen_by_user(id, "shown");
         }
-        // Busy in the background, it has another turn to come: the agent that
-        // started it still waits for the result of that one.
+        // Busy in the background, it has another turn to come: those told of
+        // it still wait for the result of that one.
         if state.agents.get(id).is_some_and(Agent::is_busy) {
             continue;
         }
         if let Some(reader) = &reader {
-            if state.ledger.starter_id(id) == Some(reader) {
+            if state.is_told_of(reader, id) {
                 state.result_read(id, reader);
             }
         }

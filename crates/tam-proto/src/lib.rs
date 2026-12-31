@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Protocol version. Increment on any breaking wire format change.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// What an agent is doing right now.
 /// Agents that exit (successfully or with error) are cleaned up immediately —
@@ -104,6 +104,12 @@ pub struct AgentDetail {
     /// new for them. `false` in any other state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seen: bool,
+    /// What the agent waits for now (a prompt once its turn ended or failed,
+    /// the answer to a question) is with the chat that supervises its
+    /// project, not with the user: that chat runs, and is told of it. `false`
+    /// for a turn the user prompted, and in any other state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_supervisor: bool,
 }
 
 /// What an agent started that outlives its turn: commands, subagents, the
@@ -285,9 +291,10 @@ pub struct TaskInfo {
 /// A task, a chat or a project the user put out of the list for a time
 /// (`Request::Snooze`): not counted as needing them, and no notification
 /// about its agents, which keep running. It wakes when its time is up, when
-/// one of its agents asks something new, fails or crashes, when the user
-/// types a prompt or an answer to one, when a member is added to the task (or
-/// an awake task merged into it), or by hand (`Request::Wake`).
+/// one of its agents asks something new, fails or crashes (unless the chat
+/// that supervises its project is to see to it), when the user types a prompt
+/// or an answer to one, when a member is added to the task (or an awake task
+/// merged into it), or by hand (`Request::Wake`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snooze {
     /// Unix timestamp (seconds) of when it was snoozed.
@@ -469,8 +476,8 @@ impl ChatInfo {
 /// chats and shells that are part of it (their `project`). Each is in one
 /// project at most, and no project is in another.
 ///
-/// New fields must be optional (`#[serde(default)]`) so older clients keep
-/// decoding it.
+/// A new field is optional (`#[serde(default)]`), for older clients to keep
+/// decoding it, or comes with another [`PROTOCOL_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
     /// `p-` and 8 hex digits, stable.
@@ -486,6 +493,43 @@ pub struct ProjectInfo {
     /// Out of the list for a time, with all that is in it; `None`: awake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snooze: Option<Box<Snooze>>,
+    /// The project's file, on the daemon's machine: its goal, plan and
+    /// decisions, which the supervising chat's agent keeps.
+    pub file: PathBuf,
+    /// How many of its agents may run at once, its supervisor's apart: past
+    /// that, a start an agent asks for is refused, the user's never. This
+    /// project's own number, else the config's.
+    pub max_agents: u32,
+    /// Its branch, the same name in every repository it changes: its tasks
+    /// start from it, and are merged into it. `None`: they start from the
+    /// default branch, each merged there by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "ProjectRules::is_empty")]
+    pub rules: ProjectRules,
+}
+
+/// What a project's agents may do without asking the user, who alone says so:
+/// permission rules as Claude's settings take them (`Bash(gh pr create *)`),
+/// given to Claude agents when they start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRules {
+    /// For the agents of its tasks; `{branch}` in one is the branch tam made
+    /// for the task. They do not have it when a repository of the task had one
+    /// of that name before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+    /// For the agent that supervises it, which has none of the others.
+    /// `{branch}` is refused here: that agent has no branch of its own, and
+    /// sets the project's itself, so it would widen what it may do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supervisor: Vec<String>,
+}
+
+impl ProjectRules {
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty() && self.supervisor.is_empty()
+    }
 }
 
 /// The chat that supervises a new project (`Request::CreateProject`).
@@ -511,6 +555,20 @@ pub enum ProjectChange {
     /// Another chat supervises it (its id or name): one that supervises no
     /// other project. The one before stays in the project.
     Supervisor(String),
+    /// Another `ProjectInfo::max_agents`, at least 1.
+    Agents(u32),
+    /// Another `ProjectInfo::branch`; `None`: it has none.
+    Branch(Option<String>),
+    /// Give these rules (`ProjectInfo::rules`) to the agents of its tasks, or
+    /// to the one that supervises it (`supervisor`); or take them away
+    /// (`off`): refused when one of them is not there.
+    Rules {
+        rules: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supervisor: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        off: bool,
+    },
 }
 
 /// A session of a repository's main checkout, from its agent's own files
@@ -701,13 +759,13 @@ pub struct ScreenInfo {
 pub struct MessageInfo {
     /// `msg-` and 8 hex digits.
     pub id: String,
-    /// Id of the sending member or chat, or of the member a report is about;
-    /// `None` when the user sent it.
+    /// Id of the sending member or chat, or of what a report is about (a
+    /// member, a chat, a project); `None` when the user sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// How to name the sender: `user`, or its member label (see
-    /// `TaskInfo::member_label`), a chat's id, or its id once it no longer
-    /// exists. `tam msg` takes it as a recipient.
+    /// `TaskInfo::member_label`), a chat's id, a project's name, or its id
+    /// once it no longer exists. `tam msg` takes it as a recipient.
     pub from_label: String,
     /// Id of the recipient member or chat.
     pub to: String,
@@ -728,13 +786,13 @@ pub struct MessageInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at: Option<u64>,
     /// Set on a report: tam wrote the message, not the agent of `from`, to
-    /// tell the agent that started that member how it goes.
+    /// tell the agent that started that one, and the chat that supervises its
+    /// project, how it goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<ReportKind>,
 }
 
-/// What a report tells the agent that started a member (see
-/// `MessageInfo::report`).
+/// What a report tells an agent (see `MessageInfo::report`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportKind {
@@ -746,6 +804,9 @@ pub enum ReportKind {
     Exited,
     /// Its agent asks its user a question.
     Question,
+    /// To the chat that supervises a project: nothing in it runs any more
+    /// (`MessageInfo::from` is the project's id).
+    Quiet,
 }
 
 /// A response a client showed (see `Request::Seen`).
@@ -806,8 +867,8 @@ pub enum Request {
     Kill {
         id: String,
         /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
-        /// it: the agent that started the member needs no report of what it
-        /// did itself. `None`: the user.
+        /// it: an agent told of this one (`MessageInfo::report`) needs no
+        /// report of what it did itself. `None`: the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
@@ -829,8 +890,8 @@ pub enum Request {
         formatted: bool,
         /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
         /// it: an agent reads shells only, those in its task's worktrees (a
-        /// chat's, those on its main checkout). `None`: the user, who reads
-        /// any terminal.
+        /// chat's, those on its main checkout, and those of the project it
+        /// supervises). `None`: the user, who reads any terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
@@ -909,7 +970,8 @@ pub enum Request {
         /// `force`, refused while it has unmerged commits.
         #[serde(default)]
         delete_branch: bool,
-        /// Who drops it, as `Kill` takes it.
+        /// Who drops it, as `Kill` takes it. The agent that supervises a
+        /// project drops that project's tasks only, never with `force`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
@@ -945,7 +1007,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wrapper: Vec<String>,
         /// The caller's agent id (`$TAM_AGENT_ID`), as `SendMessage` takes
-        /// it: `prompt` is then that agent's, not one the user typed.
+        /// it: `prompt` is then that agent's, not one the user typed, and the
+        /// start is refused when the project has no room for it
+        /// (`ProjectInfo::max_agents`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
@@ -1085,10 +1149,10 @@ pub enum Request {
     },
     /// The caller was shown these responses. A client sends it for an agent
     /// only where that agent got them in full (`tam result`, `tam wait
-    /// --json`, `tam msg --wait`): if it started the member, tam does not
-    /// report them to it as well. For the user (`tam result`, `tam msg
-    /// --wait`, the dashboard's pane), they are no longer new
-    /// (`AgentDetail::seen`). Replies `Ok`.
+    /// --json`, `tam msg --wait`): tam does not report them to it as well
+    /// (`MessageInfo::report`). For the user (`tam result`, `tam msg --wait`,
+    /// the dashboard's pane), they are no longer new (`AgentDetail::seen`).
+    /// Replies `Ok`.
     Seen {
         responses: Vec<SeenResponse>,
         /// The caller's agent id (`$TAM_AGENT_ID`); `None`: the user.
@@ -1099,8 +1163,9 @@ pub enum Request {
     /// `dir`, which must not exist, on its `branch`) and make them the
     /// members of a new task `task`, or with `join` new members of the
     /// existing task `task`. A branch is checked out if it exists, locally
-    /// or on `origin`, else created from `source` (default: the
-    /// repository's default branch, `origin`'s when the local one is only
+    /// or on `origin`, else created from `source` (default: the branch of the
+    /// project the task is part of, which must be in the repository, else the
+    /// repository's default branch; `origin`'s when the local one is only
     /// behind it). The daemon does not fetch: the client does, beforehand.
     ///
     /// All or nothing: every worktree is checked before the first is
@@ -1132,6 +1197,11 @@ pub enum Request {
         /// task is where it is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// Their agents are to be started next: refused, with nothing
+        /// created, when an agent asks (`from`) and the project has no room
+        /// for as many (`ProjectInfo::max_agents`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        starts: bool,
     },
     /// The turns tam keeps of a task member (`tam diff --turn`), oldest
     /// first. Replies `Turns`.
@@ -1165,6 +1235,9 @@ pub enum Request {
         /// one of these tasks. `None`: `into` keeps its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// The calling agent's id (`$TAM_AGENT_ID`); `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// Move one member (`<task>/<member>` or a member id) out of its task
     /// into a new task `name`, by default named after the member's branch
@@ -1173,6 +1246,9 @@ pub enum Request {
         member: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// The calling agent's id (`$TAM_AGENT_ID`); `None`: the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// Wait for the answer to a permission request (sent by the agent's
     /// `PermissionRequest` hook, `tam hook-notify`, after its `HookEvent`):
@@ -1189,7 +1265,8 @@ pub enum Request {
     /// once the agent's hook has the answer, else `Error` (the request was
     /// answered or changed meanwhile: nothing was sent). Only the user
     /// answers a permission request or a plan; the agent that started this
-    /// one may answer its questions (`tam ask answer`).
+    /// one, and the one that supervises its project, may answer its questions
+    /// (`tam ask answer`).
     Answer {
         agent: String,
         ask: String,
@@ -1258,6 +1335,9 @@ pub enum Request {
     CloseChat {
         /// The chat's id or name.
         chat: String,
+        /// Who closes it, as `Kill` takes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// The Claude sessions of the repository whose main checkout is `dir`,
     /// newest first, but those an open chat holds (its `session`): what
@@ -1356,7 +1436,7 @@ pub enum Request {
         from: Option<String>,
     },
     /// Change a project, all or none of `changes`. The agent that supervises
-    /// it may give it another name; the rest is the user's. Replies
+    /// it may change its name and its branch; the rest is the user's. Replies
     /// `Project`; pushes `ProjectUpdated`, then `ChatUpdated` for both chats
     /// when another one supervises it.
     ChangeProject {
@@ -1383,8 +1463,10 @@ pub enum Request {
     },
     /// Close a project, which the user alone does: what is in it is on its
     /// own again, its supervising chat too, and nothing else changes (agents
-    /// go on). Replies `Project`, the project as it was; pushes
-    /// `ProjectClosed`, then what was in it (`TaskUpdated`, …).
+    /// go on). Its directory goes, unless somebody wrote in it: it is kept
+    /// elsewhere then. Replies `Project`, the project as it was, with where
+    /// its file is now (`kept`); pushes `ProjectClosed`, then what was in it
+    /// (`TaskUpdated`, …).
     CloseProject {
         /// Its id or name.
         project: String,
@@ -1592,6 +1674,11 @@ pub enum Response {
         task: Box<TaskInfo>,
         #[serde(default)]
         runs: Vec<RunInfo>,
+        /// To `CreateMembers`: what the user may not expect of the new
+        /// worktrees, a line each (a branch that starts without `origin`'s
+        /// latest commits).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     /// A task member, its task, and the member's runs.
     Member {
@@ -1617,7 +1704,8 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resumed: Option<String>,
         /// The loop guard holds back what the agent that started the member
-        /// is told of it, until a user prompts one of them.
+        /// is told of it, until the user, or the agent that supervises its
+        /// project, writes to one of them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         held: bool,
     },
@@ -1652,8 +1740,8 @@ pub enum Response {
     /// adds to its context (Claude: `additionalContext`). Replied to the
     /// `SessionStart` of a member's or a chat's agent (what it is, its task,
     /// the other members), to its next `UserPromptSubmit` or `PostToolUse`
-    /// after a member joined its task or a merge or split changed it, and to
-    /// the `PostToolUse` of a question that the agent that started it answered.
+    /// after its task or its project changed (a member joined, a merge, a new
+    /// branch), and to the `PostToolUse` of a question another agent answered.
     HookContext {
         context: String,
     },
@@ -1691,8 +1779,9 @@ pub enum Response {
         #[serde(default)]
         notified: Vec<String>,
     },
-    /// What the hook waiting for an answer (`WaitAnswer`) prints for its
-    /// agent: the decision, as the agent reads it.
+    /// What the hook prints for its agent, as the agent reads it: the decision
+    /// a client took (to `WaitAnswer`), or tam's own (to the `HookEvent` of a
+    /// request for a file it lets the agent reach).
     HookOutput {
         output: String,
     },
@@ -1727,6 +1816,10 @@ pub enum Response {
     Project {
         /// Boxed: keeps `Response` small.
         project: Box<ProjectInfo>,
+        /// Where the file of a project just closed is kept; `None` when
+        /// nobody wrote in it, or it could not be moved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept: Option<PathBuf>,
     },
     Placed {
         /// The project they are part of now; `None`: of none.
@@ -1802,7 +1895,8 @@ pub enum Event {
         message: MessageInfo,
     },
     /// A report its recipient's agent did not get yet is taken back: a newer
-    /// one replaces it, its question is over, or the result was read.
+    /// one replaces it, its question is over, the result was read, the
+    /// recipient dropped the member, or the project is at work again.
     MessageWithdrawn {
         id: String,
         to: String,
@@ -1833,7 +1927,8 @@ pub enum Event {
     ProjectCreated {
         project: ProjectInfo,
     },
-    /// A project changed: its name, the chat that supervises it, its snooze.
+    /// A project changed: what a `ProjectChange` changes, its `max_agents`
+    /// with the config, or its snooze.
     ProjectUpdated {
         project: ProjectInfo,
     },
@@ -2436,6 +2531,7 @@ mod tests {
                 ended_at: None,
                 exit_code: None,
             }],
+            notes: Vec::new(),
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(
@@ -2443,8 +2539,9 @@ mod tests {
             "open run omits ended_at: {json}"
         );
         match serde_json::from_str::<ServerMessage>(&json).unwrap() {
-            ServerMessage::Response(Response::Task { task, runs }) => {
+            ServerMessage::Response(Response::Task { task, runs, notes }) => {
                 assert_eq!(task, Box::new(sample_task()));
+                assert!(notes.is_empty());
                 assert_eq!(runs.len(), 1);
                 assert_eq!(runs[0].session_id.as_deref(), Some("s1"));
             }
@@ -3189,6 +3286,7 @@ mod tests {
             env: BTreeMap::new(),
             from: None,
             project: None,
+            starts: false,
         })
         .unwrap();
         assert_eq!(
@@ -3258,6 +3356,7 @@ mod tests {
             into: "feat".into(),
             from: vec!["ui".into()],
             name: None,
+            by: None,
         })
         .unwrap();
         assert_eq!(
@@ -3268,6 +3367,7 @@ mod tests {
             into: "feat".into(),
             from: vec!["ui".into()],
             name: Some("all".into()),
+            by: None,
         });
         assert_eq!(
             json.unwrap(),
@@ -3276,6 +3376,7 @@ mod tests {
         let json = serde_json::to_string(&Request::SplitMember {
             member: "feat/web".into(),
             name: None,
+            by: None,
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"split_member","member":"feat/web"}"#);
@@ -3440,7 +3541,10 @@ mod tests {
                 r#"{"type":"get_chat","chat":"x"}"#,
             ),
             (
-                Request::CloseChat { chat: "x".into() },
+                Request::CloseChat {
+                    chat: "x".into(),
+                    from: None,
+                },
                 r#"{"type":"close_chat","chat":"x"}"#,
             ),
             (
@@ -3677,6 +3781,10 @@ mod tests {
             supervisor: "c-0000abcd".into(),
             created_at: 100,
             snooze: None,
+            file: PathBuf::from("/data/projects/p-0000abcd/project.md"),
+            max_agents: 4,
+            branch: None,
+            rules: ProjectRules::default(),
         }
     }
 
@@ -3714,6 +3822,22 @@ mod tests {
                     from: None,
                 },
                 r#"{"type":"change_project","project":"checkout","changes":[{"name":"shop"},{"supervisor":"c-0000beef"}]}"#,
+            ),
+            (
+                Request::ChangeProject {
+                    project: name(),
+                    changes: vec![
+                        ProjectChange::Branch(Some("goal".into())),
+                        ProjectChange::Branch(None),
+                        ProjectChange::Rules {
+                            rules: vec!["Bash(gh pr create *)".into()],
+                            supervisor: false,
+                            off: true,
+                        },
+                    ],
+                    from: None,
+                },
+                r#"{"type":"change_project","project":"checkout","changes":[{"branch":"goal"},{"branch":null},{"rules":{"rules":["Bash(gh pr create *)"],"off":true}}]}"#,
             ),
             (
                 Request::PlaceInProject {
@@ -3769,6 +3893,13 @@ mod tests {
             },
             Response::Project {
                 project: Box::new(project()),
+                kept: None,
+            },
+            Response::Project {
+                project: Box::new(project()),
+                kept: Some(PathBuf::from(
+                    "/data/projects/.dropped/checkout-2026-12-30/project.md",
+                )),
             },
             Response::Placed {
                 project: Some(Box::new(project())),

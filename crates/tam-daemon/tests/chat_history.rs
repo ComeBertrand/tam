@@ -408,7 +408,11 @@ async fn chats_take_titles_and_sessions_from_claudes_files() {
     assert_eq!(chats[0].label(), "pool");
 
     // Closed, its session is offered again.
-    let closed = conn.chat(&Request::CloseChat { chat: id.clone() }).await;
+    let close = Request::CloseChat {
+        chat: id.clone(),
+        from: None,
+    };
+    let closed = conn.chat(&close).await;
     assert_eq!(closed.title.as_deref(), Some("pool"));
     assert_eq!(ids(&conn.history(&api).await), ["s-held", "s-new", "s-old"]);
     conn.request(&Request::Shutdown).await;

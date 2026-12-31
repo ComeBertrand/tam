@@ -13,7 +13,7 @@ A **member** is a task's worktree, with at most one agent session. A task can ho
 | `● run` | Agent producing output |
 | `◆ ready` | Agent waiting for user prompt |
 | `◈ ready` | Its turn is over, but something it started goes on and will give it another (see [Work in the background](#work-in-the-background)) |
-| `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen) |
+| `◇ ready` | Agent waiting for user prompt, its last result [seen](#results-you-have-seen), or for the agent that [supervises its project](projects.md#what-needs-you) |
 | `▲ block` | Agent, or a subagent of it, waiting for permission (or plan approval) |
 | `? question` | Agent asked the user a question ([`tam ask`](collaboration.md#questions) lists them) |
 | `✗ error` | Agent's last turn failed (API error, rate limit…) |
@@ -40,6 +40,8 @@ You have seen it when:
 - you ran `tam result`, or `tam msg --wait` gave you its answer.
 
 An agent that reads another's result changes nothing, nor does `tam wait`, whose output is for a script. A question, a permission and a failed turn need you until you deal with them, seen or not.
+
+In a [project](projects.md#what-needs-you), while the agent of the supervising chat runs, what its other agents end, ask or fail is for that agent: it is dimmed in the same way, and does not count among what needs you. A permission always does.
 
 ## Commands
 
@@ -95,13 +97,13 @@ NAME is a task name, or TASK/MEMBER for one member of the task.
 
 ## Creating a task
 
-`tam new` names a repository by a path to it (or to any directory in it), or by its name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two repositories share a name). A new branch starts from the repository's default branch, as `origin` has it (tam fetches first) when your local one is only behind; when your local one has commits `origin` does not, it starts from yours, and `tam new` says so if `origin` has others too. `-s REF` starts it elsewhere. It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
+`tam new` names a repository by a path to it (or to any directory in it), or by its name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two repositories share a name). A new branch starts from the repository's default branch, as `origin` has it (tam fetches first) when your local one is only behind; when your local one has commits `origin` does not, it starts from yours, and `tam new` says so if `origin` has others too. In a [project that has a branch](projects.md#the-projects-branch), it starts from that one instead, by the same rule. `-s REF` starts it elsewhere. It is all or nothing: every repository is checked first (branch free, worktree directory free, the project's branch or `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
 
 With `auto_init`, the commands of a `.tam.toml` tracked by git must be approved first, or nothing is created: see [Approving the commands](configuration.md#approving-the-commands).
 
 ### Adding a repository to a task
 
-`tam new NAME -r REPO --join` creates one more worktree, on the branch NAME of REPO, as a new member of the task. The agents already in the task learn of it at their next prompt or tool call: who joined, where, and how to reach it. They can read its worktree from their next start on, not before (see [Reading each other's worktrees](collaboration.md#reading-each-others-worktrees)); the new member's agent can read theirs at once.
+`tam new NAME -r REPO --join` creates one more worktree, on the branch NAME of REPO, as a new member of the task. The agents already in the task learn of it at their next prompt or tool call: who joined, where, and how to reach it. They can read its worktree at once, as the new member's agent can read theirs (see [Reading each other's worktrees](collaboration.md#reading-each-others-worktrees)).
 
 An agent can leave NAME out: the worktree joins its own task, on the branch named after the task. You, a shell and a chat's agent have to name the task.
 

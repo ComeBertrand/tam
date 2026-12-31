@@ -797,7 +797,7 @@ mod tests {
         let (mut rec, log) = recorder();
         let mut app = App::new();
         let project = json!({"id": "p-1", "name": "catalog", "supervisor": "c-1",
-            "created_at": 0});
+            "created_at": 0, "file": "/d/projects/p-1/project.md", "max_agents": 4});
         app.set_projects(vec![serde_json::from_value(project).unwrap()]);
         let naming = || {
             let what = Naming::Rename {

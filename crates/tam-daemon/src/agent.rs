@@ -48,13 +48,12 @@ pub struct Agent {
     hold: Duration,
     /// Whether it did when last looked at (`check_hold_over`).
     held: bool,
-    /// Other members' worktrees the agent was given read access to when
-    /// it started (see `provider::TaskAccess`).
-    readable: Vec<PathBuf>,
-    /// Another agent gave the prompt it was started with.
+    /// Another agent gave the prompt it was started with, not taken yet.
     prompt_given: bool,
     /// The user saw how its last turn ended (`AgentDetail::seen`).
     seen: bool,
+    /// What the user's rules for its project let it do, as it started.
+    rules: Vec<String>,
     /// How long it was in each state, how many hooks of each event it ran
     /// (for the activity log too).
     states: BTreeMap<String, Duration>,
@@ -94,8 +93,8 @@ impl Agent {
             },
             hold: background::HOLD,
             held: false,
-            readable: Vec::new(),
             prompt_given: false,
+            rules: Vec::new(),
             seen: false,
             states: BTreeMap::new(),
             hooks: BTreeMap::new(),
@@ -140,26 +139,25 @@ impl Agent {
         self.owner.as_deref()
     }
 
+    pub fn set_rules(&mut self, rules: Vec<String>) {
+        self.rules = rules;
+    }
+
+    /// What the user's rules for its project let it do, as it started.
+    pub fn rules(&self) -> &[String] {
+        &self.rules
+    }
+
     /// Say whether another agent gave the prompt this one was started with.
     pub fn set_prompt_given(&mut self, given: bool) {
         self.prompt_given = given;
     }
 
-    /// Whether the next prompt its hooks report is the one another agent
-    /// started it with: not its user's.
-    pub fn awaits_given_prompt(&self) -> bool {
-        self.prompt_given && self.hook_data.prompt_pending
-    }
-
-    /// Record the other members' worktrees the agent can read.
-    pub fn set_readable(&mut self, dirs: Vec<PathBuf>) {
-        self.readable = dirs;
-    }
-
-    /// The other members' worktrees the agent can read, as granted when it
-    /// started: members that joined since are not among them.
-    pub fn readable(&self) -> &[PathBuf] {
-        &self.readable
+    /// Whether the prompt its hooks report now is the one another agent
+    /// started it with, not its user's. True once: ask it only of a prompt
+    /// that is no message (one that waited for the agent may come first).
+    pub fn takes_given_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.prompt_given)
     }
 
     /// What the activity log says of the run so far: how long it ran, in

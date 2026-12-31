@@ -17,7 +17,8 @@ pub fn create(name: &str, source: Option<&str>, config: &Config, cwd: &Path) -> 
     }
 
     git::fetch(cwd)?;
-    add(cwd, &target, name, source).map_err(|e| e.error)?;
+    let start = source.map_or(Start::Default, Start::Ref);
+    add(cwd, &target, name, start).map_err(|e| e.error)?;
     Ok(target)
 }
 
@@ -41,6 +42,9 @@ pub struct Added {
     /// The local branch did not exist before: it was created with the
     /// worktree (from a remote branch, or a start point).
     pub branch_created: bool,
+    /// There was none of that name here, nor on any remote as of the last
+    /// fetch.
+    pub new_branch: bool,
 }
 
 /// Why [`add`] failed.
@@ -63,13 +67,35 @@ enum Checkout {
     New(String),
 }
 
-/// Whether [`add`] can add a worktree at `dir` on `branch` (see there);
-/// `Err` says why not. Read-only.
-pub fn check_add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Result<()> {
-    plan_add(repo, dir, branch, source).map(|_| ())
+/// Where [`add`] starts a branch it creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start<'a> {
+    /// The repository's default branch.
+    Default,
+    /// This branch, local or `origin`'s.
+    Branch(&'a str),
+    /// This commit, by any name git takes for one.
+    Ref(&'a str),
 }
 
-fn plan_add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Result<Checkout> {
+/// Whether [`add`] can add a worktree at `dir` on `branch` (see there);
+/// `Err` says why not. `Some`: the local branch and `origin`'s it would
+/// start from diverged. Read-only.
+pub fn check_add(
+    repo: &Path,
+    dir: &Path,
+    branch: &str,
+    start: Start<'_>,
+) -> Result<Option<Diverged>> {
+    plan_add(repo, dir, branch, start).map(|(_, diverged)| diverged)
+}
+
+fn plan_add(
+    repo: &Path,
+    dir: &Path,
+    branch: &str,
+    start: Start<'_>,
+) -> Result<(Checkout, Option<Diverged>)> {
     if dir.symlink_metadata().is_ok() {
         bail!("worktree directory already exists: {}", dir.display());
     }
@@ -82,23 +108,24 @@ fn plan_add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Resu
         }
     }
     if git::local_branch_exists(repo, branch)? {
-        return Ok(Checkout::Local);
+        return Ok((Checkout::Local, None));
     }
     if git::remote_branch_exists(repo, branch)? {
-        return Ok(Checkout::Remote);
+        return Ok((Checkout::Remote, None));
     }
-    let base = match source {
-        Some(source) => source.to_string(),
-        None => default_start(repo)?.0,
+    let (base, diverged) = match start {
+        Start::Default => branch_start(repo, &git::default_branch(repo)?)?,
+        Start::Branch(base) => branch_start(repo, base)?,
+        Start::Ref(base) if !git::resolves(repo, base) => {
+            bail!("'{base}' is not a commit of this repository: cannot branch '{branch}' from it")
+        }
+        Start::Ref(base) => (base.to_string(), None),
     };
-    if !git::resolves(repo, &base) {
-        bail!("'{base}' is not a commit of this repository: cannot branch '{branch}' from it");
-    }
-    Ok(Checkout::New(base))
+    Ok((Checkout::New(base), diverged))
 }
 
-/// The local default branch and `origin`'s each have commits the other does
-/// not: a new branch starts from the local one, without `origin`'s.
+/// The local branch and `origin`'s each have commits the other does not: a
+/// new branch starts from the local one, without `origin`'s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diverged {
     pub branch: String,
@@ -108,59 +135,52 @@ pub struct Diverged {
     pub remote: u32,
 }
 
-/// Where a new branch starts when no start point is given: `origin`'s
-/// default branch when the local one is behind it (or not there), so what
-/// was just fetched is in; else the local one, whose commits `origin` does
-/// not have.
-fn default_start(repo: &Path) -> Result<(String, Option<Diverged>)> {
-    let branch = git::default_branch(repo)?;
-    if !git::remote_branch_exists(repo, &branch)? {
-        return Ok((branch, None));
-    }
-    let remote = format!("refs/remotes/origin/{branch}");
-    if !git::local_branch_exists(repo, &branch)? {
-        return Ok((remote, None));
-    }
-    Ok(
-        match git::commits_apart(repo, &format!("refs/heads/{branch}"), &remote)? {
-            (0, _) => (remote, None),
-            (_, 0) => (branch, None),
-            (local, remote) => {
-                let diverged = Diverged {
-                    branch: branch.clone(),
-                    local,
-                    remote,
-                };
-                (branch, Some(diverged))
-            }
-        },
-    )
+/// Whether the repository has a branch `branch`, its own or `origin`'s.
+pub fn has_branch(repo: &Path, branch: &str) -> Result<bool> {
+    Ok(git::local_branch_exists(repo, branch)? || git::remote_branch_exists(repo, branch)?)
 }
 
-/// Whether [`add`] without a start point would create `branch` from a local
-/// default branch that diverged from `origin`'s, to tell the user. `None`
-/// also when it cannot be told.
-pub fn diverged_default(repo: &Path, branch: &str) -> Option<Diverged> {
-    let exists = git::local_branch_exists(repo, branch).ok()?
-        || git::remote_branch_exists(repo, branch).ok()?;
-    match exists {
-        true => None,
-        false => default_start(repo).ok()?.1,
+/// Where a new branch that starts from `branch` starts: `origin`'s when the
+/// local one is behind it (or not there), so what was just fetched is in; else
+/// the local one, whose commits `origin` does not have yet. The ref of either.
+pub fn branch_start(repo: &Path, branch: &str) -> Result<(String, Option<Diverged>)> {
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    if !git::local_branch_exists(repo, branch)? {
+        if !git::remote_branch_exists(repo, branch)? {
+            bail!("there is no branch '{branch}' in this repository, nor on its origin");
+        }
+        return Ok((remote, None));
     }
+    if !git::remote_branch_exists(repo, branch)? {
+        return Ok((local, None));
+    }
+    Ok(match git::commits_apart(repo, &local, &remote)? {
+        (0, _) => (remote, None),
+        (_, 0) => (local, None),
+        (ahead, behind) => {
+            let diverged = Diverged {
+                branch: branch.to_string(),
+                local: ahead,
+                remote: behind,
+            };
+            (local, Some(diverged))
+        }
+    })
 }
 
 /// Add a worktree of the repository containing `repo` (its main checkout,
 /// or any of its worktrees) at `dir`, which must not exist, on `branch`:
 /// the local branch if it exists, else one tracking `origin/<branch>`, else
-/// a new branch from `source` (default: the repository's default branch,
-/// `origin`'s when the local one is only behind it). Refused when the branch is checked out elsewhere. Does not fetch: run
-/// [`git::fetch`] first to see the latest remote branches.
-pub fn add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Result<Added, AddError> {
+/// a new branch from `start` (of a branch, `origin`'s when the local one is
+/// only behind it). Refused when the branch is checked out elsewhere. Does not
+/// fetch: run [`git::fetch`] first to see the latest remote branches.
+pub fn add(repo: &Path, dir: &Path, branch: &str, start: Start<'_>) -> Result<Added, AddError> {
     let failed = |error| AddError {
         error,
         created: None,
     };
-    let checkout = plan_add(repo, dir, branch, source).map_err(failed)?;
+    let (checkout, _) = plan_add(repo, dir, branch, start).map_err(failed)?;
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))
@@ -170,6 +190,8 @@ pub fn add(repo: &Path, dir: &Path, branch: &str, source: Option<&str>) -> Resul
         dir: dir.to_path_buf(),
         branch: branch.to_string(),
         branch_created: checkout != Checkout::Local,
+        new_branch: matches!(checkout, Checkout::New(_))
+            && !git::on_a_remote(repo, branch).unwrap_or(true),
     };
     let result = match &checkout {
         Checkout::Local | Checkout::Remote => git::worktree_add(repo, dir, branch),
@@ -536,10 +558,14 @@ mod tests {
     }
 
     /// The last commit's subject on a new branch `name` of `repo`.
-    fn started_from(tmp: &TempDir, repo: &Path, name: &str, source: Option<&str>) -> String {
+    fn started_from(tmp: &TempDir, repo: &Path, name: &str, start: Start<'_>) -> String {
         let dir = tmp.path().join(format!("wt-{name}"));
-        add(repo, &dir, name, source).unwrap();
+        add(repo, &dir, name, start).unwrap();
         git_says(&dir, &["log", "-1", "--format=%s"]).unwrap()
+    }
+
+    fn diverged(tmp: &TempDir, repo: &Path, name: &str, start: Start<'_>) -> Option<Diverged> {
+        check_add(repo, &tmp.path().join("other"), name, start).unwrap()
     }
 
     #[test]
@@ -549,12 +575,18 @@ mod tests {
         commit(&origin, "f.txt", "upstream");
         git::fetch(&clone).unwrap();
 
-        assert_eq!(started_from(&tmp, &clone, "fix", None), "upstream");
+        assert_eq!(
+            started_from(&tmp, &clone, "fix", Start::Default),
+            "upstream"
+        );
         // It tracks nothing: a `git push` must not aim at the default branch.
         assert_eq!(git_says(&clone, &["config", "branch.fix.merge"]), None);
-        assert_eq!(diverged_default(&clone, "other"), None);
+        assert_eq!(diverged(&tmp, &clone, "other", Start::Default), None);
         // Asked for by name, the local one it is.
-        assert_eq!(started_from(&tmp, &clone, "old", Some("main")), "init");
+        assert_eq!(
+            started_from(&tmp, &clone, "old", Start::Ref("main")),
+            "init"
+        );
     }
 
     #[test]
@@ -562,21 +594,62 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (origin, clone) = cloned(&tmp);
         commit(&clone, "f.txt", "unpushed");
-        assert_eq!(started_from(&tmp, &clone, "ahead", None), "unpushed");
-        assert_eq!(diverged_default(&clone, "other"), None);
+        assert_eq!(
+            started_from(&tmp, &clone, "ahead", Start::Default),
+            "unpushed"
+        );
+        assert_eq!(diverged(&tmp, &clone, "other", Start::Default), None);
 
         commit(&origin, "f.txt", "upstream");
         commit(&origin, "f.txt", "upstream 2");
         git::fetch(&clone).unwrap();
-        assert_eq!(started_from(&tmp, &clone, "diverged", None), "unpushed");
-        let diverged = Diverged {
+        assert_eq!(
+            started_from(&tmp, &clone, "diverged", Start::Default),
+            "unpushed"
+        );
+        let both = Diverged {
             branch: "main".into(),
             local: 1,
             remote: 2,
         };
-        assert_eq!(diverged_default(&clone, "other"), Some(diverged));
-        // A branch that exists starts nowhere.
-        assert_eq!(diverged_default(&clone, "diverged"), None);
+        let new = |name, start| diverged(&tmp, &clone, name, start);
+        assert_eq!(new("other", Start::Default), Some(both));
+        // Nothing to tell of a commit asked for, nor of a branch that exists.
+        assert_eq!(new("other", Start::Ref("main")), None);
+        git_cmd(&clone, &["branch", "there"]);
+        assert_eq!(new("there", Start::Default), None);
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_a_branch_as_from_the_default_one() {
+        let tmp = TempDir::new().unwrap();
+        let (origin, clone) = cloned(&tmp);
+        git_cmd(&origin, &["checkout", "-q", "-b", "goal"]);
+        commit(&origin, "f.txt", "merged there");
+        git::fetch(&clone).unwrap();
+        let goal = Start::Branch("goal");
+        assert!(has_branch(&clone, "goal").unwrap());
+
+        // On `origin` alone, then with a local one behind it, then ahead.
+        assert_eq!(started_from(&tmp, &clone, "one", goal), "merged there");
+        assert_eq!(git_says(&clone, &["config", "branch.one.merge"]), None);
+        git_cmd(&clone, &["branch", "--no-track", "goal", "main"]);
+        assert_eq!(started_from(&tmp, &clone, "two", goal), "merged there");
+        git_cmd(
+            &clone,
+            &["checkout", "-q", "-B", "goal", "origin/goal", "--no-track"],
+        );
+        commit(&clone, "g.txt", "merged here");
+        assert_eq!(started_from(&tmp, &clone, "three", goal), "merged here");
+
+        // A tag of that name is no branch.
+        git_cmd(&clone, &["tag", "v1"]);
+        let (dir, none) = (tmp.path().join("none"), Start::Branch("v1"));
+        assert!(!has_branch(&clone, "v1").unwrap());
+        let e = add(&clone, &dir, "four", none).unwrap_err();
+        let why = "there is no branch 'v1' in this repository, nor on its origin";
+        assert_eq!(e.error.to_string(), why);
+        assert!(!has_branch(&clone, "four").unwrap());
     }
 
     #[test]
@@ -586,7 +659,7 @@ mod tests {
         git_cmd(&clone, &["checkout", "-q", "-b", "mine"]);
         commit(&clone, "f.txt", "mine");
         git_cmd(&clone, &["branch", "-D", "main"]);
-        assert_eq!(started_from(&tmp, &clone, "fix", None), "init");
+        assert_eq!(started_from(&tmp, &clone, "fix", Start::Default), "init");
     }
 
     // --- create tests ---
@@ -971,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn test_add_tells_whether_it_created_the_branch() {
+    fn test_add_tells_whether_it_created_the_branch_and_whether_it_is_new() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
@@ -989,16 +1062,39 @@ mod tests {
             ],
         );
 
-        let new = add(&repo, &tmp.path().join("wt/new"), "new", None).unwrap();
-        assert!(new.branch_created);
+        let new = add(&repo, &tmp.path().join("wt/new"), "new", Start::Default).unwrap();
+        assert!(new.branch_created && new.new_branch);
         assert!(new.dir.join("README.md").exists());
-        let old = add(&repo, &tmp.path().join("wt/old"), "old", None).unwrap();
-        assert!(!old.branch_created);
-        let from = add(&repo, &tmp.path().join("wt/from"), "from", Some("old")).unwrap();
-        assert!(from.branch_created);
-        let tracking = add(&clone, &tmp.path().join("wt/r"), "remote-only", None).unwrap();
-        assert!(tracking.branch_created);
+        let old = add(&repo, &tmp.path().join("wt/old"), "old", Start::Default).unwrap();
+        assert!(!old.branch_created && !old.new_branch);
+        let from = add(
+            &repo,
+            &tmp.path().join("wt/from"),
+            "from",
+            Start::Ref("old"),
+        )
+        .unwrap();
+        assert!(from.branch_created && from.new_branch);
+        let tracking = add(
+            &clone,
+            &tmp.path().join("wt/r"),
+            "remote-only",
+            Start::Default,
+        )
+        .unwrap();
+        assert!(tracking.branch_created && !tracking.new_branch);
         assert!(branch_exists(&clone, "remote-only"));
+
+        // One of another remote's too, by its whole name.
+        for there in ["fork/theirs", "fork/fix/mine"] {
+            let there = format!("refs/remotes/{there}");
+            git_cmd(&clone, &["update-ref", &there, "HEAD"]);
+        }
+        for (branch, is_new) in [("theirs", false), ("mine", true)] {
+            let added = add(&clone, &tmp.path().join(branch), branch, Start::Default).unwrap();
+            assert!(added.branch_created);
+            assert_eq!(added.new_branch, is_new, "{branch}");
+        }
     }
 
     #[test]
@@ -1008,21 +1104,21 @@ mod tests {
         init_repo(&repo);
         let taken = tmp.path().join("taken");
         fs::create_dir_all(&taken).unwrap();
-        add(&repo, &tmp.path().join("a"), "feat", None).unwrap();
+        add(&repo, &tmp.path().join("a"), "feat", Start::Default).unwrap();
 
-        let err = |dir: &str, branch: &str, source: Option<&str>| {
+        let err = |dir: &str, branch: &str, start: Start<'_>| {
             let dir = tmp.path().join(dir);
-            assert!(check_add(&repo, &dir, branch, source).is_err());
-            let e = add(&repo, &dir, branch, source).unwrap_err();
+            assert!(check_add(&repo, &dir, branch, start).is_err());
+            let e = add(&repo, &dir, branch, start).unwrap_err();
             assert!(e.created.is_none());
             format!("{:#}", e.error)
         };
-        assert!(err("taken", "x", None).contains("already exists"));
-        assert!(err("b", "feat", None).contains("is checked out at"));
-        assert!(err("c", "y", Some("nope")).contains("'nope' is not a commit"));
+        assert!(err("taken", "x", Start::Default).contains("already exists"));
+        assert!(err("b", "feat", Start::Default).contains("is checked out at"));
+        assert!(err("c", "y", Start::Ref("nope")).contains("'nope' is not a commit"));
         assert!(!tmp.path().join("b").exists() && !tmp.path().join("c").exists());
         assert!(!branch_exists(&repo, "y"));
-        assert!(check_add(&repo, &tmp.path().join("d"), "z", Some("main")).is_ok());
+        assert!(check_add(&repo, &tmp.path().join("d"), "z", Start::Ref("main")).is_ok());
     }
 
     #[test]
@@ -1040,7 +1136,7 @@ mod tests {
         fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
-        let e = add(&repo, &tmp.path().join("wt"), "feat", None).unwrap_err();
+        let e = add(&repo, &tmp.path().join("wt"), "feat", Start::Default).unwrap_err();
         let created = e.created.expect("git created the worktree");
         assert!(created.dir.exists() && created.branch_created);
         fs::remove_file(&hook).unwrap();
@@ -1072,7 +1168,7 @@ mod tests {
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
 
         for (repo, branch) in [(&repo, "new"), (&clone, "remote-only")] {
-            let e = add(repo, &ro.join(branch), branch, None).unwrap_err();
+            let e = add(repo, &ro.join(branch), branch, Start::Default).unwrap_err();
             let created = e.created.expect("git created the branch");
             assert!(!created.dir.exists() && created.branch_created);
             assert!(branch_exists(repo, branch));
@@ -1091,22 +1187,22 @@ mod tests {
         let wt = |name: &str| tmp.path().join(name);
 
         // A new branch goes with its worktree; an existing one stays.
-        let new = add(&repo, &wt("new"), "new", None).unwrap();
+        let new = add(&repo, &wt("new"), "new", Start::Default).unwrap();
         undo_add(&repo, &new).unwrap();
         assert!(!wt("new").exists() && !branch_exists(&repo, "new"));
-        let old = add(&repo, &wt("old"), "old", None).unwrap();
+        let old = add(&repo, &wt("old"), "old", Start::Default).unwrap();
         undo_add(&repo, &old).unwrap();
         assert!(!wt("old").exists() && branch_exists(&repo, "old"));
 
         // Uncommitted changes: nothing removed.
-        let dirty = add(&repo, &wt("dirty"), "dirty", None).unwrap();
+        let dirty = add(&repo, &wt("dirty"), "dirty", Start::Default).unwrap();
         fs::write(wt("dirty").join("notes.txt"), "x").unwrap();
         let err = format!("{:#}", undo_add(&repo, &dirty).unwrap_err());
         assert!(err.contains("uncommitted changes"), "{err}");
         assert!(wt("dirty").exists() && branch_exists(&repo, "dirty"));
 
         // Commits only the new branch has: the branch stays.
-        let ahead = add(&repo, &wt("ahead"), "ahead", None).unwrap();
+        let ahead = add(&repo, &wt("ahead"), "ahead", Start::Default).unwrap();
         commit(&wt("ahead"), "f.txt", "work");
         let err = format!("{:#}", undo_add(&repo, &ahead).unwrap_err());
         assert!(err.contains("kept branch 'ahead'"), "{err}");

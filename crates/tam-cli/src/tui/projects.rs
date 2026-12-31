@@ -693,9 +693,14 @@ async fn create(
 
 pub async fn close(client: &mut Client, app: &mut App, id: &str, name: &str) {
     match client.close_project(id).await {
-        Ok(_) => {
+        Ok(kept) => {
             app.remove_project(id);
-            app.set_status(format!("Closed project '{name}'"), STATUS);
+            let mut done = format!("Closed project '{name}'");
+            if let Some(kept) = kept {
+                let kept = crate::shorten_home(&kept.display().to_string());
+                done.push_str(&format!("; its file is kept: {kept}"));
+            }
+            app.set_status(done, STATUS);
         }
         Err(e) => failed(app, "Close Failed", &e),
     }
@@ -779,14 +784,14 @@ pub fn render_close(frame: &mut Frame, app: &App, id: &str, name: &str) {
             Span::raw("?"),
         ]),
         Line::raw(left),
-        Line::raw("No agent stops, and nothing on disk changes."),
+        Line::raw("No agent stops. The project's file is kept if it says anything."),
     ];
     ui::render_closing(frame, " Close Project ", lines);
 }
 
 /// What the pane shows on a project's row, in `rows` rows of `width`
-/// columns: the chat that supervises it, its tasks, then its other chats, each
-/// with its status; its shells are only counted.
+/// columns: its branch, the chat that supervises it, its tasks, then its other
+/// chats, each with its status; its shells are only counted.
 pub fn pane(app: &App, project: &ProjectInfo, width: u16, rows: u16) -> Vec<Line<'static>> {
     let dim = Style::new().fg(theme::get().muted);
     let id = project.id.as_str();
@@ -808,7 +813,12 @@ pub fn pane(app: &App, project: &ProjectInfo, width: u16, rows: u16) -> Vec<Line
     entries.extend(others.into_iter().map(|c| chat(c, "chat on")));
 
     let enter = Line::styled("enter opens it, esc comes back here.", dim);
-    let mut lines = vec![enter, Line::raw("")];
+    let mut lines = vec![enter];
+    if let Some(branch) = &project.branch {
+        let merged = format!("Its tasks are merged into the branch {branch}.");
+        lines.push(Line::styled(merged, dim));
+    }
+    lines.push(Line::raw(""));
     let names = entries
         .iter()
         .map(|(_, name, ..)| Span::raw(name).width())
@@ -862,7 +872,8 @@ mod tests {
     use tam_proto::{ChatInfo, Event, TaskInfo};
 
     fn project(id: &str, name: &str, supervisor: &str) -> ProjectInfo {
-        let info = json!({"id": id, "name": name, "supervisor": supervisor, "created_at": 0});
+        let info = json!({"id": id, "name": name, "supervisor": supervisor, "created_at": 0,
+            "file": format!("/d/projects/{id}/project.md"), "max_agents": 4});
         serde_json::from_value(info).unwrap()
     }
 
@@ -1168,6 +1179,46 @@ mod tests {
         let renamed = project("p-3", "find", "c-2");
         apply_event(&mut app, Event::ProjectUpdated { project: renamed });
         assert_eq!(app.selected_project().unwrap().name, "find");
+    }
+
+    #[test]
+    fn a_task_is_compared_with_the_branch_of_its_project() {
+        let mut app = app();
+        app.open_project("p-1");
+        let compared = |app: &mut App| {
+            let mut seen = Vec::new();
+            while let Some((id, _, target)) = app.branch_due() {
+                app.set_branch(id.clone(), Err("no".into()));
+                seen.push((id, target));
+            }
+            seen.sort();
+            seen
+        };
+        let with = |target: [Option<&str>; 3]| {
+            let ids = ["m-feat-api", "m-feat-web", "m-page-web"];
+            let each = ids.into_iter().zip(target);
+            each.map(|(id, target)| (id.to_string(), target.map(str::to_string)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(compared(&mut app), with([None; 3]));
+        // Its tasks are looked at again at once, but the one on that branch.
+        let mut goal = project("p-1", "catalog", "c-1");
+        goal.branch = Some("page".into());
+        let event = Event::ProjectUpdated { project: goal };
+        apply_event(&mut app, event.clone());
+        let page = Some("page");
+        assert_eq!(compared(&mut app)[..], with([page, page, None])[..2]);
+        apply_event(&mut app, event);
+        assert_eq!(compared(&mut app), []);
+        // Taken out of the project, a task goes to the default branch again.
+        let task = task_info("feat", &["api", "web"], None);
+        apply_event(&mut app, Event::TaskUpdated { task });
+        app.leave_project();
+        let on_main = [
+            ("m-feat-api".to_string(), None),
+            ("m-feat-web".into(), None),
+        ];
+        assert_eq!(compared(&mut app)[..2], on_main);
     }
 
     #[test]

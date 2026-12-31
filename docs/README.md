@@ -6,7 +6,7 @@ New to tam? Start with the [README](../README.md): install, quick start and conc
 |---|---|
 | [Tasks](tasks.md) | Status, every task command, creating, dropping, adopting, repairing, merging, splitting and snoozing tasks, what an agent changed in a turn, the daemon |
 | [Dashboard](dashboard.md) | The list, every key, the pane, scrolling or reading in nvim, chats and shells, the filter, the mouse |
-| [Projects](projects.md) | The tasks, chats and shells of one goal, kept together under a chat that supervises them |
+| [Projects](projects.md) | A goal and what serves it: tasks, chats and shells, and the chat whose agent supervises them |
 | [Chats](chats.md) | Agent sessions (Claude Code or pi) on a repository's main checkout: commands, names, sessions, autoclean |
 | [Shells](shells.md) | Shells the daemon keeps running in a worktree or a main checkout |
 | [Agents working together](collaboration.md) | Messages, what an agent knows of its peers, answering the questions agents ask, the task's brief and scratch directory |

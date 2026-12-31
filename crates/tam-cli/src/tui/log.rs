@@ -7,10 +7,10 @@
 //!   that did something, with the mode it came in (`mode`), the mode it
 //!   left for (`to`, with `mode_ms` spent in the one left), the action it
 //!   ran (`action`, its target, `ms` it took), where the selection is then
-//!   (`id`, `on`), what the status line or a notice says then. Never what
-//!   is typed: keys into the pane are counted (`typed_bytes`, `writes`,
-//!   `pastes`, given when the pane gives the keyboard back), the
-//!   characters typed into a prompt too (`chars`).
+//!   (`id`, `on`) and the open project (`project`), what the status line or a
+//!   notice says then. Never what is typed: keys into the pane are counted
+//!   (`typed_bytes`, `writes`, `pastes`, given when the pane gives the
+//!   keyboard back), the characters typed into a prompt too (`chars`).
 //! - `tui.mode`: a mode left without an input (the agent typed into
 //!   exited, a dialog closed by an event).
 //! - `tui.slow`: a redraw that took long, by step.
@@ -21,8 +21,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Map, Value};
 use tam_daemon::activity::{self, Activity, Phases};
 
-use super::app::{App, Mode, Purpose};
+use super::app::{App, Entry, Mode, Pick, Purpose};
 use super::moves::Move;
+use super::projects::Naming;
 use super::Action;
 
 /// A redraw that took this long is logged (`tui.slow`).
@@ -93,6 +94,7 @@ impl Recorder {
                 "cols": size.0,
                 "rows": size.1,
                 "theme": super::theme::name(),
+                "projects": app.projects.len(),
                 "tasks": app.tasks.len(),
                 "chats": app.chats.len(),
                 "shells": app.shells.len(),
@@ -266,6 +268,12 @@ impl Recorder {
         if let Some(focused) = app.focused() {
             fields.insert("id".into(), focused.id().into());
             fields.insert("on".into(), focused.label().into());
+        } else if let Some(Entry::Project(project, _)) = app.selected_entry() {
+            fields.insert("id".into(), project.id.as_str().into());
+            fields.insert("on".into(), project.name.as_str().into());
+        }
+        if let Some(open) = &app.project {
+            fields.insert("project".into(), open.as_str().into());
         }
         if !before.notice {
             if let Mode::Notice { title, .. } = &app.mode {
@@ -289,9 +297,13 @@ pub fn mode_name(app: &App) -> &'static str {
     }
     match &app.mode {
         Mode::Normal => "normal",
-        Mode::PickProject(_, Purpose::Task) => "pick_repo.task",
-        Mode::PickProject(_, Purpose::Chat) => "pick_repo.chat",
-        Mode::PickProject(_, Purpose::Shell) => "pick_repo.shell",
+        Mode::PickRepo(_, Purpose::Task) => "pick_repo.task",
+        Mode::PickRepo(_, Purpose::Chat) => "pick_repo.chat",
+        Mode::PickRepo(_, Purpose::Shell) => "pick_repo.shell",
+        Mode::PickRepo(_, Purpose::Project(_)) => "pick_repo.project",
+        Mode::PickProject(_) => "pick_project",
+        Mode::NameProject(_) => "project_name",
+        Mode::ConfirmCloseProject { .. } => "confirm_close_project",
         Mode::NewTaskEnterName { .. } => "task_name",
         Mode::SpawnEnterPath(..) => "enter_path",
         Mode::PickSession(_) => "pick_session",
@@ -325,6 +337,9 @@ fn typed_into_prompt(mode: &str, key: &KeyEvent) -> bool {
             | "pick_repo.task"
             | "pick_repo.chat"
             | "pick_repo.shell"
+            | "pick_repo.project"
+            | "pick_project"
+            | "project_name"
             | "task_name"
             | "enter_path"
             | "pick_session"
@@ -390,6 +405,10 @@ pub fn key_name(key: &KeyEvent) -> String {
     name
 }
 
+fn ids(entries: &[Pick]) -> Vec<&str> {
+    entries.iter().filter_map(Pick::target).collect()
+}
+
 /// What the log says of an action: its name and target. `None`: not one
 /// (`None`), or counted (`Keys`).
 pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
@@ -436,6 +455,27 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
         Action::RenameShell { id, name, .. } => {
             ("rename_shell", json!({ "target": id, "name": name }))
         }
+        Action::PlaceInProject { into, entries } => (
+            "place_in_project",
+            json!({ "target": into, "entries": ids(entries) }),
+        ),
+        Action::NameProject { what, name } => match what {
+            Naming::New {
+                supervisor,
+                entries,
+            } => {
+                let (chat, dir) = match supervisor {
+                    tam_proto::Supervisor::Chat(id) => (Some(id), None),
+                    tam_proto::Supervisor::New { dir, .. } => (None, Some(dir)),
+                };
+                (
+                    "new_project",
+                    json!({ "name": name, "chat": chat, "dir": dir, "entries": ids(entries) }),
+                )
+            }
+            Naming::Rename { id, .. } => ("rename_project", json!({ "target": id, "name": name })),
+        },
+        Action::CloseProject { id, .. } => ("close_project", json!({ "target": id })),
         Action::StopAgent { id, .. } => ("stop", json!({ "target": id })),
         Action::DropTask {
             name,
@@ -446,10 +486,15 @@ pub fn describe(action: &Action) -> Option<(&'static str, Map<String, Value>)> {
             "drop",
             json!({ "target": name, "force": force, "delete_branch": delete_branch }),
         ),
-        Action::PickProject(purpose) => (
-            "pick_repo",
-            json!({ "purpose": format!("{purpose:?}").to_lowercase() }),
-        ),
+        Action::PickRepo(purpose) => {
+            let purpose = match purpose {
+                Purpose::Task => "task",
+                Purpose::Chat => "chat",
+                Purpose::Shell => "shell",
+                Purpose::Project(_) => "project",
+            };
+            ("pick_repo", json!({ "purpose": purpose }))
+        }
         Action::ChatHistory { dir } => ("chat_history", json!({ "dir": dir })),
         Action::CreateChat { dir, session } => (
             "create_chat",
@@ -745,6 +790,64 @@ mod tests {
             (&"snooze".into(), &"fix".into())
         );
         assert_eq!(lines[1]["until"], 1_800_000_000);
+    }
+
+    #[test]
+    fn a_line_says_which_project_is_open() {
+        let (mut rec, log) = recorder();
+        let mut app = App::new();
+        let project = json!({"id": "p-1", "name": "catalog", "supervisor": "c-1",
+            "created_at": 0});
+        app.set_projects(vec![serde_json::from_value(project).unwrap()]);
+        let naming = || {
+            let what = Naming::Rename {
+                id: "p-1".into(),
+                was: "catalog".into(),
+            };
+            Mode::NameProject(super::super::projects::NameProject {
+                what,
+                name: Default::default(),
+                refused: None,
+            })
+        };
+        // On its row, naming it: how many characters, never which.
+        press(&mut rec, &mut app, char_key('N'), naming());
+        for c in "secret".chars() {
+            press(&mut rec, &mut app, char_key(c), naming());
+        }
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut rec, &mut app, esc, Mode::Normal);
+        let before = rec.before(&mut app);
+        app.open_project("p-1");
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        rec.input(&mut app, before, Input::Key(&enter), None, Duration::ZERO);
+        let entries = vec![Pick::Task("fix".into()), Pick::Chat("c-2".into())];
+        let place = Action::PlaceInProject {
+            into: None,
+            entries: entries.clone(),
+        };
+        let (name, fields) = describe(&place).unwrap();
+        assert_eq!(
+            (name, &fields["target"]),
+            ("place_in_project", &Value::Null)
+        );
+        assert_eq!(fields["entries"], json!(["fix", "c-2"]));
+        let pick = Action::PickRepo(Purpose::Project(entries));
+        assert_eq!(describe(&pick).unwrap().1["purpose"], "project");
+
+        let lines = lines(log);
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        for (line, of) in [
+            (&lines[0], ["N", "normal", "p-1", "catalog"]),
+            (&lines[1], ["esc", "project_name", "p-1", "catalog"]),
+        ] {
+            let said = ["key", "mode", "id", "on"].map(|field| line[field].as_str().unwrap());
+            assert_eq!(said, of);
+            assert!(line.get("project").is_none(), "the main view");
+        }
+        assert_eq!(lines[1]["chars"], 6);
+        assert_eq!(lines[2]["project"], "p-1");
+        assert!(!log.lines().concat().contains("secret"));
     }
 
     #[test]

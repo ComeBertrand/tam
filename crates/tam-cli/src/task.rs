@@ -153,6 +153,8 @@ pub struct Task {
     pub last_activity: Option<u64>,
     /// Out of the list for a time; `None`: awake.
     pub snooze: Option<Snooze>,
+    /// Id of the project it is part of.
+    pub project: Option<String>,
 }
 
 impl Task {
@@ -169,6 +171,7 @@ impl Task {
             run_count: info.run_count,
             last_activity: info.last_activity,
             snooze: info.snooze.map(|s| *s),
+            project: info.project,
         }
     }
 
@@ -192,6 +195,7 @@ impl Task {
         self.run_count = info.run_count;
         self.last_activity = info.last_activity;
         self.snooze = info.snooze.map(|s| *s);
+        self.project = info.project;
     }
 
     /// The member actions apply to while a task has a single member.
@@ -298,6 +302,7 @@ mod tests {
             run_count: 3,
             last_activity: Some(now_secs()),
             snooze: None,
+            project: None,
         }
     }
 

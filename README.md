@@ -103,6 +103,7 @@ tam drop fix-auth       # stop the agent and remove the worktree (-b: delete the
 | `x` | Stop the agent |
 | `d` | Drop the task |
 | `z` | Snooze: out of the list for a time, unless something new happens |
+| `P` | Put it in a [project](docs/dashboard.md#projects): one row for everything that serves a goal, which `enter` opens and `esc` leaves |
 | `v` | Scroll back through the agent's screen (`ctrl-b`/`ctrl-f` by page), or [read it in nvim](docs/configuration.md#scroll-mode) |
 | `/` | Filter |
 | `tab` | Group by repository, or most urgent first |
@@ -118,6 +119,7 @@ The mouse works too: click to select, scroll the pane, drag over it to copy. The
 | **Task** | A named unit of work: a branch, its worktree and its agent session. `tam new NAME` makes one, `tam drop NAME` cleans it up. |
 | **Member** | One worktree of a task, with at most one agent. A task has one member per repository: `tam new feat -r api -r web` makes `feat/api` and `feat/web`. |
 | **Chat** | An agent session on a repository's main checkout, with no branch or worktree of its own: for questions, debugging, a deployment. `tam chat`, or `c` in the dashboard. Closed after 3 days without use, unless kept. |
+| **Project** | The tasks, chats and shells of one goal, kept together: one row in the list, with a chat that supervises it. `tam project new NAME`, or `P` in the dashboard. |
 | **Shell** | Your `$SHELL`, kept running by the daemon in a worktree, a main checkout or any directory. `tam shell`, or `s` in the dashboard. |
 | **Daemon** | Owns the agents and shells. Starts with your first command and exits 30 seconds after the last agent, shell and client are gone. |
 
@@ -145,7 +147,7 @@ tam never stores a status. It derives it every time from the agent, git and rece
 tam new checkout-v2 -r api -r web -p "Add the checkout v2 endpoint and its page"
 ```
 
-Each repository gets a worktree on branch `checkout-v2` and an agent of its own. Each agent is told about the others when it starts (their repository, their worktree, how to reach them), can read their worktrees, and can message them, so a backend agent and a frontend agent agree on an API without you relaying. `-r` takes a path, or a project name as `tam ls` shows it. tam attaches you to the first agent; reach the other from the dashboard or with `tam attach checkout-v2/web`. See [Tasks](docs/tasks.md) and [Agents working together](docs/collaboration.md).
+Each repository gets a worktree on branch `checkout-v2` and an agent of its own. Each agent is told about the others when it starts (their repository, their worktree, how to reach them), can read their worktrees, and can message them, so a backend agent and a frontend agent agree on an API without you relaying. `-r` takes a path, or a repository's name as `tam ls` shows it. tam attaches you to the first agent; reach the other from the dashboard or with `tam attach checkout-v2/web`. See [Tasks](docs/tasks.md) and [Agents working together](docs/collaboration.md).
 
 ### Messages
 
@@ -222,18 +224,19 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `tam attach [NAME]` | Attach to a running agent or shell (`ctrl-]` detaches) |
 | `tam stop [NAME]` | Stop a task's agents (the task stays) |
 | `tam drop NAME [-b]` | Stop the agents, remove the worktrees (`-b`: and the branches), forget the task |
-| `tam ps` | List chats, shells and tasks with their status |
+| `tam ps` | List projects, chats, shells and tasks with their status |
 | `tam msg NAME TEXT [--wait]` | Send a message to an agent |
 | `tam ask` | List the questions agents wait on (`tam ask read`, `tam ask answer`) |
 | `tam chat [REPO]` | Start a chat on a repository's main checkout |
 | `tam shell [NAME]` | Open a shell in a task's worktree |
+| `tam project new NAME` | Keep the tasks, chats and shells of one goal together (`tam project`: list them; `tam ps NAME`: what is in one) |
 | `tam output [SHELL]` | Print the last lines a shell shows, for you or an agent |
 | `tam wait NAME` / `tam result NAME` | Wait until agents stop working / print their last response |
 | `tam diff NAME --turn` | Show what an agent changed in its last turn |
 | `tam adopt`, `tam repair` | Make a worktree created by hand a task / recreate a deleted one |
 | `tam approve` | Approve the commands a repository's `.tam.toml` runs in new worktrees |
 | `tam merge`, `tam split` | Move members between tasks |
-| `tam snooze NAME [WHEN]` | Put a task or a chat out of the list for a time (`tam wake` brings it back) |
+| `tam snooze NAME [WHEN]` | Put a task, a chat or a project out of the list for a time (`tam wake` brings it back) |
 | `tam skill install` | Teach the Claude Code sessions you start yourself [to delegate with tam](docs/claude-code.md#the-tam-skill) (those tam starts know) |
 
 NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `run`, `stop` and `attach` act on the task whose worktree you are in. `tam help COMMAND` gives the details.
@@ -244,6 +247,7 @@ NAME is a task, `TASK/MEMBER` for one member of a task, or a chat. Without it, `
 |---|---|
 | [Tasks](docs/tasks.md) | Creating, dropping, adopting, repairing, merging, splitting and snoozing tasks, what an agent changed in a turn |
 | [Dashboard](docs/dashboard.md) | Every key, the pane, scrolling or reading in nvim, the mouse |
+| [Projects](docs/projects.md) | The tasks, chats and shells of one goal, kept together |
 | [Chats](docs/chats.md) | Agent sessions on a repository's main checkout |
 | [Shells](docs/shells.md) | Shells the daemon keeps running |
 | [Agents working together](docs/collaboration.md) | Messages, peers, questions, and the task's brief |

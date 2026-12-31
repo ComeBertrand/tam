@@ -22,10 +22,9 @@ use super::theme;
 const OFFERED: [&str; 3] = ["3 hours", "tomorrow", "Monday"];
 const NO_END: &str = "no end";
 
-/// Asks until when a task or chat is snoozed: one of a few choices, or a
-/// time typed.
+/// Asks until when an entry is snoozed: one of a few choices, or a time typed.
 pub struct SnoozeDialog {
-    /// What the request names: the task, by name, or the chat, by id.
+    /// What the request names: a task, by name, or a chat or project, by id.
     pub target: String,
     /// How to name it to the user.
     pub label: String,

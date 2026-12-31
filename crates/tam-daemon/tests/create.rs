@@ -104,12 +104,13 @@ fn create_request(task: &str, members: &[NewMember], source: Option<&str>, join:
         join,
         env: Default::default(),
         from: None,
+        project: None,
     }
 }
 
 fn created(resp: Response) -> TaskInfo {
     match resp {
-        Response::Task { task, .. } => task,
+        Response::Task { task, .. } => *task,
         other => panic!("expected Task, got {other:?}"),
     }
 }
@@ -297,6 +298,7 @@ async fn git_runs_in_the_environment_of_the_request() {
         join: false,
         env,
         from: None,
+        project: None,
     };
     created(cmd.request(&request).await);
     assert_eq!(std::fs::read_to_string(&mark).unwrap(), "from the client\n");

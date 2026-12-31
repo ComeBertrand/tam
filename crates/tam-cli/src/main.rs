@@ -40,6 +40,7 @@ mod join;
 mod moves;
 mod msg;
 mod peers;
+mod project;
 mod repos;
 mod shell;
 mod skill;
@@ -54,7 +55,7 @@ mod ps;
 mod schema;
 mod script;
 
-use cli::{AskCommand, Cli, Commands};
+use cli::{AskCommand, Cli, Commands, ProjectCommand};
 use tam_proto::{MemberInfo, RunInfo, SessionChoice, TaskInfo};
 
 #[tokio::main]
@@ -123,6 +124,7 @@ async fn run(cli: Cli) -> Result<()> {
             repo,
             join,
             brief,
+            project,
         } => {
             // A pattern may expand the brief, and give the start prompt.
             let brief = match brief {
@@ -132,9 +134,16 @@ async fn run(cli: Cli) -> Result<()> {
             let prompt = prompt.or_else(|| brief.as_ref().and_then(|b| b.prompt.clone()));
             let mut client = client::Client::connect().await?;
             let name = join::task_name(&mut client, name).await?;
+            let project = project::asked(&mut client, project.as_deref()).await?;
             // A task owns its worktrees: branch NAME of each repository.
-            let (task, members) =
-                new_members(&mut client, &name, source.as_deref(), &repo, join, json).await?;
+            let new = NewMembers {
+                source: source.as_deref(),
+                repos: &repo,
+                join,
+                project: project.as_ref(),
+                json,
+            };
+            let (task, members) = new_members(&mut client, &name, new).await?;
             // Before the agents start: they are told it.
             if let Some(brief) = &brief {
                 brief::set_new(&mut client, &task.name, &brief.reference).await?;
@@ -416,32 +425,48 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::Ps { json } => {
-            let mut client = client::Client::connect().await?;
-            // Fresh worktree health from the daemon.
-            let infos = client.reconcile().await?;
-            let chats = client.list_chats().await?;
-            let shells = client.list_shells().await?;
-            let agents = client.list_agents().await.unwrap_or_default();
-            if json {
-                return script::ps(&mut client, infos, chats, shells, &agents).await;
-            }
+        Commands::Ps { project, json } => ps::ps(project.as_deref(), json).await?,
 
-            let mut tasks: Vec<task::Task> = infos
-                .into_iter()
-                .map(|info| task::Task::from_info(info, &agents))
-                .collect();
-
-            tasks.sort_by_key(|t| (t.status().sort_priority(), t.name.clone()));
-
-            // Most urgent first, else in creation order.
-            let mut chats: Vec<chat::Chat> = chats
-                .into_iter()
-                .map(|info| chat::Chat::new(info, &agents))
-                .collect();
-            chats.sort_by_key(|c| c.status().sort_priority());
-            for line in ps::text(tasks, chats, &shells, when::Clock::system()) {
-                println!("{line}");
+        Commands::Project { json, command } => {
+            match command.unwrap_or(ProjectCommand::List { json }) {
+                ProjectCommand::List { json } => project::list(json).await?,
+                ProjectCommand::New {
+                    name,
+                    repo,
+                    chat,
+                    prompt,
+                    detach,
+                    json,
+                } => {
+                    project::new(project::NewProject {
+                        name,
+                        repo,
+                        chat,
+                        prompt,
+                        detach,
+                        json,
+                    })
+                    .await?
+                }
+                ProjectCommand::Show { name, json } => project::show(name.as_deref(), json).await?,
+                ProjectCommand::Add {
+                    name,
+                    entries,
+                    json,
+                } => project::place(Some(&name), &entries, json).await?,
+                ProjectCommand::Remove { entries, json } => {
+                    project::place(None, &entries, json).await?
+                }
+                ProjectCommand::Set {
+                    project,
+                    name,
+                    supervisor,
+                    json,
+                } => {
+                    let changes = project::Changes { name, supervisor };
+                    project::set(&project, changes, json).await?
+                }
+                ProjectCommand::Close { name, json } => project::close(&name, json).await?,
             }
         }
 
@@ -640,6 +665,7 @@ async fn run(cli: Cli) -> Result<()> {
             repo,
             name,
             session,
+            project,
             keep,
             prompt,
             detach,
@@ -649,6 +675,7 @@ async fn run(cli: Cli) -> Result<()> {
                 repo,
                 name,
                 session,
+                project,
                 keep,
                 prompt,
                 detach,
@@ -678,12 +705,14 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Shell {
             target,
             repo,
+            project,
             detach,
             json,
         } => {
             shell::open(shell::NewShell {
                 target,
                 repo,
+                project,
                 detach,
                 json,
             })
@@ -752,9 +781,9 @@ async fn resolve_member(
 }
 
 /// Find the member, chat or shell a command acts on: named (what
-/// `resolve_member` takes, then a chat's id or name, then a shell's id), else
-/// the member whose worktree contains the current directory (never a chat
-/// nor a shell).
+/// `resolve_member` takes, then a chat's id or name, then a project's, for the
+/// chat that supervises it, then a shell's id), else the member whose worktree
+/// contains the current directory (never a chat nor a shell).
 async fn resolve_target(client: &mut client::Client, name: Option<&str>) -> Result<client::Target> {
     match name {
         Some(name) => client.resolve_target(name).await,
@@ -810,20 +839,32 @@ fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-/// `tam new`: have the daemon create worktrees on branch `name` in the
-/// repositories `repos` name (default: the current one), as a new task or
-/// with `join` as new members of the existing task. All or nothing. Returns
-/// the task and its new members.
+struct NewMembers<'a> {
+    source: Option<&'a str>,
+    /// As typed (none: the current one).
+    repos: &'a [String],
+    join: bool,
+    project: Option<&'a tam_proto::ProjectInfo>,
+    json: bool,
+}
+
+/// `tam new`: have the daemon create worktrees on branch `name`, as a new
+/// task or with `join` as new members of the existing task. All or nothing.
+/// Returns the task and its new members.
 async fn new_members(
     client: &mut client::Client,
     name: &str,
-    source: Option<&str>,
-    repos: &[String],
-    join: bool,
-    json: bool,
+    new: NewMembers<'_>,
 ) -> Result<(TaskInfo, Vec<MemberInfo>)> {
     use anyhow::Context;
 
+    let NewMembers {
+        source,
+        repos,
+        join,
+        project,
+        json,
+    } = new;
     // Before fetching anything (the daemon checks again).
     let exists = client.list_tasks().await?.iter().any(|t| t.name == name);
     if exists && !join {
@@ -844,7 +885,10 @@ async fn new_members(
         Some(_) => Vec::new(),
         None => repos::diverged_notes(&members),
     };
-    let task = client.create_members(name, members, source, join).await?;
+    let project = project.map(|p| p.id.as_str());
+    let task = client
+        .create_members(name, members, source, join, project)
+        .await?;
     for note in notes {
         eprintln!("Note: {note} (-s REF starts it elsewhere)");
     }

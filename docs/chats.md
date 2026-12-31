@@ -9,6 +9,7 @@ tam chat [REPO]                Start a chat on the repository (default: the curr
 tam chat -n NAME               ... named NAME (default: shown by its session's name, else its id)
 tam chat --session ID          ... resuming an existing session of that agent instead of a new one
 tam chat --keep                ... kept: never closed for want of turns
+tam chat --project NAME        ... in this project
 tam chat -p TEXT -d            On a prompt, without attaching (--json: print a receipt)
 
 tam close CHAT                 Stop the chat's agent and forget the chat (asks first; -y: don't)
@@ -26,11 +27,11 @@ CHAT is a chat's id, or its name.
 
 ## Where a chat runs
 
-A chat runs on the main checkout of its repository: REPO is a path to the repository (or to any directory in it, a worktree too), or its project name as `tam ls` shows it. Several chats can share a repository. `tam ps` lists the chats above the tasks, with their ids; a chat's status is its agent's, else `idle`, and CLOSES says when autoclean closes it (`in 3d`, rounded up; `due`; `kept`; or `-` when autoclean is off).
+A chat runs on the main checkout of its repository: REPO is a path to the repository (or to any directory in it, a worktree too), or its name as `tam ls` shows it. Several chats can share a repository. `tam ps` lists the chats above the tasks, with their ids; a chat's status is its agent's, else `idle`, and CLOSES says when autoclean closes it (`in 3d`, rounded up; `due`; `kept`; or `-` when autoclean is off).
 
 ## How names resolve
 
-A name means a task before it means a chat. `tam attach`, `tam stop`, `tam run`, `tam msg`, `tam wait`, `tam result` and `tam history` look for a task first (its name, `TASK/MEMBER`, a member id, from an agent a peer's short name), then for a chat's id, then for a chat's name. A chat cannot be named like an existing task (nor `TASK/…`); a task made later with a chat's name takes it, and the chat is still reached by its id. `tam close`, `tam rename` and `tam keep` take only chats. Without a name, the current directory names a task's worktree, never a chat.
+A name means a task before it means a chat. `tam attach`, `tam stop`, `tam run`, `tam msg`, `tam wait`, `tam result` and `tam history` look for a task first (its name, `TASK/MEMBER`, a member id, from an agent a peer's short name), then for a chat's id, then for a chat's name. A chat cannot be named like an existing task (nor `TASK/…`); a task made later with a chat's name takes it, and the chat is still reached by its id. A [project's](projects.md) name comes last, for the chat that supervises it. `tam close`, `tam rename` and `tam keep` take only chats. Without a name, the current directory names a task's worktree, never a chat.
 
 ## Sessions and closing
 
@@ -38,7 +39,7 @@ A name means a task before it means a chat. `tam attach`, `tam stop`, `tam run`,
 
 ## Autoclean
 
-A chat (an agent session on a repository's main checkout, started from tam) is closed by itself after `autoclean` days without a turn: a prompt you type, or an answer to a permission request or a question. The days count from its last turn, its creation, or when you stopped keeping it. A chat is never closed while its agent works ([in the background](tasks.md#work-in-the-background) too) or waits on you, nor while you are attached to it or typing in it, and a kept chat never is. A [snoozed](tasks.md#snoozing) chat is not either: its days start again when it comes back. The agent's transcript stays (until it deletes old ones; Claude does, after 30 days by default): the chat can be made again from its session. The setting is read again every minute: no restart needed.
+A chat (an agent session on a repository's main checkout, started from tam) is closed by itself after `autoclean` days without a turn: a prompt you type, or an answer to a permission request or a question. The days count from its last turn, its creation, or when you stopped keeping it. A chat is never closed while its agent works ([in the background](tasks.md#work-in-the-background) too) or waits on you, nor while you are attached to it or typing in it, and a kept chat never is, nor one that supervises a [project](projects.md#the-supervising-chat). A [snoozed](tasks.md#snoozing) chat is not either: its days start again when it comes back. The agent's transcript stays (until it deletes old ones; Claude does, after 30 days by default): the chat can be made again from its session. The setting is read again every minute: no restart needed.
 
 Set the number of days with `autoclean` in the `[chat]` section of the [configuration](configuration.md) (3 by default; `0` or `false`: never).
 

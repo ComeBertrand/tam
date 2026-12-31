@@ -7,7 +7,7 @@ a task spanning two repositories, chats and shells.
 
 It runs beside your own tam without touching it: everything lives under
 `$TAM_DEMO` (default `/tmp/tam-demo`), with its own daemon, task ledger,
-config, Claude files, git identity and `$HOME`, so the project picker
+config, Claude files, git identity and `$HOME`, so the repository picker
 finds the demo repositories only.
 
 ## Use

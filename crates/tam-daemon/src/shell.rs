@@ -43,6 +43,8 @@ pub struct Shell {
     name: Option<String>,
     /// What it was doing when last looked at.
     doing: Doing,
+    /// The project it is part of (its id); none in a member's worktree.
+    project: Option<String>,
     opened_at: u64,
     /// Opening order, for `ListShells`.
     seq: u64,
@@ -58,6 +60,8 @@ pub struct Opening {
     pub repo: Option<String>,
     pub number: u32,
     pub seq: u64,
+    /// See [`Shell::set_project`].
+    pub project: Option<String>,
 }
 
 impl Shell {
@@ -75,7 +79,7 @@ impl Shell {
             command: None,
             cwd: Some(opening.dir.clone()),
         };
-        Ok(Self {
+        let mut shell = Self {
             pty,
             doing,
             place: opening.place,
@@ -83,9 +87,12 @@ impl Shell {
             repo: opening.repo,
             number: opening.number,
             name: None,
+            project: None,
             opened_at: crate::ledger::now(),
             seq: opening.seq,
-        })
+        };
+        shell.set_project(opening.project);
+        Ok(shell)
     }
 
     pub fn info(&self, id: &str) -> ShellInfo {
@@ -103,6 +110,7 @@ impl Shell {
             cwd: self.doing.cwd.clone(),
             last_output_at: crate::ledger::now_ms()
                 .saturating_sub(self.pty.silent_for().as_millis() as u64),
+            project: self.project.clone(),
         }
     }
 
@@ -139,6 +147,17 @@ impl Shell {
             Place::Member(id) => Some(id),
             Place::Checkout(_) | Place::Dir(_) => None,
         }
+    }
+
+    /// The project it is part of (its id).
+    pub fn project(&self) -> Option<&str> {
+        self.project.as_deref()
+    }
+
+    /// `project` is ignored for one in a member's worktree: it is where its
+    /// task is.
+    pub fn set_project(&mut self, project: Option<String>) {
+        self.project = project.filter(|_| self.member().is_none());
     }
 
     /// Name it (`None`: `Shell #3` again; see [`name`]).

@@ -7,6 +7,7 @@ A **shell** is your `$SHELL`, run by the daemon in a task's worktree, on a repos
 ```
 tam shell [NAME]               Open a shell in the task's worktree (default: where you are) and attach
 tam shell -r REPO              ... on the repository's main checkout instead
+tam shell --project NAME       ... in this project (not for a task's worktree: it is where the task is)
 tam shell -d                   Don't attach: print its id (--json: print a receipt)
 
 tam attach SHELL               Attach to the shell
@@ -24,7 +25,7 @@ A shell is your `$SHELL`, run by the daemon in a task's worktree or on a reposit
 
 ## Where a shell opens
 
-NAME is what `tam run` takes (a task, `TASK/MEMBER`, a member id), or a chat (its main checkout); REPO what `tam chat` takes (a path, or a project name as `tam ls` shows it; from a worktree, its main checkout). With neither, the shell opens in the task worktree you are in, else on the main checkout you are in; in a worktree no task has, `tam shell` refuses (`tam adopt` makes it a task's, `tam shell -r .` opens one on its main checkout). The dashboard opens one in any directory: in a task's worktree (or a directory in it) it goes below that task, in a main checkout (or a directory in it) with that repository, anywhere else (your home, a worktree no task has) on its own, named after its directory. Without a terminal, or with `-d`, it opens the shell and prints its id alone on stdout (how to attach goes to stderr). `tam ps` lists the shells on main checkouts and other directories in a table of their own after the chats (NOW: what they are doing), and a task's shells below its row (below its member's, in a task with several), each with its id and what it is doing. The commands that act on agents or tasks (`run`, `msg`, `wait`, `result`, `history`, `drop`, `merge`, `close`) say when a name is a shell's id. The [dashboard](dashboard.md#shells) has them too.
+NAME is what `tam run` takes (a task, `TASK/MEMBER`, a member id), or a chat (its main checkout); REPO what `tam chat` takes (a path, or a repository's name as `tam ls` shows it; from a worktree, its main checkout). With neither, the shell opens in the task worktree you are in, else on the main checkout you are in; in a worktree no task has, `tam shell` refuses (`tam adopt` makes it a task's, `tam shell -r .` opens one on its main checkout). The dashboard opens one in any directory: in a task's worktree (or a directory in it) it goes below that task, in a main checkout (or a directory in it) with that repository, anywhere else (your home, a worktree no task has) on its own, named after its directory. Without a terminal, or with `-d`, it opens the shell and prints its id alone on stdout (how to attach goes to stderr). `tam ps` lists the shells on main checkouts and other directories in a table of their own after the chats (NOW: what they are doing), and a task's shells below its row (below its member's, in a task with several), each with its id and what it is doing. The commands that act on agents or tasks (`run`, `msg`, `wait`, `result`, `history`, `drop`, `merge`, `close`) say when a name is a shell's id. The [dashboard](dashboard.md#shells) has them too.
 
 ## Showing a shell to an agent
 

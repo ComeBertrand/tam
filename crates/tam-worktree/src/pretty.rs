@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A discovered project with its computed pretty name.
+/// A discovered repository (or worktree) with its computed pretty name.
 #[derive(Debug, Clone)]
 pub struct PrettyEntry {
-    /// Absolute path to the project or worktree root.
+    /// Absolute path to the repository's or worktree's root.
     pub path: PathBuf,
     /// Display name with disambiguation suffix (e.g. `"myapp [projects]"`).
     pub display_name: String,
@@ -54,11 +54,11 @@ pub fn worktree_main_repo_name(path: &Path) -> Result<String> {
     }
 }
 
-/// Build pretty names for a list of discovered project paths.
+/// Build pretty names for a list of discovered repositories' paths.
 ///
 /// Rules:
 /// 1. Base display name is the directory basename.
-/// 2. If worktree: strip `<project>--` prefix, annotate with `@<project>`.
+/// 2. If worktree: strip `<repo>--` prefix, annotate with `@<repo>`.
 /// 3. Disambiguate collisions with shortest unique parent path suffix.
 pub fn build_pretty_names(paths: &[PathBuf]) -> Vec<PrettyEntry> {
     // Step 1: compute base names
@@ -268,7 +268,7 @@ pub fn prettify(path: &Path, paths: &[PathBuf]) -> Result<String> {
             }
         }
     }
-    bail!("no project matches path '{}'", path.display())
+    bail!("no repository matches path '{}'", path.display())
 }
 
 /// Resolve a pretty name to an absolute path.
@@ -283,10 +283,10 @@ pub fn resolve(pretty_name: &str, paths: &[PathBuf]) -> Result<PathBuf> {
         .collect();
 
     match matches.len() {
-        0 => bail!("no project matches '{}'", pretty_name),
+        0 => bail!("no repository matches '{}'", pretty_name),
         1 => Ok(matches[0].path.clone()),
         _ => bail!(
-            "ambiguous name '{}' matches {} projects",
+            "ambiguous name '{}' matches {} repositories",
             pretty_name,
             matches.len()
         ),
@@ -438,7 +438,6 @@ mod tests {
 
     #[test]
     fn test_pretty_worktree_with_collision() {
-        // A worktree whose short name collides with another project
         let tmp = TempDir::new().unwrap();
 
         let feature_repo = tmp.path().join("Workspace").join("feature");

@@ -9,8 +9,9 @@ architecture patterns); decisions and what is left are in the GitHub issues.
 User documentation: `README.md` is for a first-time user only (what tam is,
 install, quick start, the dashboard's main keys, concepts, a command table,
 links); keep it short. The reference is `docs/`, one page per topic
-(`tasks`, `dashboard`, `chats`, `shells`, `collaboration`, `scripting`,
-`configuration`, `claude-code`, `pi`, indexed by `docs/README.md`): a feature's
+(`tasks`, `dashboard`, `projects`, `chats`, `shells`, `collaboration`,
+`scripting`, `configuration`, `claude-code`, `pi`, indexed by
+`docs/README.md`): a feature's
 documentation goes there, and the README at most links to it. The `--help`
 strings' "see README, Scripting" lands on the README's short Scripting
 section, which links to `docs/scripting.md`. Screenshots, recordings and the
@@ -24,7 +25,7 @@ real work: a change to the hooks tam reads may need one there too.
 - `tam-proto`    — wire protocol types (daemon <-> client)
 - `tam-daemon`   — daemon: PTY management, agent screens, agent lifecycle, state detection, task ledger, task drop,
   worktree reconciliation (member health, repair, adopt), chats, shells
-- `tam-worktree` — library: git ops, worktree CRUD, project discovery, pretty names, init,
+- `tam-worktree` — library: git ops, worktree CRUD, repository discovery, pretty names, init,
   where tam's config and data live (`xdg`, `config::config_path`)
 - `tam-cli`      — binary `tam`: CLI, TUI, bridges worktrees and agents
 
@@ -889,7 +890,7 @@ adopt). `tam-cli` depends on all three.
   (`Pending::lines`), and never logged by the dashboard. Clients only: the
   daemon runs no init.
 - **`include` stays in the worktree (#115)** — `init.rs`:
-  `load_project_config` refuses a pattern that is absolute or has `..`
+  `load_repo_config` refuses a pattern that is absolute or has `..`
   (tracked file or not), so every caller of `approval::pending` does before
   it creates anything; `copy_include_files` skips a file that a symlink of
   the branch leads out of the worktree (`lands_inside`, dangling links too:
@@ -924,7 +925,7 @@ adopt). `tam-cli` depends on all three.
   hooks and filters such as git-lfs see the caller's `PATH`; `RepairMember`
   too). Never recorded or logged. The daemon never fetches: the client does first. `tam new NAME [-r REPO]...
   [--join]` resolves each REPO in `tam-cli/src/repos.rs`: an existing path
-  (any directory in the repository), else a project name exactly as `tam ls
+  (any directory in the repository), else a repository's name exactly as `tam ls
   --porcelain` prints it (discovery under `$HOME`, only then, once). Worktree
   directories come from `worktree::target_dir` (`<root>/<repo>--<name>`);
   `.tam.toml` init runs after the task is recorded. NAME may be left out with
@@ -935,7 +936,7 @@ adopt). `tam-cli` depends on all three.
   `script::start_detached` gets the new members only (`--json`: no text from
   `new_members`, the receipt lists them). `tam run`/`attach` of a
   multi-member task name refuse and list `TASK/MEMBER` names. The TUI's `t`
-  flow does the same (`do_new_task`): `tab` picks several projects
+  flow does the same (`do_new_task`): `tab` picks several repositories
   (`PickerState::marked`, in order), and the name of an existing task adds
   them to it (the name popup says so). `CreateTask` (record worktrees made
   otherwise) is only for tests now. Tests: `crates/tam-daemon/tests/create.rs`,
@@ -952,7 +953,9 @@ adopt). `tam-cli` depends on all three.
   drop dialogs of a task with several members offer the focused member alone
   (`m`, `M` with its branch; `MemberChoice`), sent by member id: `<task>/<member>`
   could name another task.
-- **Task list** — `tui/table.rs` draws `App::rows`: the chats' section
+- **Task list** — `tui/table.rs` draws `App::rows`, those of the view shown (the
+  main one, or the open project's: see Projects in the dashboard): the projects'
+  section or the supervisor's, the chats'
   (`Row::Chats`, then a `Row::Chat` each, in creation order), the section
   of the shells on main checkouts (`Row::Shells`, then a `Row::Shell`
   each), then a header row per
@@ -969,8 +972,8 @@ adopt). `tam-cli` depends on all three.
   scroll between draws so the selected task's member and shell rows (and its group's
   header) stay in view. `gg`/`G` select the first/last entry
   (`App::pending_g`); `j`/`k` go from the chats to the tasks, through the
-  shells; the dashboard starts on the top entry (`set_chats`, `set_shells`,
-  then `set_tasks`). `tab`
+  shells; the dashboard starts on the top entry (`set_projects`, `set_chats`,
+  `set_shells`, then `set_tasks`). `tab`
   (`App::toggle_order`, `Order`) switches to attention first: no groups,
   chats and tasks in one list (`Entry::urgency`), a REPO column. Columns: status and time in it
   (`state_since`, else the task's `last_activity`), task, branch
@@ -1035,7 +1038,7 @@ adopt). `tam-cli` depends on all three.
   sessions are to be opened from tam. Custom
   commands (`config::CommandValues`): `{task}` the task's name or the
   chat's label, `{id}` the member's or chat's id, `{dir}` the worktree or
-  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x`, `z`, `space`, `M` and `S` came
+  the main checkout, `{provider}`. `c`, `p`, `N`, `v`, `x`, `z`, `space`, `M`, `S` and `P` came
   after custom commands could bind them (`config::YIELDING_KEYS`): a config that binds
   one still loads (every command reads it but the agents' hooks and
   inbox, run before it), the key runs the
@@ -1080,9 +1083,9 @@ adopt). `tam-cli` depends on all three.
   names it (`Mode::RenameShell`, `RenameShell`; empty: its number again; a
   refusal opens a notice). `s` is the one key that opens a shell (`!`
   was the other, gone: the owner wanted one): the picker
-  (`Mode::PickProject(_, Purpose::Shell)`, `start_pick_project`) whose first
+  (`Mode::PickRepo(_, Purpose::Shell)`, `start_pick_repo`) whose first
   item (`app::HERE`, kept first whenever it matches, and kept by
-  `set_projects` as `__` items are) is `shell_here`: the focused member's
+  `set_repos` as `__` items are) is `shell_here`: the focused member's
   worktree (`Member(id)`), a chat's main checkout (`Checkout`), where the
   selected shell runs (its member, else `Dir` of its directory); its
   label (`fix-api`, `api`, `~`) is in the filter, `PickerState::prefill`ed:
@@ -1091,7 +1094,7 @@ adopt). `tam-cli` depends on all three.
   edit (`PickerState::edit`, `prefilled`), so `s` `enter` opens one there
   and `s` then typing is one key from anywhere else. Then `~ (home)`, `.`
   (the dashboard's cwd, unless it is home), `enter path...` (any
-  directory, `~/` expanded: `expand_home`), the projects. Every other pick
+  directory, `~/` expanded: `expand_home`), the repositories. Every other pick
   is `ShellPlace::Dir(path)` (`shell_picked`): the daemon decides where it
   belongs. All are `Action::OpenShell`: `open_shell` sends
   `OpenShell` (`Client::open_shell`: `repos::agent_env` and `[spawn]
@@ -1169,13 +1172,13 @@ adopt). `tam-cli` depends on all three.
   or key (`handle_key_event`) takes the selection away. Input events are
   handled in batches (all those queued, then one draw); the screen is
   fetched again once per batch (`screen_moved`). `t` opens the picker at
-  once (`start_pick_project`, with `App::projects` from last time);
-  `discover_projects` runs on a thread, `App::set_projects` merges its
+  once (`start_pick_repo`, with `App::repos` from last time);
+  `discover_repos` runs on a thread, `App::set_repos` merges its
   result, keeping the filter, picks and highlighted item. The picker is
-  `Mode::PickProject(picker, Purpose)` (and the path prompt
+  `Mode::PickRepo(picker, Purpose)` (and the path prompt
   `SpawnEnterPath(_, Purpose)`): `t`'s for a task, `c`'s for a chat (see
   Chats in the dashboard), `s`'s for a shell (see Shells in the
-  dashboard), one mode so that pastes, the mouse and the projects found
+  dashboard), one mode so that pastes, the mouse and the repositories found
   reach all three.
 - **Brief and task directory (#25)** — one brief per task: a reference the
   user gave (URL, ticket id, path; tam never fetches or reads it), recorded
@@ -1485,13 +1488,79 @@ adopt). `tam-cli` depends on all three.
   selection goes to the entry now in its place (`take_snoozed`), not along
   with it. `App::reveal` unfolds them for an entry that must show (a shell
   opened there, the one selected when the filter is emptied).
+- **Projects (#116)** — a goal: a name, the chat that supervises it, and the
+  tasks, chats and shells that are part of it (`ProjectInfo { id, name,
+  supervisor, created_at, snooze }`; `project`, its id, on `TaskInfo`,
+  `ChatInfo` and `ShellInfo`). Protocol 9. In the ledger
+  (`ledger/projects.rs`, a child module as `daemon/projects.rs` is):
+  `ProjectCreated`, `ProjectChanged` (both with all of `ProjectSettings`, so
+  compaction keeps the latest), `ProjectClosed`, `ProjectSnoozed`/
+  `ProjectWoken`, and where a task or a chat is: `TaskInProject`,
+  `ChatInProject` (the latest kept; `None` for none). A shell's is with the
+  shell, in memory (`Shell::project`; `None` for one in a worktree: it is where
+  its task is). The id (`p-xxxxxxxx`) never changes: everything on the wire and
+  on disk is by it, the name is what is shown and typed (unique, no `/` nor
+  `:`: #117 writes `MACHINE:NAME`; never a task's, another chat's or an id;
+  kept when a task made later takes it).
+  What joins by itself (`DaemonState::project_for`): what an agent of the
+  project creates (`from` of `CreateMembers`, `AdoptWorktree`, `CreateChat`,
+  `OpenShell`), what is asked for with `project` (`--project`; the dashboard's
+  open one), a shell on a chat's checkout from `tam shell CHAT`. An agent of a
+  project makes nothing in another, nor joins a worktree to a task there. A merge
+  keeps the target's project, a split the source's. The supervisor cannot be closed,
+  taken out or snoozed by itself, and autoclean leaves it
+  (`Ledger::supervised_by`); a chat's autoclean clock starts again when it
+  joins or leaves a project or no longer supervises one (`placed_at`). Closing
+  forgets the project alone. What agents may do: `daemon/projects.rs`'s head;
+  a guard as `tam ask`'s, on `from`. A project is an `Entry` like a task and a
+  chat, so a snooze is `daemon/snooze.rs`'s: asleep, so are all its agents
+  (`is_snoozed`), and any of them wakes it; not what joins it, which its own
+  agents add meanwhile.
+  A project's name reaches its supervisor after every other name
+  (`Ledger::resolve_recipient`): `tam msg`, `attach`, `run`… CLI
+  (`project.rs`): `tam project [list] | new | show | add | remove | set |
+  close`, resolved by the client (`Client::find_project`: an id, then a name);
+  `new` is from a chat's agent (its own chat), `--chat`, else a new chat whose
+  agent is started, undone with the project when it cannot be. `Listing` puts
+  what the daemon lists with its projects: `ps::ps` prints a row per project
+  and the rest, `tam ps PROJECT` its content alone; `ps --json` keeps
+  everything, with `project` (its name) on each entry and `projects`.
+- **Projects in the dashboard (#116)** — `tui/projects.rs`. `App::projects`, from
+  `ListProjects` at start, then the events. The list shows one view at a time:
+  `App::project` is the open one's id, `None` the main view.
+  `App::visible_entries` and `rows` take what is in it (`in_view`): the main
+  view has a row per project (`Row::Projects`, `Entry::Project`,
+  `Pick::Project(id)`), then what is in none; an open one its supervisor
+  (`Row::Supervisor`, first in either order until attention sorts it), then its
+  tasks, chats and shells. An entry whose project the list does not have (yet, or
+  any more) is in the main view, so nothing is ever in neither. A project's row
+  has no agent (`App::focused` is `None`): its status is the most urgent inside
+  (`project_status`, not a snoozed one's), the time in it, the pane a list
+  (`pane`). `enter`, a click on the selected row, and whatever must show an entry
+  (`App::reveal`, `follow`, `a`) go through `show_view`, which keeps how each view
+  was left (`App::left`: selection and scroll); `open_project` goes back there,
+  the supervisor the first time. `esc` in the list, so the leave key too, is
+  `step_back`: the filter, then the marks, then `leave_project`. An open project
+  that closes leaves for the main view (`remove_project`). The filter finds a
+  project by what is inside (`finds_inside`) and stays on opening it when it does.
+  Counts, "need you" and the spinner are the view's (`heads`); `a` takes every
+  view's (`requests`).
+  Marks (`App::marked`: `Pick`s, in marking order) are on tasks, chats and shells
+  in no worktree, for `P` and `M`, those of the view alone (`marks`); a chat
+  that comes to supervise loses its mark (`prune_marks`). `P` (`ask`):
+  `Mode::PickProject` lists `+ new project`, the projects, `take out of …`; a new
+  one is made of the chat among them (`Supervisor::Chat`), else of a new chat on a
+  repository to pick (`Purpose::Project`), then named (`Mode::NameProject`, `N`'s
+  too, which stays open on what the daemon refuses). `create` starts that chat's
+  agent, undoing both when it cannot; `d` is `Mode::ConfirmCloseProject`. What is
+  made in an open project has its id in the request: the dashboard's client is
+  the user, with no agent to join by.
 - **Merge and split in the dashboard (#122)** — `tui/moves.rs`. `space` marks
-  the selected task (`App::marked`: names, in marking order; `mark`), or says
-  marks are for tasks; `esc` in the list (so the leave key too) takes them all
-  off, `remove_task` and `set_tasks` those of tasks gone. A marked row has `✓`
-  before its name and the theme's `marked` style (`table::render`: the task's
-  own row only). `M` (`ask_merge`: the marked ones but the selected task, into
-  it) and `S` (`ask_split`: `App::focused_member`) open `Mode::Move`
+  the selected entry (see Projects in the dashboard; `mark`); `esc` takes the
+  marks off, `prune_marks` those of what is gone. A marked row has `✓`
+  before its name and the theme's `marked` style (`table::render`: the
+  entry's own row only). `M` (`ask_merge`: the marked tasks but the selected one,
+  into it; a marked chat or shell is refused) and `S` (`ask_split`: `App::focused_member`) open `Mode::Move`
   (`MoveDialog { what: Move::Merge | Split, name, refused }`), the name
   prefilled with the task's the key was pressed on (the owner's choice: a split
   has to change it), or say in the status line why not: nothing marked, an
@@ -1827,6 +1896,23 @@ cargo test
   selection as one leaves or comes back, git left alone, `reveal`), `log.rs`
   (the time typed counted, never named). The CLI's
   tests of #114 share `tests/common` too: the real `tam`, one test per file.
+- Projects in the dashboard: `tui/projects.rs` (opening and leaving, what `esc` and
+  the filter do level by level, events moving entries from one view to the other,
+  a close, `P` on each kind of row and on marks, who supervises a new one, the
+  keys of a project's row, `a` and the mouse across views), `ui.rs` on
+  `project_dashboard()` (both views in either order, the header, the pane, the
+  dialogs, the footer and help, every mode), `log.rs`. Making one, with a chat of
+  its own or not, what is created inside, an agent that cannot start: by hand in
+  the sandbox, against a live daemon and `scripts/demo/bin/claude`.
+- Projects: `ledger/projects.rs` (folding and compaction, a chat made with its
+  project in one write, close, the supervisor and its clock, a snooze, merge
+  and split, names, a lost line), the daemon's `tests/projects.rs` (`World`:
+  made, filled and closed with its events; what an agent may change; snoozed
+  as a whole), `tam-proto` (requests, events and replies told apart); the
+  CLI's `project.rs` (what it prints, the commands parsed), `ps.rs` (a row,
+  its content on demand) and `tests/projects.rs` (the real `tam`, as the user
+  and as agents: every command, `--project`, `ps` and its JSON, names taken
+  for something else, exit statuses, an agent that cannot start).
 - Chat autoclean: the daemon's `chat_autoclean.rs` (one test: it sets
   `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR`, so `[chat] autoclean`
   is read from the test's config and no one's `[notify]` runs): pre-dated ledger lines
@@ -1959,7 +2045,7 @@ cargo test
   `ShellUpdated`, in `ListShells` too). The CLI's
   `shells.rs` (one test, the real `tam` with `SHELL=/bin/sh`, a worktree
   `tam new` made): `tam shell -d --json` from a worktree, on a task, with
-  `-r` (a project name), from a directory in a main checkout (the id on
+  `-r` (a repository's name), from a directory in a main checkout (the id on
   stdout); refused in a worktree no task has, outside any repository, for
   an unknown task or repository; `ps` (the table, the rows below the
   task) and `ps --json`; `run`, `msg`, `wait`, `result`, `history`,

@@ -127,6 +127,7 @@ impl App {
 
     fn status_of(&self, pick: &Pick) -> Option<TaskStatus> {
         match pick {
+            Pick::Project(id) => Some(self.project_status(id)),
             Pick::Chat(id) => self.find_chat(id).map(|chat| chat.status()),
             Pick::Task(name) => {
                 let task = self.tasks.iter().find(|t| t.name == *name);

@@ -263,6 +263,7 @@ impl World {
             join,
             env: BTreeMap::new(),
             from: from.map(str::to_string),
+            project: None,
         }
     }
 
@@ -361,6 +362,8 @@ impl World {
             name: Some(name.into()),
             session: None,
             provider: None,
+            project: None,
+            from: None,
         })
         .await
     }
@@ -436,7 +439,7 @@ impl Conn {
 
     pub async fn task(&mut self, request: &Request) -> TaskInfo {
         match self.request(request).await {
-            Response::Task { task, .. } => task,
+            Response::Task { task, .. } => *task,
             other => panic!("expected Task for {request:?}, got {other:?}"),
         }
     }

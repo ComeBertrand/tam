@@ -7,9 +7,10 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use tam_proto::{
-    AgentInfo, AskAnswer, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Request,
-    Response, RunInfo, ScreenInfo, SeenResponse, ServerMessage, SessionChoice, SessionInfo,
-    ShellInfo, ShellPlace, Snooze, TaskInfo, Turn, WorktreeReport,
+    AgentInfo, AskAnswer, ChatInfo, MemberInfo, MemberOutcome, MemberState, NewMember, Placed,
+    ProjectChange, ProjectInfo, Request, Response, RunInfo, ScreenInfo, SeenResponse,
+    ServerMessage, SessionChoice, SessionInfo, ShellInfo, ShellPlace, Snooze, Supervisor, TaskInfo,
+    Turn, WorktreeReport,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
@@ -280,7 +281,7 @@ impl Client {
     /// A task and its run history. Errors if the task does not exist.
     pub async fn get_task(&mut self, name: &str) -> Result<(TaskInfo, Vec<RunInfo>)> {
         match self.send(Request::GetTask { name: name.into() }).await? {
-            Response::Task { task, runs } => Ok((task, runs)),
+            Response::Task { task, runs } => Ok((*task, runs)),
             Response::Error { message } => Err(script::error(ErrorKind::NotFound, message)),
             other => Err(unexpected("GetTask", other)),
         }
@@ -301,7 +302,7 @@ impl Client {
             from: self.from.clone(),
         };
         match self.send(request).await? {
-            Response::Member { task, member, runs } => Ok((task, *member, runs)),
+            Response::Member { task, member, runs } => Ok((*task, *member, runs)),
             Response::Error { message } => Err(script::error(ErrorKind::NotFound, message)),
             other => Err(unexpected("ResolveMember", other)),
         }
@@ -410,7 +411,7 @@ impl Client {
             env: crate::repos::git_env(),
         };
         match self.send(request).await? {
-            Response::Member { task, member, .. } => Ok((task, *member)),
+            Response::Member { task, member, .. } => Ok((*task, *member)),
             other => Err(unexpected("RepairMember", other)),
         }
     }
@@ -427,22 +428,26 @@ impl Client {
             dir: dir.to_path_buf(),
             name: name.map(str::to_string),
             join: join.map(str::to_string),
+            from: self.from.clone(),
         };
         match self.send(request).await? {
-            Response::Task { task, .. } => Ok(task),
+            Response::Task { task, .. } => Ok(*task),
             other => Err(unexpected("AdoptWorktree", other)),
         }
     }
 
     /// Have the daemon create worktrees as the members of a new task `task`,
     /// or with `join` new members of the existing task `task`: all or
-    /// nothing, git running in our environment. Returns the task.
+    /// nothing, git running in our environment. A new task is part of
+    /// `project` (its id or name; by default that of the agent we are).
+    /// Returns the task.
     pub async fn create_members(
         &mut self,
         task: &str,
         members: Vec<NewMember>,
         source: Option<&str>,
         join: bool,
+        project: Option<&str>,
     ) -> Result<TaskInfo> {
         let request = Request::CreateMembers {
             task: task.into(),
@@ -452,9 +457,10 @@ impl Client {
             // Git runs with ours: hooks and filters see our PATH.
             env: crate::repos::git_env(),
             from: self.from.clone(),
+            project: project.map(str::to_string),
         };
         match self.send(request).await? {
-            Response::Task { task, .. } => Ok(task),
+            Response::Task { task, .. } => Ok(*task),
             other => Err(unexpected("CreateMembers", other)),
         }
     }
@@ -784,14 +790,15 @@ impl Client {
     /// Find the task member, chat or shell `target` names, as `tam msg`
     /// finds its recipient: a task name, `<task>/<member>`, a member id,
     /// from an agent tam started a peer's short name; then a chat's id, then
-    /// its name; then an open shell's id.
+    /// its name; then a project's, for the chat that supervises it; then an
+    /// open shell's id.
     pub async fn resolve_target(&mut self, target: &str) -> Result<Target> {
         let request = Request::ResolveTarget {
             target: target.into(),
             from: self.from.clone(),
         };
         match self.send(request).await? {
-            Response::Member { task, member, .. } => Ok(Target::Member(task, *member)),
+            Response::Member { task, member, .. } => Ok(Target::Member(*task, *member)),
             Response::Chat { chat, runs } => Ok(Target::Chat(*chat, runs)),
             Response::Shell { shell } => Ok(Target::Shell(*shell)),
             // A shell's id no longer open: it exited, or was closed.
@@ -829,12 +836,14 @@ impl Client {
 
     /// Make a chat on the repository whose main checkout is `dir`, run by
     /// the configured agent (`[agent] program`): its session files are the
-    /// ones `session` names and `chat_history` lists.
+    /// ones `session` names and `chat_history` lists. It is part of
+    /// `project`, as a task is ([`Self::create_members`]).
     pub async fn create_chat(
         &mut self,
         dir: &Path,
         name: Option<&str>,
         session: Option<&str>,
+        project: Option<&str>,
     ) -> Result<ChatInfo> {
         let config = crate::config::load_config().context("cannot read tam's config")?;
         let request = Request::CreateChat {
@@ -842,6 +851,8 @@ impl Client {
             name: name.map(str::to_string),
             session: session.map(str::to_string),
             provider: Some(config.agent),
+            project: project.map(str::to_string),
+            from: self.from.clone(),
         };
         Ok(chat_reply("CreateChat", self.send(request).await?)?.0)
     }
@@ -864,15 +875,14 @@ impl Client {
         Ok(chat_reply("KeepChat", self.send(request).await?)?.0)
     }
 
-    /// Put a task (its name) or a chat (its id) out of the list, until
-    /// `until` (`None`: no end). Returns it as it is now.
+    /// Put a task (its name), a chat (its id) or a project (its id) out of
+    /// the list, until `until` (`None`: no end). Returns it as it is now.
     pub async fn snooze(&mut self, target: &str, until: Option<u64>) -> Result<Listed> {
         let target = target.into();
         let response = self.send(Request::Snooze { target, until }).await?;
         listed("Snooze", response)
     }
 
-    /// Bring a snoozed task or chat back to the list.
     pub async fn wake(&mut self, target: &str) -> Result<Listed> {
         let target = target.into();
         let response = self.send(Request::Wake { target }).await?;
@@ -905,16 +915,19 @@ impl Client {
 
 /// Shells (#81): the user's `$SHELL` on a PTY the daemon owns.
 impl Client {
-    /// Open a shell on a task member's worktree or a main checkout: in our
-    /// environment and through `[spawn] wrapper`, as an agent we start
-    /// (`RunAgent`), so that it is the worktree's dev shell.
-    pub async fn open_shell(&mut self, on: ShellPlace) -> Result<ShellInfo> {
+    /// Open a shell in our environment and through `[spawn] wrapper`, as an
+    /// agent we start (`RunAgent`), so that it is the worktree's dev shell. It
+    /// is part of `project`, as a task is ([`Self::create_members`]), unless it
+    /// is in a worktree.
+    pub async fn open_shell(&mut self, on: ShellPlace, project: Option<&str>) -> Result<ShellInfo> {
         let request = Request::OpenShell {
             on,
             env: crate::repos::agent_env(),
             wrapper: crate::config::load_config()
                 .context("cannot read tam's config")?
                 .wrapper,
+            project: project.map(str::to_string),
+            from: self.from.clone(),
         };
         match self.send(request).await? {
             Response::Shell { shell } => Ok(*shell),
@@ -966,10 +979,99 @@ impl Client {
     }
 }
 
-/// What can be snoozed: a whole task, or a chat.
+impl Client {
+    /// The open projects, in creation order.
+    pub async fn list_projects(&mut self) -> Result<Vec<ProjectInfo>> {
+        match self.send(Request::ListProjects).await? {
+            Response::Projects { projects } => Ok(projects),
+            other => Err(unexpected("ListProjects", other)),
+        }
+    }
+
+    /// The project `target` names, by its id or its name. Errors if there is
+    /// none.
+    pub async fn find_project(&mut self, target: &str) -> Result<ProjectInfo> {
+        let mut projects = self.list_projects().await?;
+        let found = projects
+            .iter()
+            .position(|p| p.id == target)
+            .or_else(|| projects.iter().position(|p| p.name == target));
+        match found {
+            Some(i) => Ok(projects.swap_remove(i)),
+            None => Err(script::error(
+                ErrorKind::NotFound,
+                format!("project '{target}' not found"),
+            )),
+        }
+    }
+
+    pub async fn create_project(
+        &mut self,
+        name: &str,
+        supervisor: Supervisor,
+    ) -> Result<ProjectInfo> {
+        let request = Request::CreateProject {
+            name: name.into(),
+            supervisor,
+            from: self.from.clone(),
+        };
+        project("CreateProject", self.send(request).await?)
+    }
+
+    /// Change a project, all or none of `changes`. Returns it as it is now.
+    pub async fn change_project(
+        &mut self,
+        target: &str,
+        changes: Vec<ProjectChange>,
+    ) -> Result<ProjectInfo> {
+        let request = Request::ChangeProject {
+            project: target.into(),
+            changes,
+            from: self.from.clone(),
+        };
+        project("ChangeProject", self.send(request).await?)
+    }
+
+    /// Put tasks (by name), chats and shells (by id) in a project, or with
+    /// `None` take them out of theirs. Returns those that moved.
+    pub async fn place_in_project(
+        &mut self,
+        project: Option<&str>,
+        entries: Vec<String>,
+    ) -> Result<Vec<Placed>> {
+        let request = Request::PlaceInProject {
+            project: project.map(str::to_string),
+            entries,
+            from: self.from.clone(),
+        };
+        match self.send(request).await? {
+            Response::Placed { moved, .. } => Ok(moved),
+            other => Err(unexpected("PlaceInProject", other)),
+        }
+    }
+
+    /// Close a project: what is in it stays. Returns it as it was.
+    pub async fn close_project(&mut self, target: &str) -> Result<ProjectInfo> {
+        let request = Request::CloseProject {
+            project: target.into(),
+            from: self.from.clone(),
+        };
+        project("CloseProject", self.send(request).await?)
+    }
+}
+
+fn project(request: &str, response: Response) -> Result<ProjectInfo> {
+    match response {
+        Response::Project { project } => Ok(*project),
+        other => Err(unexpected(request, other)),
+    }
+}
+
+/// What can be snoozed: a whole task, a chat, or a whole project.
 pub enum Listed {
     Task(TaskInfo),
     Chat(Box<ChatInfo>),
+    Project(Box<ProjectInfo>),
 }
 
 impl Listed {
@@ -977,14 +1079,16 @@ impl Listed {
         match self {
             Self::Task(task) => task.snooze.as_deref().copied(),
             Self::Chat(chat) => chat.snooze.as_deref().copied(),
+            Self::Project(project) => project.snooze.as_deref().copied(),
         }
     }
 }
 
 fn listed(request: &str, response: Response) -> Result<Listed> {
     match response {
-        Response::Task { task, .. } => Ok(Listed::Task(task)),
+        Response::Task { task, .. } => Ok(Listed::Task(*task)),
         Response::Chat { chat, .. } => Ok(Listed::Chat(chat)),
+        Response::Project { project } => Ok(Listed::Project(project)),
         other => Err(unexpected(request, other)),
     }
 }

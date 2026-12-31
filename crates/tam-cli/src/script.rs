@@ -11,8 +11,9 @@ use serde::Serialize;
 use tam_proto::{AgentInfo, ChatInfo, MemberInfo, MemberOutcome, MemberState, ShellInfo, TaskInfo};
 
 use crate::background;
-use crate::cli::{AskCommand, Commands, Until};
+use crate::cli::{AskCommand, Commands, ProjectCommand, Until};
 use crate::client::{Client, Target};
+use crate::project::Project;
 use crate::schema::{self, ErrorInfo, SCHEMA_VERSION};
 use crate::when::Clock;
 
@@ -124,7 +125,7 @@ pub fn json_output(command: &Commands) -> bool {
     match command {
         Commands::New { json, .. }
         | Commands::Run { json, .. }
-        | Commands::Ps { json }
+        | Commands::Ps { json, .. }
         | Commands::Ls { json, .. }
         | Commands::History { json, .. }
         | Commands::Peers { json, .. }
@@ -141,6 +142,23 @@ pub fn json_output(command: &Commands) -> bool {
         | Commands::Wake { json, .. }
         | Commands::Shell { json, .. }
         | Commands::Output { json, .. }
+        | Commands::Project {
+            json,
+            command: None,
+        }
+        | Commands::Project {
+            command:
+                Some(
+                    ProjectCommand::List { json }
+                    | ProjectCommand::New { json, .. }
+                    | ProjectCommand::Show { json, .. }
+                    | ProjectCommand::Add { json, .. }
+                    | ProjectCommand::Remove { json, .. }
+                    | ProjectCommand::Set { json, .. }
+                    | ProjectCommand::Close { json, .. },
+                ),
+            ..
+        }
         | Commands::Ask {
             json,
             command: None,
@@ -295,13 +313,15 @@ pub async fn start_detached(
     finish(failure, json)
 }
 
-/// `tam ps --json` (see `schema::Ps`).
+/// `tam ps --json` (see `schema::Ps`): `projects` with what is in them, the
+/// rest being all there is to list, in a project or not.
 pub async fn ps(
     client: &mut Client,
     infos: Vec<TaskInfo>,
     chats: Vec<ChatInfo>,
     shells: Vec<ShellInfo>,
     agents: &[AgentInfo],
+    projects: &[Project],
 ) -> Result<()> {
     let mut tasks = Vec::with_capacity(infos.len());
     for info in infos {
@@ -324,7 +344,7 @@ pub async fn ps(
         };
         with_runs.push((chat, runs));
     }
-    print_json(&schema::Ps::new(tasks, with_runs, shells, agents))
+    print_json(&schema::Ps::new(tasks, with_runs, shells, agents, projects))
 }
 
 /// The agents a command acts on: those of a task's members, or a chat's.
@@ -351,8 +371,9 @@ impl Agents {
 }
 
 /// The agents a command acts on: all of a task's members, the one named as
-/// TASK/MEMBER or by id, a chat (by id, or by a name no task has), or the
-/// member whose worktree holds the current directory.
+/// TASK/MEMBER or by id, a chat (by id, by a name no task has, or by that of
+/// the project it supervises), or the member whose worktree holds the current
+/// directory.
 async fn agents_of(client: &mut Client, name: Option<&str>) -> Result<Agents> {
     if let Some(name) = name {
         if let Ok((task, _)) = client.get_task(name).await {
@@ -698,6 +719,7 @@ mod tests {
             run_count: 0,
             last_activity: None,
             snooze: None,
+            project: None,
         };
         let doc = serde_json::to_value(schema::Outcomes::new(&task, &[o], None)).unwrap();
         assert_eq!(doc["members"][0]["response"], "done");

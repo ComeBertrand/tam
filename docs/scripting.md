@@ -9,13 +9,14 @@ tam wait NAME                  Wait until the task's agents stop working; print 
 tam wait NAME -u ready -t 30m  ... until they wait for input, for at most 30 minutes
 tam result NAME                Print the last response of the task's agents
 tam diff NAME --turn -- --stat What an agent changed in its last turn, by git diff
-tam ps --json                  Every task, chat and shell, as JSON
+tam ps --json                  Every project, task, chat and shell, as JSON
 tam chat -d --json             Start a chat, print a receipt
 tam shell NAME -d --json       Open a shell, print a receipt
 tam output SHELL --json        The last lines a shell shows
 tam close CHAT -y --json       Close a chat; print it as it was (rename, keep: as it is)
+tam project new NAME -d --json Make a project; print it (show, set, close: the same; list, add, remove)
 tam ask answer NAME ANSWER     Answer the question an agent waits on (tam ask: list them)
-tam snooze NAME WHEN --json    Put a task or a chat out of the list for a time (tam wake: back)
+tam snooze NAME WHEN --json    Put a task, a chat or a project out of the list for a time (tam wake: back)
 tam merge INTO FROM --json     Merge tasks (--name NAME: under that name); print who moved where
 tam split TASK/MEMBER --json   Split a member out; print who moved where
 ```
@@ -37,7 +38,7 @@ Claude Code and pi both ask whether to trust a folder they do not know yet, and 
 | 0 | Done | |
 | 1 | Failed; `tam wait` gave up; `tam result` has no response; a merge, split, snooze or answer refused; `tam new` or `tam repair` with `.tam.toml` commands [not approved](configuration.md#approving-the-commands); `tam close` not confirmed; `tam diff` has no snapshot of the turn (from `git diff` on, its exit status is git's) | `failed`, `unreachable`, `no_result` |
 | 2 | Invalid arguments (reported as text by the argument parser) | |
-| 3 | No such task, member, chat, open shell, turn or question; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
+| 3 | No such task, member, chat, project, open shell, turn or question; a task name where one member is needed; a chat or a shell where the command takes none | `not_found` |
 | 4 | `tam wait` timed out | `timeout` |
 | 5 | The daemon cannot be reached, or broke off | `daemon` |
 
@@ -47,7 +48,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam ps
 
-`tam ps --json`, tasks most urgent first, then chats (most urgent first, else in creation order), then shells (in the order they were opened):
+`tam ps --json`, tasks most urgent first, then chats (most urgent first, else in creation order), then shells (in the order they were opened), then projects (in creation order). `tam ps PROJECT --json` has only that project and what is in it, with the same keys:
 
 ```json
 {
@@ -63,6 +64,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "last_activity": 1763400000,
       "created_at": 1763300000,
       "snooze": null,
+      "project": "checkout",
       "members": [
         {
           "id": "m-1a2b3c4d",
@@ -112,6 +114,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "keep": false,
       "closes_at": 1763659200,
       "snooze": null,
+      "project": null,
       "created_at": 1763390000,
       "last_turn_at": 1763400000,
       "run_count": 1,
@@ -141,6 +144,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "number": 1,
       "task": "feat",
       "member": "m-1a2b3c4d",
+      "project": "checkout",
       "repo": "app",
       "dir": "/home/me/worktrees/app--feat",
       "pid": 4250,
@@ -149,11 +153,26 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
       "command": "cargo test",
       "cwd": "/home/me/worktrees/app--feat"
     }
+  ],
+  "projects": [
+    {
+      "id": "p-1a2b3c4d",
+      "name": "checkout",
+      "status": "ready",
+      "supervisor": "c-5e6f7a8b",
+      "tasks": ["feat"],
+      "chats": ["c-5e6f7a8b"],
+      "shells": [],
+      "last_activity": 1763400000,
+      "created_at": 1763300000,
+      "snooze": null
+    }
   ]
 }
 ```
 
-- `snooze` (of a task and of a chat) is `{"at", "until"}` while it is snoozed (`tam snooze`; `until` is `null` when it has no end), else `null`.
+- `project` (of a task, a chat and a shell) is the name of the [project](projects.md) it is in, else `null`. A project's `supervisor` is the id of the chat that supervises it, which is the first of its `chats` (ids); `tasks` are names; `shells` (ids) are those not in a worktree of its tasks. Its `status` is the most urgent of its tasks and chats that are not snoozed. `last_activity` is the latest activity of its tasks or prompt to its chats.
+- `snooze` (of a task, of a chat and of a project) is `{"at", "until"}` while it is snoozed (`tam snooze`; `until` is `null` when it has no end), else `null`.
 - `status` (of a task: its most urgent member's) is `run`, `ready`, `block`, `question`, `error`, `idle`, `stale` or `gone`. `state` is the running agent's: `working`, `blocked`, `ready`, `idle`, `question` or `error`; `null` without one. A task's `dir`, `agent` and `context_percent` are its first member's.
 - `pending` (while `blocked` or `question`) is `{"tool", "summary"}`, `turn_error` (while `error`) `{"kind", "message"}`, `denied` (the last tool call auto mode refused in this turn) `{"tool", "summary", "reason"}`.
 - `background` is what goes on after the agent's turn, `null` when nothing does: `{"busy", "work": [{"kind", "summary", "at"}]}`. `busy` says whether the agent is not done because of it (for ten minutes at most); `kind` is Claude's own name for it (`shell`, `subagent`, `monitor`, …), else `wakeup` or `schedule` for a prompt it scheduled, once or again and again; `at` is when that prompt comes, if known.
@@ -305,7 +324,7 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 
 ### tam snooze, tam wake
 
-`tam snooze --json` and `tam wake --json`: the `task`, or the `chat` (its id), and its `snooze` now.
+`tam snooze --json` and `tam wake --json`: the `task`, the `chat` (its id) or the `project` (its name), and its `snooze` now.
 
 ```json
 {
@@ -318,9 +337,42 @@ With `--json`, stdout holds one JSON document and nothing else, also when the co
 }
 ```
 
+### tam project
+
+`tam project new --json`, `show`, `set` and `close`: the project, with the keys it has in `tam ps --json`, and `open`, `false` once closed. `tam project --json` (or `list`) has them all in `projects`, without `open`.
+
+```json
+{
+  "schema_version": 1,
+  "id": "p-1a2b3c4d",
+  "name": "checkout",
+  "status": "run",
+  "supervisor": "c-5e6f7a8b",
+  "tasks": ["feat"],
+  "chats": ["c-5e6f7a8b"],
+  "shells": [],
+  "last_activity": 1763400000,
+  "created_at": 1763300000,
+  "snooze": null,
+  "open": true
+}
+```
+
+`tam project add --json` and `remove`: what moved, by the label tam shows it by, and the project it was in (`from`, `null` for none). `project` is where it is now, `null` for `remove`. What was there already is left out.
+
+```json
+{
+  "schema_version": 1,
+  "project": "checkout",
+  "moved": [
+    { "label": "feat", "from": null }
+  ]
+}
+```
+
 ### tam shell
 
-`tam shell --json`: the shell opened, with the keys a shell has in `tam ps --json` (`shell` is its id), but `viewers`. A failure (nothing opened) is the error document alone.
+`tam shell --json`: the shell opened, with the keys a shell has in `tam ps --json` (`shell` is its id), but `viewers` and `project`. A failure (nothing opened) is the error document alone.
 
 ```json
 {

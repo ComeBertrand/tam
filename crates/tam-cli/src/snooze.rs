@@ -1,5 +1,5 @@
-//! `tam snooze` and `tam wake` (#114): a task or a chat out of the list for
-//! a time. What ends a snooze before its time is the daemon's (a new
+//! `tam snooze` and `tam wake` (#114): a task, a chat or a project out of the
+//! list for a time. What ends a snooze before its time is the daemon's (a new
 //! question, a failure, a prompt the user types…); when it ends is typed as
 //! `when.rs` takes it.
 
@@ -24,8 +24,6 @@ pub fn check(cli: Cli) -> Result<Cli, clap::Error> {
     Ok(cli)
 }
 
-/// `tam snooze NAME [WHEN...]`: put a task or a chat out of the list, until
-/// WHEN or without an end.
 pub async fn snooze(name: &str, when: &[String], json: bool) -> Result<()> {
     let clock = Clock::system();
     let until = when::parse(&when.join(" "), clock).map_err(anyhow::Error::msg)?;
@@ -38,7 +36,13 @@ pub async fn snooze(name: &str, when: &[String], json: bool) -> Result<()> {
     let name = describe(&snoozed);
     match snoozed.snooze().and_then(|s| s.until) {
         Some(at) => println!("Snoozed {name} until {}.", when::show(at, clock)),
-        None => println!("Snoozed {name} until something new happens (tam wake {target})."),
+        None => {
+            let named = match &snoozed {
+                Listed::Project(project) => &project.name,
+                _ => &target,
+            };
+            println!("Snoozed {name} until something new happens (tam wake {named}).")
+        }
     }
     Ok(())
 }
@@ -55,12 +59,16 @@ pub async fn wake(name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The task or chat `name` names, as the daemon takes it: a task's name, or
-/// a chat's id. A snooze is for a whole task: a member's name is taken when
-/// it is alone in it.
+/// The task, project or chat `name` names, as the daemon takes it: a task's
+/// name, or the id of the others. A snooze is for a whole task: a member's
+/// name is taken when it is alone in it.
 async fn find(client: &mut Client, name: &str) -> Result<String> {
     if client.get_task(name).await.is_ok() {
         return Ok(name.into());
+    }
+    // `resolve_target` would take a project's name for the chat supervising it.
+    if let Ok(project) = client.find_project(name).await {
+        return Ok(project.id);
     }
     match client.resolve_target(name).await? {
         Target::Member(task, _) if task.members.len() == 1 => Ok(task.name),
@@ -73,7 +81,10 @@ async fn find(client: &mut Client, name: &str) -> Result<String> {
             ),
         )),
         Target::Chat(chat, _) => Ok(chat.id),
-        Target::Shell(shell) => Err(crate::shell::misnamed(&shell, "a task or a chat")),
+        Target::Shell(shell) => Err(crate::shell::misnamed(
+            &shell,
+            "a task, a chat or a project",
+        )),
     }
 }
 
@@ -81,6 +92,7 @@ fn describe(entry: &Listed) -> String {
     match entry {
         Listed::Task(task) => format!("task '{}'", task.name),
         Listed::Chat(chat) => format!("chat {}", crate::chat::describe(chat)),
+        Listed::Project(project) => format!("project '{}'", project.name),
     }
 }
 

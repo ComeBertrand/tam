@@ -56,7 +56,8 @@ impl Chat {
 pub enum Closes {
     /// Kept: never closed for want of turns.
     Kept,
-    /// Never, for now: autoclean is off, or the chat is snoozed.
+    /// Never, for now: autoclean is off, the chat or its project is snoozed, or
+    /// it supervises a project.
     Off,
     /// Its time is past: closed as soon as its agent is idle with nobody
     /// attached or typing.
@@ -114,6 +115,7 @@ pub struct NewChat {
     pub repo: Option<String>,
     pub name: Option<String>,
     pub session: Option<String>,
+    pub project: Option<String>,
     pub keep: bool,
     pub prompt: Option<String>,
     pub detach: bool,
@@ -124,10 +126,17 @@ pub struct NewChat {
 /// agent, then attach. A chat whose agent cannot start is closed again: it
 /// never ran, and it would hold the session asked for.
 pub async fn start(new: NewChat) -> Result<()> {
-    let dir = repository(new.repo.as_deref())?;
+    let dir = repository(new.repo.as_deref(), "tam chat REPO")?;
     let mut client = Client::connect().await?;
+    let project = crate::project::asked(&mut client, new.project.as_deref()).await?;
+    let project = project.map(|p| p.id);
     let chat = client
-        .create_chat(&dir, new.name.as_deref(), new.session.as_deref())
+        .create_chat(
+            &dir,
+            new.name.as_deref(),
+            new.session.as_deref(),
+            project.as_deref(),
+        )
         .await?;
     let start = Start {
         session: SessionChoice::Current,
@@ -170,13 +179,12 @@ pub async fn start(new: NewChat) -> Result<()> {
 }
 
 /// The main checkout of the repository `repo` names (as `tam new -r` takes
-/// it), or of the current one.
-fn repository(repo: Option<&str>) -> Result<PathBuf> {
+/// it), or of the current one (`usage`: how the command names one).
+pub fn repository(repo: Option<&str>, usage: &str) -> Result<PathBuf> {
     match repo {
         None => crate::repos::main_checkout(&std::fs::canonicalize(".")?).map_err(|_| {
             anyhow::anyhow!(
-                "not inside a git repository: run this from within a project, or name one \
-                 (tam chat REPO)"
+                "not inside a git repository: run this from within one, or name one ({usage})"
             )
         }),
         Some(repo) => crate::repos::named(repo),
@@ -245,9 +253,17 @@ pub fn session_gone(e: &anyhow::Error) -> Option<String> {
         .then(|| message.trim_end_matches(": start a new one").to_string())
 }
 
-/// When `name`, which named no task, names a chat or a shell: an error
-/// saying so, for the task commands (`drop`, `merge`).
+/// When `name`, which named no task, names a project, a chat or a shell: an
+/// error saying so, for the task commands (`drop`, `merge`).
 pub async fn not_a_task(client: &mut Client, name: &str) -> Option<anyhow::Error> {
+    if client.find_project(name).await.is_ok() {
+        return Some(script::error(
+            ErrorKind::NotFound,
+            format!(
+                "'{name}' is a project, not a task (tam project close closes it: its tasks stay)"
+            ),
+        ));
+    }
     match client.resolve_target(name).await {
         Ok(Target::Chat(chat, _)) => Some(script::error(
             ErrorKind::NotFound,
@@ -295,9 +311,9 @@ async fn report_started(
     Ok(())
 }
 
-/// The chat `target` names (an id or a name: only chats here). A task's
-/// name gets a hint.
-async fn find(client: &mut Client, target: &str) -> Result<ChatInfo> {
+/// The chat `target` names (an id or a name: only chats here). Anything else
+/// it names gets a hint.
+pub async fn find(client: &mut Client, target: &str) -> Result<ChatInfo> {
     match client.get_chat(target).await {
         Ok((chat, _)) => Ok(chat),
         Err(e) if script::kind_of(&e) == ErrorKind::NotFound => {
@@ -305,6 +321,16 @@ async fn find(client: &mut Client, target: &str) -> Result<ChatInfo> {
                 return Err(script::error(
                     ErrorKind::NotFound,
                     format!("'{target}' is a task, not a chat (tam drop drops a task)"),
+                ));
+            }
+            if let Ok(project) = client.find_project(target).await {
+                return Err(script::error(
+                    ErrorKind::NotFound,
+                    format!(
+                        "'{target}' is a project, not a chat: tam project set and close change \
+                         and close it, chat {} supervises it",
+                        project.supervisor
+                    ),
                 ));
             }
             match client.resolve_target(target).await {
@@ -446,6 +472,7 @@ mod tests {
             last_prompt: None,
             closes_at: None,
             snooze: None,
+            project: None,
         }
     }
 
@@ -501,6 +528,7 @@ mod tests {
             run_count: 0,
             last_activity: None,
             snooze: None,
+            project: None,
         };
         let doc = serde_json::to_value(schema::Outcomes::new(
             &task,
@@ -562,9 +590,13 @@ mod tests {
             vec![(idle, vec![]), (info(Some("debug")), vec![run])],
             vec![],
             &[agent],
+            &[],
         ))
         .unwrap();
-        assert_eq!(keys(&doc), ["chats", "schema_version", "shells", "tasks"]);
+        assert_eq!(
+            keys(&doc),
+            ["chats", "projects", "schema_version", "shells", "tasks"]
+        );
         // The one waiting on the user first.
         let chats = doc["chats"].as_array().unwrap();
         assert_eq!(chats[0]["id"], "c-0000abcd");
@@ -614,6 +646,8 @@ mod tests {
             "debug",
             "--session",
             "s-1",
+            "--project",
+            "checkout",
             "--keep",
             "-p",
             "hi",
@@ -626,6 +660,7 @@ mod tests {
                 repo,
                 name,
                 session,
+                project,
                 keep,
                 prompt,
                 detach,
@@ -634,6 +669,7 @@ mod tests {
                 assert_eq!(repo.as_deref(), Some("api"));
                 assert_eq!(name.as_deref(), Some("debug"));
                 assert_eq!(session.as_deref(), Some("s-1"));
+                assert_eq!(project.as_deref(), Some("checkout"));
                 assert!(keep && detach && !json);
                 assert_eq!(prompt.as_deref(), Some("hi"));
             }

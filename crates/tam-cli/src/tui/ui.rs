@@ -14,7 +14,7 @@ use crate::task::TaskStatus;
 use crate::when::{self, Clock};
 
 use super::app::{
-    App, CommandsDialog, Focused, MemberChoice, Mode, Order, Pick, PickerState, Purpose,
+    App, CommandsDialog, Entry, Focused, MemberChoice, Mode, Order, Pick, PickerState, Purpose,
     SessionPicker, NEW_SESSION,
 };
 use super::editor::Editor;
@@ -22,7 +22,8 @@ use super::input::TextInput;
 use super::keys::LeaveKey;
 use super::moves::{self, Move};
 use super::peek::{Peek, ScreenView};
-use super::{answer, fuzzy, snooze, table, theme, triage};
+use super::projects::Naming;
+use super::{answer, fuzzy, projects, snooze, table, theme, triage};
 
 /// The task list's narrowest and widest beside the pane.
 const LIST_MIN: u16 = 50;
@@ -78,7 +79,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         frame.buffer_mut().set_style(header_area.union(body), dim);
     }
     app.hits.picker = match &mut app.mode {
-        Mode::PickProject(picker, _) => Some(render_picker_popup(frame, picker)),
+        Mode::PickRepo(picker, _) => Some(render_picker_popup(frame, picker)),
+        Mode::PickProject(dialog) => Some(render_picker_popup(frame, &mut dialog.picker)),
         Mode::PickSession(sessions) => Some(render_session_popup(frame, sessions)),
         Mode::Snooze(dialog) => Some((snooze::render(frame, dialog, Clock::system()), 0)),
         _ => None,
@@ -96,11 +98,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         | Mode::Scroll { .. }
         | Mode::Editor { .. }
         | Mode::ConfirmCommands(_)
-        | Mode::PickProject(..)
+        | Mode::PickRepo(..)
         | Mode::PickSession(_)
+        | Mode::PickProject(_)
         | Mode::Snooze(_)
         | Mode::Answer(_) => {}
         Mode::Move(dialog) => moves::render(frame, app, dialog),
+        Mode::NameProject(dialog) => projects::render_name(frame, app, dialog),
+        Mode::ConfirmCloseProject { id, name } => projects::render_close(frame, app, id, name),
         Mode::Help => render_help_popup(frame, app),
         Mode::ConfirmCloseChat { label, .. } => render_close_chat_popup(frame, label),
         Mode::ConfirmCloseShell { label, .. } => render_close_shell_popup(frame, label),
@@ -120,9 +125,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             let hint = format!("{label}; empty: Shell #{number}");
             render_rename_popup(frame, " Rename Shell ", name, &hint);
         }
-        Mode::NewTaskEnterName { name, project_dirs } => {
+        Mode::NewTaskEnterName { name, repo_dirs } => {
             let joins = app.tasks.iter().any(|t| t.name == name.value());
-            render_new_task_popup(frame, name, project_dirs, joins);
+            let project = app.opened().map(|p| p.name.as_str());
+            render_new_task_popup(frame, name, repo_dirs, joins, project);
         }
         Mode::SpawnEnterPath(path, _) => {
             render_enter_path_popup(frame, path);
@@ -215,14 +221,22 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(text, Rect::new(area.x, y, area.width, 1));
 }
 
-/// The chat and task counts, how many need the user, and how the list is
-/// ordered. The snoozed ones are counted in the list, here only when there
-/// is nothing else.
+/// Which project is open, how many projects, chats and tasks the view has and
+/// how many of them need the user, and how the list is ordered. The snoozed
+/// ones are counted in the list, here only when there is nothing else.
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let tasks = app.awake_tasks().count();
-    let chats = app.awake_chats().count();
-    let total = tasks + chats;
-    let snoozed = app.tasks.len() + app.chats.len() - total;
+    let heads = app.heads();
+    let awake = heads.iter().filter(|e| e.snooze().is_none());
+    let (mut projects, mut chats, mut tasks) = (0, 0, 0);
+    for head in awake {
+        match head {
+            Entry::Project(..) => projects += 1,
+            Entry::Chat(_) => chats += 1,
+            _ => tasks += 1,
+        }
+    }
+    let total = projects + chats + tasks;
+    let snoozed = heads.len() - total;
     let needs = app.needs_attention_count();
 
     let t = theme::get();
@@ -239,6 +253,16 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         vec![Span::styled(" tam ", t.chip(t.accent))]
     };
     spans.push(Span::raw(" "));
+    if let Some(project) = app.opened() {
+        spans.push(Span::styled(
+            project.name.clone(),
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+        ));
+        if project.snooze.is_some() {
+            spans.push(Span::styled(" snoozed", Style::new().fg(t.muted)));
+        }
+        spans.push(Span::styled(" · ", Style::new().fg(t.muted)));
+    }
 
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     if total == 0 {
@@ -247,7 +271,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
             n => format!("{n} snoozed"),
         }));
     } else {
-        let counts: Vec<String> = [(chats, "chat"), (tasks, "task")]
+        let counts: Vec<String> = [(projects, "project"), (chats, "chat"), (tasks, "task")]
             .into_iter()
             .filter(|(n, _)| *n > 0)
             .map(|(n, what)| count(n, what))
@@ -306,7 +330,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("esc", Style::new().bold()),
                 Span::raw(":cancel"),
             ],
-            Mode::PickProject(_, Purpose::Task) => vec![
+            Mode::PickRepo(_, Purpose::Task) => vec![
                 Span::styled(" enter", Style::new().bold()),
                 Span::raw(":select  "),
                 Span::styled("tab", Style::new().bold()),
@@ -358,7 +382,18 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
                 ]);
                 hints
             }
-            Mode::ConfirmCloseChat { .. } | Mode::ConfirmCloseShell { .. } => vec![
+            Mode::NameProject(ref dialog) => vec![
+                Span::styled(" enter", Style::new().bold()),
+                Span::raw(match dialog.what {
+                    Naming::New { .. } => ":create  ",
+                    Naming::Rename { .. } => ":rename  ",
+                }),
+                Span::styled("esc", Style::new().bold()),
+                Span::raw(":cancel"),
+            ],
+            Mode::ConfirmCloseChat { .. }
+            | Mode::ConfirmCloseShell { .. }
+            | Mode::ConfirmCloseProject { .. } => vec![
                 Span::styled(" y", Style::new().bold()),
                 Span::raw("/"),
                 Span::styled("enter", Style::new().bold()),
@@ -515,6 +550,9 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
     let selected = app.selected_task();
     let chat = app.selected_chat();
     let shell = app.selected_shell();
+    let project = app.selected_project();
+    // The chat that supervises a project stays as long as the project does.
+    let supervises = chat.is_some_and(|c| app.is_supervisor(c));
     let agent = app.focused().and_then(|f| f.agent());
     let has_agent = agent.is_some();
     // An agent's terminal, or a shell's.
@@ -543,14 +581,18 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
             hints.push(("enter", fold.into(), 0));
         }
     }
-    if let Some(chat) = chat {
+    if project.is_some() {
+        hints.push(("enter", "open".into(), 0));
+        hints.push(("d", "close".into(), 2));
+    }
+    if let Some(chat) = chat.filter(|_| !supervises) {
         hints.push(("d", "close".into(), 1));
         if free('p') {
             let keep = if chat.info.keep { "unkeep" } else { "keep" };
             hints.push(("p", keep.into(), 2));
         }
     }
-    if (chat.is_some() || shell.is_some()) && free('N') {
+    if (project.is_some() || chat.is_some() || shell.is_some()) && free('N') {
         hints.push(("N", "rename".into(), 3));
     }
     {
@@ -583,7 +625,8 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
         1 => hints.push(("a", "answer".into(), 1)),
         n => hints.push(("a", format!("answer ({n})"), 1)),
     }
-    if (selected.is_some() || chat.is_some()) && free('z') {
+    let sleeps = project.is_some() || selected.is_some() || chat.is_some();
+    if sleeps && !supervises && free('z') {
         // Waking a snoozed one matters more than snoozing: its hint goes
         // later when the footer is narrow.
         match app.selected_entry().and_then(|e| e.snooze()) {
@@ -591,22 +634,37 @@ fn normal_hints(app: &App) -> Vec<Hint<'_>> {
             None => hints.push(("z", "snooze".into(), 3)),
         }
     }
-    // `M` merges the marked tasks into the selected one, which does not count
-    // when marked too.
-    let others = app.marked.iter();
-    let others = others.filter(|m| selected.is_none_or(|t| t.name != **m));
-    if let (Some(_), n @ 1.., true) = (selected, others.count(), free('M')) {
+    // `M` merges the marked tasks (when nothing else is marked) into the
+    // selected one, which does not count when marked too.
+    let marks = app.marks();
+    let tasks = marks.iter().all(|m| matches!(m, Pick::Task(_)));
+    let others = marks.iter();
+    let others = others.filter(|m| selected.is_none_or(|t| **m != Pick::Task(t.name.clone())));
+    if let (Some(_), n @ 1.., true) = (selected, others.count(), tasks && free('M')) {
         hints.push(("M", format!("merge {n} marked here"), 0));
     }
-    if !app.marked.is_empty() {
-        hints.push(("esc", "no marks".into(), 1));
+    if !marks.is_empty() && free('P') {
+        hints.push(("P", format!("{} marked to a project", marks.len()), 0));
     }
-    // Rarely used: `space` and `S` are the first to go when it is narrow.
-    if selected.is_some() && free(' ') {
+    // One thing at a time (`App::step_back`).
+    if !app.filter.is_empty() {
+        hints.push(("esc", "no filter".into(), 1));
+    } else if !marks.is_empty() {
+        hints.push(("esc", "no marks".into(), 1));
+    } else if app.project.is_some() {
+        hints.push(("esc", "main view".into(), 1));
+    }
+    // Rarely used: `space`, `S` and `P` are the first to go when it is narrow.
+    let own_shell = shell.is_some_and(|s| s.member.is_none());
+    let moves = selected.is_some() || (chat.is_some() && !supervises) || own_shell;
+    if moves && free(' ') {
         hints.push(("space", "mark".into(), 6));
     }
     if selected.is_some_and(|t| t.members.len() > 1) && free('S') {
         hints.push(("S", "split".into(), 6));
+    }
+    if marks.is_empty() && (moves || project.is_some()) && free('P') {
+        hints.push(("P", "project".into(), 6));
     }
     hints.push(("t", "new task".into(), 2));
     if free('c') {
@@ -702,14 +760,14 @@ pub(super) fn first_line(s: &str) -> &str {
         .unwrap_or("")
 }
 
-/// The pane, about the focused member of the selected task or the selected
-/// chat: its agent's screen; without an agent, how its last run ended, its
-/// branch (a member's) and its messages (see `triage`). The bottom border
-/// says what the screen may no longer show: why its turn failed, what auto
-/// mode refused, what goes on in the background, messages waiting for the
-/// agent, when a chat in its last day closes, and until when it is snoozed.
-/// With nvim open on its text (`editor`), nvim's screen. On the snoozed
-/// ones' head, when each wakes.
+/// The pane, about the focused member of the selected task, or the selected
+/// chat or shell: its agent's screen, or the shell's; without an agent, how its
+/// last run ended, its branch (a member's) and its messages (see `triage`). The
+/// bottom border says what the screen may no longer show: why its turn failed,
+/// what auto mode refused, what goes on in the background, messages waiting for
+/// the agent, when a chat in its last day closes, and until when it is snoozed.
+/// With nvim open on its text (`editor`), nvim's screen. On a project's row,
+/// what is in it; on the snoozed ones' head, when each wakes.
 fn render_pane(
     frame: &mut Frame,
     area: Rect,
@@ -857,6 +915,13 @@ fn render_pane(
         peek.area = Rect::default();
         return;
     }
+    if let Some(Entry::Project(project, _)) = entry {
+        let lines = projects::pane(app, project, inner.width, inner.height);
+        frame.render_widget(Paragraph::new(lines), inner);
+        peek.height = 0;
+        peek.area = Rect::default();
+        return;
+    }
     let view = match focused {
         Some(Focused::Member(task, member)) if agent.is_none() => triage::triage(
             task,
@@ -978,8 +1043,8 @@ fn render_screen(frame: &mut Frame, area: Rect, peek: &mut Peek, typing: bool) {
     frame.render_widget(Paragraph::new(message).fg(theme::get().muted), area);
 }
 
-/// The project picker; returns where its items are and the first one
-/// shown (for the mouse).
+/// A picker, of repositories or of projects; returns where its items are and
+/// the first one shown (for the mouse).
 fn render_picker_popup(frame: &mut Frame, picker: &mut PickerState) -> (Rect, usize) {
     let area = frame
         .area()
@@ -987,7 +1052,7 @@ fn render_picker_popup(frame: &mut Frame, picker: &mut PickerState) -> (Rect, us
     frame.render_widget(Clear, area);
 
     let title = if picker.loading {
-        format!(" {} · looking for projects… ", picker.title)
+        format!(" {} · looking for repositories… ", picker.title)
     } else {
         format!(" {} ", picker.title)
     };
@@ -1204,13 +1269,15 @@ fn repo_names(dirs: &[std::path::PathBuf]) -> String {
     names.join(", ")
 }
 
-/// The task name input, with where its worktrees go: a new task, or more
-/// members of the existing task of that name (`joins`).
+/// The task name input, with where its worktrees go: a new task (part of
+/// `project`, the open one), or more members of the existing task of that name
+/// (`joins`).
 fn render_new_task_popup(
     frame: &mut Frame,
     name: &TextInput,
     dirs: &[std::path::PathBuf],
     joins: bool,
+    project: Option<&str>,
 ) {
     // 2 content rows + 2 border + 2 vertical padding = 6
     let area = frame
@@ -1246,7 +1313,9 @@ fn render_new_task_popup(
             Span::styled(" to this existing task", Style::new().fg(theme::get().warn)),
         ])
     } else {
-        Line::from(vec![Span::raw("in "), Span::raw(repos)]).fg(theme::get().muted)
+        let project = project.map(|p| format!(" · part of {p}"));
+        let place = format!("in {repos}{}", project.unwrap_or_default());
+        Line::raw(place).fg(theme::get().muted)
     };
     frame.render_widget(where_line, where_row);
 }
@@ -1284,7 +1353,7 @@ fn render_enter_path_popup(frame: &mut Frame, path: &TextInput) {
 fn render_help_popup(frame: &mut Frame, app: &App) {
     let entry = |key: &str, what: &str| (key.to_string(), what.to_string());
     let mut sections: Vec<(&str, Vec<(String, String)>)> = vec![
-        ("Task, chat or shell", item_help(app)),
+        ("Project, task, chat or shell", item_help(app)),
         (
             "Pane",
             vec![
@@ -1299,8 +1368,9 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
                 entry("/", "filter (fuzzy)"),
                 entry("gg/G", "first / last task"),
                 entry("tab", "by repo / attention"),
+                entry("esc", "back one level"),
                 match app.key_taken(' ') {
-                    None => entry("space", "mark (esc: no marks)"),
+                    None => entry("space", "mark, for M and P"),
                     Some(_) => entry("(space)", "mark: taken"),
                 },
                 entry("click", "select (wheel: move)"),
@@ -1324,7 +1394,8 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
                 .collect(),
         ));
     }
-    sections.push(("Other", vec![entry("?", "this help"), entry("q", "quit")]));
+    // One line: the help fits 24 rows.
+    sections.push(("Other", vec![entry("?/q", "this help / quit")]));
 
     let keys = sections
         .iter()
@@ -1431,16 +1502,19 @@ fn item_help(app: &App) -> Vec<(String, String)> {
     };
     let mut keys = vec![
         entry("j/k ↑/↓", "select"),
-        entry("enter", &format!("run, type ({} back)", app.leave.name())),
+        entry(
+            "enter",
+            &format!("open, run, type ({} back)", app.leave.name()),
+        ),
         entry("a", "answer the next question"),
         entry("f", "full screen (⇧enter)"),
         yielding('x', "stop / close a shell"),
-        entry("d", "drop / close a chat or shell"),
+        entry("d", "drop a task / close others"),
         yielding('p', "keep a chat, or not"),
-        yielding('z', "snooze a task or chat / wake"),
-        yielding('N', "name a chat or shell"),
+        yielding('z', "snooze until / wake"),
+        yielding('N', "name all but a task"),
     ];
-    // One line, as `t/c`: the help fits 24 rows.
+    // One line, as `t/c/s`: the help fits 24 rows.
     match (app.key_taken('M'), app.key_taken('S')) {
         (None, None) => keys.push(entry("M/S", "merge the marked / split")),
         _ => keys.extend([
@@ -1448,18 +1522,19 @@ fn item_help(app: &App) -> Vec<(String, String)> {
             yielding('S', "split a member off its task"),
         ]),
     }
-
+    keys.push(yielding('P', "put in a project / a new one"));
     match app.key_taken('c') {
-        None => keys.push(entry("t/c", "new task / chat")),
-        Some(_) => keys.extend([entry("t", "new task"), entry("(c)", "new chat: taken")]),
+        None => keys.push(entry("t/c/s", "new task / chat / shell")),
+        Some(_) => keys.extend([
+            entry("t/s", "new task / shell"),
+            entry("(c)", "new chat: taken"),
+        ]),
     }
-    keys.push(entry("s", "shell: here, or anywhere"));
     keys
 }
 
 /// Asks to close a chat: what closing does, and what it does not.
 fn render_close_chat_popup(frame: &mut Frame, label: &str) {
-    let red = |key: &'static str| Span::styled(key, Style::new().bold().fg(theme::get().bad));
     let lines = vec![
         Line::from(vec![
             Span::raw("Close chat "),
@@ -1469,38 +1544,13 @@ fn render_close_chat_popup(frame: &mut Frame, label: &str) {
         Line::raw("Its agent stops and tam forgets the chat. Nothing on"),
         Line::raw("disk changes, and the agent keeps the session: c makes"),
         Line::raw("the chat again from the repository's history."),
-        Line::raw(""),
-        Line::from(vec![
-            red("y"),
-            Span::raw(" close · "),
-            Span::styled("n", Style::new().bold()),
-            Span::raw(" cancel"),
-        ]),
     ];
-    let content_width = lines.iter().map(Line::width).max().unwrap_or(0);
-    let width = (content_width as u16 + 8).max(30);
-    let height = lines.len() as u16 + 4;
-    let area = frame
-        .area()
-        .centered(Constraint::Length(width), Constraint::Length(height));
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .style(theme::get().popup())
-        .border_style(Style::new().fg(theme::get().bad))
-        .title(" Close Chat ")
-        .title_style(Style::new().bold().fg(theme::get().bad))
-        .padding(Padding::new(2, 2, 1, 1));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    frame.render_widget(Paragraph::new(lines), inner);
+    render_closing(frame, " Close Chat ", lines);
 }
 
 /// Asks to close a shell (`label`: `Shell #3 of <where it runs>`): what
 /// closing does.
 fn render_close_shell_popup(frame: &mut Frame, label: &str) {
-    let red = |key: &'static str| Span::styled(key, Style::new().bold().fg(theme::get().bad));
     let lines = vec![
         Line::from(vec![
             Span::raw("Close "),
@@ -1509,6 +1559,14 @@ fn render_close_shell_popup(frame: &mut Frame, label: &str) {
         ]),
         Line::raw("It hangs up: what runs in it stops, and its screen goes."),
         Line::raw("Nothing on disk changes."),
+    ];
+    render_closing(frame, " Close Shell ", lines);
+}
+
+/// Asks to close something, as `lines` say.
+pub(super) fn render_closing(frame: &mut Frame, title: &str, mut lines: Vec<Line>) {
+    let red = |key: &'static str| Span::styled(key, Style::new().bold().fg(theme::get().bad));
+    lines.extend([
         Line::raw(""),
         Line::from(vec![
             red("y"),
@@ -1516,7 +1574,7 @@ fn render_close_shell_popup(frame: &mut Frame, label: &str) {
             Span::styled("n", Style::new().bold()),
             Span::raw(" cancel"),
         ]),
-    ];
+    ]);
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0);
     let width = (content_width as u16 + 8).max(30);
     let height = lines.len() as u16 + 4;
@@ -1529,7 +1587,7 @@ fn render_close_shell_popup(frame: &mut Frame, label: &str) {
         .border_type(BorderType::Rounded)
         .style(theme::get().popup())
         .border_style(Style::new().fg(theme::get().bad))
-        .title(" Close Shell ")
+        .title(title.to_string())
         .title_style(Style::new().bold().fg(theme::get().bad))
         .padding(Padding::new(2, 2, 1, 1));
     let inner = block.inner(area);
@@ -1923,6 +1981,7 @@ mod tests {
     use super::*;
     use crate::tui::answer::{AnswerDialog, Step};
     use crate::tui::moves::MoveDialog;
+    use crate::tui::projects::{NameProject, ProjectPicker};
     use crate::tui::snooze::SnoozeDialog;
     use tam_proto::{AgentError, Ask, AskKind, AskOption, AskQuestion, DeniedTool, Pending};
 
@@ -2354,6 +2413,7 @@ mod tests {
             run_count: 1,
             last_activity: Some(crate::task::now()),
             snooze: None,
+            project: None,
         };
         let mut app = App::new();
         app.set_tasks(vec![Task::from_info(info, &agents)]);
@@ -2898,7 +2958,7 @@ mod tests {
             std::path::PathBuf::from("/src/docs"),
         ];
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: dirs.clone(),
+            repo_dirs: dirs.clone(),
             name: "other".into(),
         };
         let s = screen(&mut app, 100, 30);
@@ -2907,7 +2967,7 @@ mod tests {
 
         // An existing task's name: they join it.
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: dirs,
+            repo_dirs: dirs,
             name: "feat".into(),
         };
         let s = screen(&mut app, 100, 30);
@@ -2915,17 +2975,19 @@ mod tests {
     }
 
     #[test]
-    fn picked_projects_show_in_the_order_picked() {
+    fn picked_repositories_show_in_the_order_picked() {
         use super::super::app::PickerItem;
         let item = |name: &str| PickerItem {
             display: name.into(),
             id: format!("/src/{name}"),
         };
-        let mut picker =
-            PickerState::new("Pick project", vec![item("api"), item("web"), item("docs")]);
+        let mut picker = PickerState::new(
+            "Pick repository",
+            vec![item("api"), item("web"), item("docs")],
+        );
         picker.marked = vec!["/src/web".into(), "/src/api".into()];
         let mut app = App::new();
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let s = screen(&mut app, 80, 24);
         if std::env::var_os("TAM_SHOW_SCREEN").is_some() {
             println!("{s}");
@@ -3120,6 +3182,7 @@ mod tests {
             run_count: 1,
             last_activity: Some(crate::task::now() - idle_for),
             snooze: None,
+            project: None,
         }
     }
 
@@ -3618,6 +3681,7 @@ mod tests {
             title: title.map(str::to_string),
             last_prompt: None,
             snooze: None,
+            project: None,
         }
     }
 
@@ -3926,7 +3990,7 @@ mod tests {
         app.mode = Mode::Help;
         let s = screen(&mut app, 100, 30);
         show("help, N taken", &s);
-        assert!(s.contains("(N)       name a chat or shell: taken"), "{s}");
+        assert!(s.contains("(N)       name all but a task: taken"), "{s}");
         assert!(s.contains("N         notes"), "{s}");
     }
 
@@ -4055,6 +4119,7 @@ mod tests {
             command: None,
             cwd: None,
             last_output_at: 0,
+            project: None,
         }
     }
 
@@ -4073,6 +4138,7 @@ mod tests {
             command: None,
             cwd: None,
             last_output_at: 0,
+            project: None,
         }
     }
 
@@ -4359,7 +4425,7 @@ mod tests {
             ],
         );
         picker.prefill("fix-allotment-rounding");
-        app.mode = Mode::PickProject(picker, Purpose::Shell);
+        app.mode = Mode::PickRepo(picker, Purpose::Shell);
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -4505,12 +4571,11 @@ mod tests {
         let s = screen(&mut app, 100, 40);
         show("help with shells", &s);
         for text in [
-            "Task, chat or shell",
+            "Project, task, chat or shell",
             "x         stop / close a shell",
-            "d         drop / close a chat or shell",
-            "N         name a chat or shell",
-            "t/c       new task / chat",
-            "s         shell: here, or anywhere",
+            "d         drop a task / close others",
+            "N         name all but a task",
+            "t/c/s     new task / chat / shell",
         ] {
             assert!(s.contains(text), "{text}: {s}");
         }
@@ -4542,7 +4607,7 @@ mod tests {
         let s = screen(&mut app, 100, 40);
         show("help, x and N taken", &s);
         assert!(s.contains("(x)       stop / close a shell: taken"), "{s}");
-        assert!(s.contains("(N)       name a chat or shell: taken"), "{s}");
+        assert!(s.contains("(N)       name all but a task: taken"), "{s}");
         assert!(!s.contains("(!)"), "{s}");
     }
 
@@ -4551,7 +4616,8 @@ mod tests {
     #[test]
     fn marked_tasks_stand_out_and_merge_into_the_selected_one() {
         let mut app = dashboard();
-        app.marked = vec!["spike-cache".into(), "nav".into()];
+        let task = |name: &str| Pick::Task(name.into());
+        app.marked = vec![task("spike-cache"), task("nav")];
         select(&mut app, "unit-pricing");
         let row_of = |app: &mut App, name: &str| {
             let s = screen(app, 180, 40);
@@ -4565,7 +4631,7 @@ mod tests {
         };
         let hints = footer(&mut app);
         assert!(
-            hints.contains("M:merge 2 marked here  esc:no marks"),
+            hints.contains("M:merge 2 marked here  P:2 marked to a project  esc:no marks"),
             "{hints}"
         );
         // From a marked one, the others; alone, there is nothing to merge.
@@ -4593,14 +4659,14 @@ mod tests {
         assert!(row.contains("✓ nav"), "{row}");
 
         // Its keys taken by custom commands: theirs, in the help too.
-        app.commands = [" ", "M", "S"]
+        app.commands = [" ", "M", "S", "P"]
             .map(|key| crate::config::CustomCommand {
                 name: "mine".into(),
                 key: key.into(),
                 command: "true".into(),
             })
             .into();
-        app.marked = vec!["spike-cache".into()];
+        app.marked = vec![task("spike-cache")];
         assert!(!footer(&mut app).contains("merge 1"));
         app.mode = Mode::Help;
         let s = screen(&mut app, 120, 50);
@@ -4608,6 +4674,7 @@ mod tests {
             "(space)   mark: taken",
             "(M)       merge marked tasks into it: taken",
             "(S)       split a member off its task: taken",
+            "(P)       put in a project / a new one: taken",
         ] {
             assert!(s.contains(taken), "{s}");
         }
@@ -4680,6 +4747,412 @@ mod tests {
         );
         stays_put(&mut app);
         assert!(s.lines().last().unwrap().contains("enter:split"), "{s}");
+    }
+
+    // -- Projects -----------------------------------------------------------
+
+    const PRICING: &str = "p-0000aaaa";
+    const NAVIGATION: &str = "p-0000bbbb";
+
+    /// [`shell_dashboard`] with two projects. `pricing`: the chat that
+    /// supervises it (ready) and another at work, two tasks (`perf` at work,
+    /// `unit-pricing` with a question) and a shell. `navigation`: a chat and a
+    /// task without agents. The main view has the rest.
+    fn project_dashboard() -> App {
+        let mut app = shell_dashboard();
+        let info = |id: &str, name: &str, supervisor: &str| tam_proto::ProjectInfo {
+            id: id.into(),
+            name: name.into(),
+            supervisor: supervisor.into(),
+            created_at: crate::task::now() - 3 * 86400,
+            snooze: None,
+        };
+        let place = |inside: &str| match inside {
+            "c-0000aaaa" | "c-0000bbbb" | "perf" | "unit-pricing" | "sh-0000000b" => Some(PRICING),
+            "c-0000dddd" | "nav" => Some(NAVIGATION),
+            _ => None,
+        };
+        let place = |inside: &str| place(inside).map(str::to_string);
+        for task in &mut app.tasks {
+            task.project = place(&task.name);
+        }
+        for chat in &mut app.chats {
+            chat.info.project = place(&chat.info.id);
+        }
+        for shell in &mut app.shells {
+            shell.project = place(&shell.id);
+        }
+        app.set_projects(vec![
+            info(PRICING, "pricing", "c-0000aaaa"),
+            info(NAVIGATION, "navigation", "c-0000dddd"),
+        ]);
+        app.selected = 0;
+        app.sync_focus();
+        app
+    }
+
+    /// The rows of the list, above the pane.
+    fn list_of(s: &str) -> Vec<&str> {
+        let rows = s.lines().skip(2).take_while(|l| !l.contains('╭'));
+        rows.collect()
+    }
+
+    /// A section's header row, without its rule.
+    fn is_head(row: &str, name: &str) -> bool {
+        row.trim_end_matches([' ', '─']) == format!(" {name}")
+    }
+
+    #[test]
+    fn a_project_is_one_row_of_the_main_view() {
+        let mut app = project_dashboard();
+        let inside = [
+            "Release deployment",
+            "Why rounding",
+            "Chat design",
+            "unit-pricing",
+            "perf",
+            "nav ",
+        ];
+        let s = screen(&mut app, 80, 60);
+        show("projects 80x60", &s);
+        // Counted once each, in "need you" too: pricing, the support thread,
+        // fix-allotment-rounding, offload-explain.
+        assert!(
+            s.contains(" tam  2 projects  1 chat  4 tasks  4 need you "),
+            "{s}"
+        );
+        let rows = list_of(&s);
+        let shown = |rows: &[&str], name: &str| rows.iter().any(|row| row.contains(name));
+        assert!(!inside.iter().any(|name| shown(&rows, name)), "{s}");
+        assert!(is_head(rows[0], "projects"), "{s}");
+        // How it goes: the most urgent thing in it, since when; only its name.
+        assert_eq!(rows[1].trim_end(), "▌? question   5m pricing", "{s}");
+        assert_eq!(rows[2].trim_end(), " ○ idle       2d navigation", "{s}");
+        assert!(is_head(rows[3], "chats"), "{s}");
+        assert!(rows[4].contains("Answering the support thread"), "{s}");
+        assert!(is_head(rows[5], "shells"), "{s}");
+        assert!(rows[6].contains("Shell #1") && rows[7].contains("Shell #2"));
+        assert!(is_head(rows[8], "backend"), "{s}");
+
+        // Attention first: among the others, said to be projects.
+        app.toggle_order();
+        let s = screen(&mut app, 100, 60);
+        show("projects, attention first 100x60", &s);
+        let rows = list_of(&s);
+        assert!(!inside.iter().any(|name| shown(&rows, name)), "{s}");
+        assert!(!rows.iter().any(|r| is_head(r, "projects")), "{s}");
+        let row = |name: &str| *rows.iter().find(|r| r.contains(name)).unwrap();
+        for name in ["pricing", "navigation"] {
+            assert!(row(name).contains("  project "), "{s}");
+        }
+        let at = |name: &str| rows.iter().position(|r| r.contains(name)).unwrap();
+        assert!(at("pricing") < at("offload-explain"), "{s}");
+        assert!(at("offload-explain") < at("navigation"), "{s}");
+    }
+
+    #[test]
+    fn an_open_project_has_a_list_of_its_own() {
+        let mut app = project_dashboard();
+        app.open_project(PRICING);
+        let s = screen(&mut app, 100, 60);
+        show("open project 100x60", &s);
+        assert!(
+            s.contains(" tam  pricing · 2 chats  2 tasks  2 need you "),
+            "{s}"
+        );
+        for elsewhere in ["allotment", "support", "offload", "navigation", "Shell #2"] {
+            assert!(!s.contains(elsewhere), "{elsewhere}: {s}");
+        }
+        // The chat that supervises it first, selected; then the tasks, the
+        // other chats and the shells.
+        let rows = list_of(&s);
+        assert!(is_head(rows[0], "supervisor"), "{s}");
+        assert!(rows[1].starts_with("▌◆ ready      2m Release"), "{s}");
+        assert!(rows[1].contains(" backend "), "{s}");
+        assert!(is_head(rows[2], "backend"), "{s}");
+        assert!(rows[3].contains("20s perf"), "{s}");
+        assert!(is_head(rows[4], "backend + frontend"), "{s}");
+        assert!(rows[5].contains("unit-pricing"), "{s}");
+        assert!(rows[6].contains(" ├ backend"), "{s}");
+        assert!(rows[7].contains(" │ └ Shell #1"), "{s}");
+        assert!(rows[8].contains(" └ frontend"), "{s}");
+        assert!(rows[9].contains("   └ Shell #1"), "{s}");
+        assert!(is_head(rows[10], "chats"), "{s}");
+        assert!(rows[11].contains("Why rounding"), "{s}");
+        assert!(is_head(rows[12], "shells"), "{s}");
+        assert!(rows[13].contains("Shell #1") && rows[13].contains("frontend"));
+        assert_eq!(rows.len(), 14, "{s}");
+
+        // Attention first, it still comes first.
+        app.toggle_order();
+        let s = screen(&mut app, 100, 60);
+        let rows = list_of(&s);
+        assert!(rows[0].contains("Release") && rows[0].contains("  supervisor "));
+        assert!(rows[1].contains("unit-pricing"), "{s}");
+        app.toggle_order();
+
+        // Without anything else, the one that supervises it is there.
+        app.open_project(NAVIGATION);
+        app.tasks.retain(|t| t.name != "nav");
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains(" tam  navigation · 1 chat  "), "{s}");
+        assert_eq!(list_of(&s).len(), 2, "{s}");
+    }
+
+    #[test]
+    fn the_pane_on_a_project_lists_what_is_in_it() {
+        let mut app = with_pane(project_dashboard());
+        let s = screen(&mut app, 160, 40);
+        show("a project's pane 160x40", &s);
+        assert!(s.contains("╭ pricing ─"), "{s}");
+        for text in [
+            "enter opens it, esc comes back here.",
+            "◆ ready    Release deployment on staging      supervises it, on backend",
+            "● run      perf                               backend",
+            "? question unit-pricing                       backend + frontend",
+            "● run      Why rounding differs between runs  chat on backend",
+            "and 1 shell",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        // Too small for all of them: how many more.
+        let s = screen(&mut app, 100, 16);
+        show("a project's pane, short", &s);
+        assert!(s.contains("│and 3 more, 1 shell"), "{s}");
+        // A snoozed one inside, and a project where nothing runs.
+        app.tasks.iter_mut().for_each(|t| {
+            t.snooze = (t.name == "nav").then_some(tam_proto::Snooze { at: 0, until: None });
+        });
+        pick(&mut app, Pick::Project(NAVIGATION.into()));
+        let s = screen(&mut app, 160, 40);
+        assert!(
+            s.contains("○ idle     nav          frontend · snoozed"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_filter_finds_a_project_by_its_name_or_what_is_in_it() {
+        let mut app = project_dashboard();
+        let names = |app: &mut App, query: &str| -> Vec<String> {
+            app.filter = TextInput::from(query);
+            app.selected = 0;
+            let s = screen(app, 100, 60);
+            // Below the filter: the columns' names, then the rows.
+            let rows = list_of(&s).into_iter().skip(1);
+            let rows = rows.filter(|r| !r.contains("──"));
+            // Without the selection's bar.
+            rows.map(|r| r.chars().skip(1).collect::<String>().trim().to_string())
+                .collect()
+        };
+        // Its name; a task or a chat's title in it: the project's row alone
+        // says where they are.
+        assert_eq!(names(&mut app, "navig"), ["○ idle       2d navigation"]);
+        for query in ["perf", "unit-pri", "staging"] {
+            let found = names(&mut app, query);
+            assert_eq!(found, ["? question   5m pricing"], "{query}");
+        }
+        assert!(names(&mut app, "nothing like it")[0].contains("Nothing matches"));
+        // Open, it is what is in it that is looked for.
+        app.open_project(PRICING);
+        let found = names(&mut app, "unit-pri");
+        assert!(found[0].contains("unit-pricing"), "{found:?}");
+        assert!(names(&mut app, "allotment")[0].contains("Nothing matches"));
+    }
+
+    #[test]
+    fn a_snoozed_project_is_with_the_snoozed_ones() {
+        let mut app = project_dashboard();
+        let until = crate::task::now() + 9 * 86400;
+        app.projects[0].snooze = Some(Box::new(tam_proto::Snooze {
+            at: 0,
+            until: Some(until),
+        }));
+        let s = screen(&mut app, 80, 60);
+        assert!(
+            s.contains(" tam  1 project  1 chat  4 tasks  3 need you "),
+            "{s}"
+        );
+        assert!(s.contains(" ▸ snoozed 1 · next "), "{s}");
+        assert!(!s.contains("pricing"), "{s}");
+        app.snoozed_open = true;
+        let s = screen(&mut app, 80, 60);
+        show("a snoozed project", &s);
+        let rows = list_of(&s);
+        assert!(rows.last().unwrap().contains("pricing  until 20"), "{s}");
+        let muted = |cells: Vec<(String, Color)>| cells.iter().all(|c| c.1 == theme::get().muted);
+        assert!(muted(cells_of(&mut app, 80, 60, "pricing  until")));
+        // Open, its header says so: what is in it is as it was.
+        app.open_project(PRICING);
+        let s = screen(&mut app, 100, 60);
+        assert!(
+            s.contains(" tam  pricing snoozed · 2 chats  2 tasks "),
+            "{s}"
+        );
+        assert!(!s.contains("▸ snoozed"), "{s}");
+    }
+
+    #[test]
+    fn the_footer_and_help_have_a_project_s_keys() {
+        let mut app = project_dashboard();
+        let footer = |app: &mut App| {
+            let s = screen(app, 250, 40);
+            s.lines().last().unwrap().to_string()
+        };
+        let hints = footer(&mut app);
+        assert!(hints.starts_with(" enter:open  d:close  N:rename  "));
+        assert!(hints.contains("  z:snooze  "), "{hints}");
+        assert!(hints.contains("  P:project  "), "{hints}");
+        for not in ["f:full", "x:stop", "space:", "p:", "esc:", "v:"] {
+            assert!(!hints.contains(not), "{not}: {hints}");
+        }
+
+        // Inside: how to go back, last of what esc does. The chat that
+        // supervises it stays there, awake.
+        app.open_project(PRICING);
+        let hints = footer(&mut app);
+        assert!(hints.starts_with(" enter:type  "), "{hints}");
+        assert!(hints.contains("  esc:main view  "), "{hints}");
+        for not in ["d:close", "p:keep", "z:snooze", "space:mark", "P:"] {
+            assert!(!hints.contains(not), "{not}: {hints}");
+        }
+        let marks = [
+            Pick::Task("perf".into()),
+            Pick::Chat("c-0000bbbb".into()),
+            Pick::Shell("sh-0000000b".into()),
+        ];
+        app.marked = marks.to_vec();
+        let hints = footer(&mut app);
+        assert!(hints.contains("  P:3 marked to a project  esc:no marks  "));
+        assert!(!hints.contains("M:merge"), "only tasks merge: {hints}");
+        app.filter = TextInput::from("r");
+        assert!(footer(&mut app).contains("  esc:no filter  "));
+        app.filter.clear();
+        let s = screen(&mut app, 100, 60);
+        show("marks in a project", &s);
+        for marked in ["✓ perf", "✓ Why rounding", "✓ Shell #1"] {
+            assert!(s.contains(marked), "{marked}: {s}");
+        }
+        // Those of another view are not seen from here.
+        app.leave_project();
+        let hints = footer(&mut app);
+        assert!(!hints.contains("marked") && !hints.contains("esc:"));
+
+        app.mode = Mode::Help;
+        let s = screen(&mut app, 120, 50);
+        show("help with projects", &s);
+        for text in [
+            "Project, task, chat or shell",
+            "enter     open, run, type (ctrl-] back)",
+            "P         put in a project / a new one",
+            "esc       back one level",
+            "space     mark, for M and P",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+    }
+
+    #[test]
+    fn the_dialogs_of_projects() {
+        let mut app = project_dashboard();
+        app.open_project(PRICING);
+        app.marked = vec![Pick::Task("perf".into()), Pick::Chat("c-0000bbbb".into())];
+        projects::ask(&mut app);
+        let s = screen(&mut app, 100, 40);
+        show("P", &s);
+        for text in [
+            " Put 1 task, 1 chat in a project ",
+            "+ new project",
+            "navigation",
+            "take out of pricing",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        assert!(app.hits.picker.is_some(), "clicked in");
+        assert!(s
+            .lines()
+            .last()
+            .unwrap()
+            .contains(" enter:select  esc:cancel"));
+
+        let enter = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter);
+        projects::handle_pick_key(enter, &mut app);
+        let (s, cursor) = screen_and_cursor(&mut app, 100, 40);
+        show("a new project's name", &s);
+        for text in [
+            " New Project ",
+            "Supervised by the chat 'Why rounding differs between runs'.",
+            "In it: 'perf'.",
+            "Name: ",
+            "It is one row in the list: enter opens it, esc comes back.",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        assert!(cursor.is_some());
+        assert!(s
+            .lines()
+            .last()
+            .unwrap()
+            .contains(" enter:create  esc:cancel"));
+        // Refused: why, where the hint was.
+        projects::handle_name_key(enter, &mut app);
+        let s = screen(&mut app, 100, 40);
+        assert!(s.contains("A project needs a name"), "{s}");
+        assert!(!s.contains("It is one row"), "{s}");
+
+        // With a chat to make, and more entries than it names.
+        let tasks = ["perf", "nav", "old-banner", "spike-cache"];
+        let entries = tasks.iter().map(|t| Pick::Task(t.to_string())).collect();
+        projects::picked(&mut app, "/src/backend".into(), entries);
+        let s = screen(&mut app, 100, 40);
+        assert!(s.contains("Supervised by a new chat on backend."), "{s}");
+        assert!(
+            s.contains("In it: 'perf', 'nav', 'old-banner' and 1 more."),
+            "{s}"
+        );
+
+        let project = app.projects[0].clone();
+        projects::ask_rename(&mut app, &project);
+        let s = screen(&mut app, 100, 40);
+        show("rename a project", &s);
+        assert!(s.contains("Another name for project pricing."), "{s}");
+        assert!(s.contains("Name: pricing"), "{s}");
+        assert!(s
+            .lines()
+            .last()
+            .unwrap()
+            .contains(" enter:rename  esc:cancel"));
+
+        // Closing stops no agent and deletes nothing: the dialog says so.
+        app.mode = Mode::ConfirmCloseProject {
+            id: PRICING.into(),
+            name: "pricing".into(),
+        };
+        let s = screen(&mut app, 100, 40);
+        show("close a project", &s);
+        for text in [
+            " Close Project ",
+            "Close project pricing?",
+            "No agent stops, and nothing on disk changes.",
+            "y close · n cancel",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        assert!(s
+            .lines()
+            .last()
+            .unwrap()
+            .contains(" y/enter:close  any:cancel"));
+
+        // A new task made inside says where it goes.
+        app.mode = Mode::NewTaskEnterName {
+            name: TextInput::from("page"),
+            repo_dirs: vec!["/src/backend".into()],
+        };
+        let s = screen(&mut app, 100, 40);
+        assert!(s.contains("in backend · part of pricing"), "{s}");
+        app.leave_project();
+        assert!(!screen(&mut app, 100, 40).contains("part of"));
     }
 
     // -- Help, filter, prompts -------------------------------------------
@@ -4811,7 +5284,7 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         app.mode = Mode::NewTaskEnterName {
-            project_dirs: vec!["/src/api".into()],
+            repo_dirs: vec!["/src/api".into()],
             name,
         };
         let (s, cursor) = screen_and_cursor(&mut app, 80, 24);
@@ -4832,7 +5305,7 @@ mod tests {
             id: format!("/src/{name}"),
         };
         let mut picker = PickerState::new(
-            "Pick project",
+            "Pick repository",
             vec![
                 item("rustpallet"),
                 item("backend"),
@@ -4842,31 +5315,31 @@ mod tests {
         );
         picker.filter = TextInput::from("tw");
         picker.loading = true;
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let (s, cursor) = screen_and_cursor(&mut app, 80, 24);
         show("picker tw", &s);
-        assert!(s.contains("looking for projects…"), "{s}");
+        assert!(s.contains("looking for repositories…"), "{s}");
         assert!(s.contains("│ tam-web"), "{s}");
         assert!(!s.contains("backend"), "{s}");
         assert!(cursor.is_some());
     }
 
     #[test]
-    fn a_long_picker_scrolls_to_the_highlighted_project() {
+    fn a_long_picker_scrolls_to_the_highlighted_repository() {
         use super::super::app::PickerItem;
         let items = (0..40)
             .map(|i| PickerItem {
-                display: format!("project-{i:02}"),
+                display: format!("repository-{i:02}"),
                 id: format!("/src/p{i}"),
             })
             .collect();
-        let mut picker = PickerState::new("Pick project", items);
+        let mut picker = PickerState::new("Pick repository", items);
         picker.selected = 30;
         let mut app = App::new();
-        app.mode = Mode::PickProject(picker, Purpose::Task);
+        app.mode = Mode::PickRepo(picker, Purpose::Task);
         let s = screen(&mut app, 80, 24);
-        assert!(s.contains("project-30"), "{s}");
-        assert!(!s.contains("project-00"), "{s}");
+        assert!(s.contains("repository-30"), "{s}");
+        assert!(!s.contains("repository-00"), "{s}");
         let (area, first) = app.hits.picker.unwrap();
         assert!(first > 0 && first <= 30 && 30 < first + area.height as usize);
     }
@@ -5033,7 +5506,7 @@ mod tests {
         assert!(!s.contains("wakes it"), "{s}");
         assert!(s.contains("  z:snooze  "), "{s}");
         app.mode = Mode::Help;
-        assert!(screen(&mut app, 160, 60).contains("z         snooze a task or chat / wake"));
+        assert!(screen(&mut app, 160, 60).contains("z         snooze until / wake"));
 
         app.mode = Mode::Normal;
         app.commands = vec![crate::config::CustomCommand {
@@ -5097,12 +5570,12 @@ mod tests {
                 Mode::Terminal {
                     agent: "m-5".into(),
                 },
-                Mode::PickProject(
-                    PickerState::new("Pick project", vec![item("api"), item("web")]),
+                Mode::PickRepo(
+                    PickerState::new("Pick repository", vec![item("api"), item("web")]),
                     Purpose::Task,
                 ),
                 Mode::NewTaskEnterName {
-                    project_dirs: vec!["/src/api".into()],
+                    repo_dirs: vec!["/src/api".into()],
                     name: TextInput::from("a-rather-long-task-name-for-a-narrow-popup"),
                 },
                 Mode::SpawnEnterPath(TextInput::from("~/src"), Purpose::Task),
@@ -5174,6 +5647,25 @@ mod tests {
                 Mode::Editor {
                     agent: "m-5".into(),
                 },
+                Mode::PickProject(ProjectPicker {
+                    entries: vec![Pick::Task("unit-pricing".into())],
+                    picker: PickerState::new(
+                        "Put 'unit-pricing' in a project",
+                        vec![item("+ new project"), item("a project")],
+                    ),
+                }),
+                Mode::NameProject(NameProject {
+                    what: Naming::New {
+                        supervisor: tam_proto::Supervisor::Chat("c-0000aaaa".into()),
+                        entries: vec![Pick::Task("a name to cut".repeat(9)); 20],
+                    },
+                    name: TextInput::from("a rather long name for a project"),
+                    refused: Some("a refusal that takes several lines ".repeat(20)),
+                }),
+                Mode::ConfirmCloseProject {
+                    id: PRICING.into(),
+                    name: "pricing".into(),
+                },
             ]
         };
         for (width, height) in [(1, 1), (10, 3), (24, 6), (40, 10), (80, 24), (250, 70)] {
@@ -5216,6 +5708,20 @@ mod tests {
                     let mut app = snoozed_dashboard();
                     app.snoozed_open = true;
                     pick(&mut app, entry.clone());
+                    let mut app = with_pane(app);
+                    app.mode = mode;
+                    screen(&mut app, width, height);
+                }
+            }
+        }
+        // On a project's row, and inside: on the chat that supervises it.
+        for open in [false, true] {
+            for (width, height) in [(1, 1), (10, 3), (24, 6), (40, 10), (80, 24), (250, 70)] {
+                for mode in modes() {
+                    let mut app = project_dashboard();
+                    if open {
+                        app.open_project(PRICING);
+                    }
                     let mut app = with_pane(app);
                     app.mode = mode;
                     screen(&mut app, width, height);

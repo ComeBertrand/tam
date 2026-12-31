@@ -54,6 +54,7 @@ tam new NAME -r REPO -r REPO   ... in each of these repositories instead (one me
 tam new NAME -r REPO --join    Add a worktree in another repository to the task NAME
 tam new -r REPO --join         ... to the task of the agent that runs it
 tam new NAME --brief REF       Give the task a brief: a URL, a ticket id or a path (tam brief)
+tam new NAME --project PROJECT Create it in a project
 
 tam run NAME                   Start the task's agent, resuming its current session
 tam run NAME --new-session     Start a new session instead
@@ -82,7 +83,7 @@ tam merge INTO FROM... [--name NAME]
                                named NAME from then on
 tam split TASK/MEMBER [NAME]   Move one member out into a task of its own (default: its branch)
 
-tam snooze NAME [WHEN]         Put the task (or a chat) out of the list for a time
+tam snooze NAME [WHEN]         Put the task (or a chat, or a project) out of the list for a time
 tam wake NAME                  Bring it back
 
 tam diff NAME --turn           Show what the task's agent changed in its last turn
@@ -94,7 +95,7 @@ NAME is a task name, or TASK/MEMBER for one member of the task.
 
 ## Creating a task
 
-`tam new` names a repository by a path to it (or to any directory in it), or by its project name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two projects share a name). A new branch starts from the repository's default branch, as `origin` has it (tam fetches first) when your local one is only behind; when your local one has commits `origin` does not, it starts from yours, and `tam new` says so if `origin` has others too. `-s REF` starts it elsewhere. It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
+`tam new` names a repository by a path to it (or to any directory in it), or by its name as `tam ls` and `tam pick` show it (e.g. `api`, or `api (work)` when two repositories share a name). A new branch starts from the repository's default branch, as `origin` has it (tam fetches first) when your local one is only behind; when your local one has commits `origin` does not, it starts from yours, and `tam new` says so if `origin` has others too. `-s REF` starts it elsewhere. It is all or nothing: every repository is checked first (branch free, worktree directory free, `-s REF` present), and if a worktree still cannot be created, the ones created before it are removed again, with the branches created for them. What cannot be removed without losing work is kept, and the error says where. With several repositories, `tam new` starts an agent in each (`-p`: each gets the prompt) and attaches to the first one's (with `-d`, or without a terminal, it attaches to none and prints how to); `tam run`, `tam attach` and the dashboard's pane act on one member (`NAME/REPO`); `tam stop` and `tam drop` act on the whole task, or on one member given as `NAME/REPO`. Git runs in the environment of the `tam` command that asked (checkout hooks and filters such as git-lfs see your `PATH`), for `tam repair` too.
 
 With `auto_init`, the commands of a `.tam.toml` tracked by git must be approved first, or nothing is created: see [Approving the commands](configuration.md#approving-the-commands).
 
@@ -130,7 +131,7 @@ In the [dashboard](dashboard.md#merging-and-splitting), mark tasks with `space`,
 
 ## Snoozing
 
-`tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task or a [chat](chats.md) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
+`tam snooze NAME WHEN`, or `z` in the [dashboard](dashboard.md#snoozing), puts a task, a [chat](chats.md) or a whole [project](projects.md#snoozing-a-project) out of the way for a time: the dashboard folds it away, and `tam ps` lists it apart, at the end. Its agents keep running, and no [notification](configuration.md#notifications) is sent about them. WHEN is one of:
 
 - `30m`, `3h`: from now;
 - `tomorrow`, `monday` (the next one), `3d`, `2w`, `2027-01-04`: that day at 9:00, or at a time that follows (`tam snooze fix monday 14:00`);
@@ -158,16 +159,17 @@ An agent starts on its prompt once its snapshot is taken: a few hundredths of a 
 ## Seeing what runs
 
 ```
-tam ps                         Chats, shells on main checkouts, then the task table
-                               with computed status, a row per member of a task
+tam ps                         Projects, chats, shells on main checkouts, then the task
+                               table with computed status, a row per member of a task
                                with several, and its shells below it; last, what is
                                snoozed, and when it comes back (WAKES)
+tam ps PROJECT                 What is in a project, which has one row above
 tam ps --json                  Machine-readable output
 
-tam ls                         Discover projects and worktrees
+tam ls                         Discover repositories and worktrees
 tam ls PATH                    Discover under a specific directory
 
-tam pick                       Fuzzy project picker (prints selected path)
+tam pick                       Fuzzy repository picker (prints selected path)
 tam pick -F "dmenu -l 20"     Use a custom finder instead of fzf
 ```
 

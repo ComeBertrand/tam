@@ -261,6 +261,8 @@ async fn a_pi_chat_lives_in_pis_sessions() {
             name: None,
             session: Some(held.into()),
             provider: Some("pi".into()),
+            project: None,
+            from: None,
         })
         .await;
     assert_eq!(chat.provider, "pi");
@@ -351,6 +353,8 @@ async fn a_pi_chat_lives_in_pis_sessions() {
             name: Some("second".into()),
             session: Some(free.into()),
             provider: Some("pi".into()),
+            project: None,
+            from: None,
         })
         .await;
     assert_eq!(again.session.as_deref(), Some(free));
@@ -364,6 +368,8 @@ async fn a_pi_chat_lives_in_pis_sessions() {
             name: None,
             session: Some(held.into()),
             provider: None,
+            project: None,
+            from: None,
         })
         .await;
     assert!(claude.contains("claude has no session"), "{claude}");
@@ -373,6 +379,8 @@ async fn a_pi_chat_lives_in_pis_sessions() {
             name: None,
             session: Some("11111111-2222-3333-4444-555555555555".into()),
             provider: Some("pi".into()),
+            project: None,
+            from: None,
         })
         .await;
     assert!(unknown.contains("pi has no session"), "{unknown}");

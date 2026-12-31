@@ -306,6 +306,7 @@ async fn agents_know_their_task_and_peers() {
         dir: docs_dir.clone(),
         name: None,
         join: Some("feat".into()),
+        from: None,
     };
     let docs = match send(&mut stream, &request).await {
         Response::Task { task, .. } => task.members[2].id.clone(),

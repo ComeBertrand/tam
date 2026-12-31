@@ -1,7 +1,7 @@
-//! Git worktree management and project discovery.
+//! Git worktree management and repository discovery.
 //!
 //! This crate provides the library layer for worktree lifecycle (create, delete),
-//! project discovery (scanning directories for git repos), pretty naming
+//! repository discovery (scanning directories for them), pretty naming
 //! (disambiguated display names), and worktree initialization (copying files,
 //! running setup commands). It has no dependency on agents, daemons, or TAM-specific
 //! concepts and can be used standalone.

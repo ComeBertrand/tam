@@ -105,7 +105,7 @@ impl Conn {
 
     async fn task(&mut self, request: &Request) -> tam_proto::TaskInfo {
         match self.request(request).await {
-            Response::Task { task, .. } => task,
+            Response::Task { task, .. } => *task,
             other => panic!("expected Task for {request:?}, got {other:?}"),
         }
     }
@@ -216,6 +216,7 @@ fn create(root: &Path, name: &str, repos: &[&Path]) -> Request {
         join: false,
         env: BTreeMap::new(),
         from: None,
+        project: None,
     }
 }
 
@@ -264,6 +265,8 @@ fn open(on: ShellPlace, env: &AgentEnv) -> Request {
         on,
         env: env.clone(),
         wrapper: Vec::new(),
+        project: None,
+        from: None,
     }
 }
 
@@ -939,6 +942,8 @@ async fn closing_a_shell_leaves_no_job_behind() {
                 on: checkout(&api),
                 env: bash.clone(),
                 wrapper: wrapper.clone(),
+                project: None,
+                from: None,
             })
             .await;
         let pid: i32 = run_in(&mut conn, &shell.id, "echo $$", &out.join("pid"))
@@ -1199,6 +1204,8 @@ exec sleep 120
             on: checkout(&api),
             env: caller.clone(),
             wrapper: vec!["wrap".into()],
+            project: None,
+            from: None,
         })
         .await;
     let found = written(&report).await;
@@ -1218,6 +1225,8 @@ exec sleep 120
             on: member("feat"),
             env: caller.clone(),
             wrapper: vec!["no-such-wrapper-tam".into()],
+            project: None,
+            from: None,
         })
         .await;
     assert!(why.contains("through 'no-such-wrapper-tam'"), "{why}");
@@ -1475,6 +1484,8 @@ async fn shells_are_refused_where_they_cannot_run() {
             dir: api.clone(),
             name: Some("talk".into()),
             session: None,
+            project: None,
+            from: None,
         })
         .await
     {
@@ -1506,6 +1517,8 @@ async fn an_agent_reads_the_shells_where_it_works() {
             name: None,
             session: None,
             provider: None,
+            project: None,
+            from: None,
         };
         match conn.request(&chat).await {
             Response::Chat { chat, .. } => chats.push(chat.id),

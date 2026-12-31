@@ -27,7 +27,7 @@ pub struct Theme {
     pub popup_bg: Color,
     /// The selected row.
     pub selection: Style,
-    /// The row of a task marked with `space`.
+    /// The row of a task, a chat or a shell marked with `space`.
     pub marked: Style,
     pub ok: Color,
     pub warn: Color,

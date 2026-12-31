@@ -84,7 +84,7 @@ async fn snooze_and_wake() {
     for (name, why) in [
         ("nope", "not found"),
         ("both/web", "the whole task"),
-        (shell.as_str(), "not a task or a chat"),
+        (shell.as_str(), "not a task, a chat or a project"),
     ] {
         for command in ["snooze", "wake"] {
             let (code, doc) = env.json(&[command, name, "--json"]).await;

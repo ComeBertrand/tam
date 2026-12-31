@@ -277,7 +277,7 @@ const RESERVED_KEYS: &[char] = &[
 /// keeps working: every command reads it, but `hook-notify` and
 /// `inbox-wait`). Bound, the key runs the custom command, and the
 /// dashboard's action has no key.
-pub const YIELDING_KEYS: &[char] = &['c', 'p', 'N', 'v', 'x', 'z', ' ', 'M', 'S'];
+pub const YIELDING_KEYS: &[char] = &['c', 'p', 'N', 'v', 'x', 'z', ' ', 'M', 'S', 'P'];
 
 fn validate_custom_commands(commands: &[CustomCommand]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();

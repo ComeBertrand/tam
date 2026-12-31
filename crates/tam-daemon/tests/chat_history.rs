@@ -305,6 +305,8 @@ async fn chats_take_titles_and_sessions_from_claudes_files() {
             dir: api.clone(),
             name: None,
             session: Some("s-held".into()),
+            project: None,
+            from: None,
         })
         .await;
     let id = chat.id.clone();
@@ -326,6 +328,8 @@ async fn chats_take_titles_and_sessions_from_claudes_files() {
                 dir: dir.to_path_buf(),
                 name: None,
                 session: Some(missing.into()),
+                project: None,
+                from: None,
             })
             .await;
         assert!(message.contains("no session"), "{message}");

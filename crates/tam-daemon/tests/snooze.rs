@@ -199,6 +199,8 @@ async fn what_a_snooze_is_for() {
             on: tam_proto::ShellPlace::Dir(world.root.clone()),
             env: world.env.clone(),
             wrapper: Vec::new(),
+            project: None,
+            from: None,
         })
         .await;
     let Response::Shell { shell } = shell else {

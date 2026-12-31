@@ -120,9 +120,10 @@ async fn a_drop_ends_what_was_detached_and_a_stop_does_not() {
         join: false,
         env: Default::default(),
         from: None,
+        project: None,
     };
     let task: TaskInfo = match request(&sock, &create).await {
-        Response::Task { task, .. } => task,
+        Response::Task { task, .. } => *task,
         other => panic!("{other:?}"),
     };
     let [api, web] = [&task.members[0], &task.members[1]];
@@ -157,6 +158,8 @@ async fn a_drop_ends_what_was_detached_and_a_stop_does_not() {
         on: ShellPlace::Member(api.id.clone()),
         env: AgentEnv(env),
         wrapper: Vec::new(),
+        project: None,
+        from: None,
     };
     let shell = match request(&sock, &open).await {
         Response::Shell { shell } => shell,

@@ -6,9 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Git worktree management and project discovery library"
+description = "Git worktree management and repository discovery library"
 readme = "../../README.md"
-keywords = ["git", "worktree", "cli", "terminal", "project"]
+keywords = ["git", "worktree", "cli", "terminal", "repository"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

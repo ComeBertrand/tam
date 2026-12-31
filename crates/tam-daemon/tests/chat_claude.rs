@@ -281,6 +281,8 @@ async fn a_chats_claude_agent() {
             dir: api.clone(),
             name: Some("debug".into()),
             session: Some(SESSION.into()),
+            project: None,
+            from: None,
         })
         .await;
     assert_eq!(chat.session.as_deref(), Some(SESSION));
@@ -542,6 +544,8 @@ async fn a_chats_claude_agent() {
             dir: api.clone(),
             name: None,
             session: closed.session.clone(),
+            project: None,
+            from: None,
         })
         .await;
     assert_ne!(again.id, id);
@@ -558,6 +562,8 @@ async fn a_chats_claude_agent() {
             dir: api.clone(),
             name: None,
             session: Some(SESSION.into()),
+            project: None,
+            from: None,
         })
         .await;
     assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
@@ -569,6 +575,8 @@ async fn a_chats_claude_agent() {
             dir: api.clone(),
             name: None,
             session: Some("no-such-session".into()),
+            project: None,
+            from: None,
         })
         .await
     {
@@ -585,6 +593,8 @@ async fn a_chats_claude_agent() {
             dir: api.clone(),
             name: None,
             session: Some(gone.into()),
+            project: None,
+            from: None,
         })
         .await;
     std::fs::remove_file(file).unwrap();

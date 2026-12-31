@@ -34,6 +34,7 @@ use crate::turns::{Started, Turns, HOLD};
 use crate::worktrees::{self, Checked, Observation, Recorded, Removal};
 
 mod ask;
+mod projects;
 mod reports;
 mod seen;
 mod snooze;
@@ -603,7 +604,8 @@ impl DaemonState {
     }
 
     /// Notify the user of an agent's change of state, if the config says to
-    /// and its task or chat is not snoozed. Returns whether it did.
+    /// and neither its task or chat nor its project is snoozed. Returns
+    /// whether it did.
     fn notify(
         &self,
         config: Option<&NotifyConfig>,
@@ -1334,7 +1336,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             let state = state.lock().await;
             match state.ledger.task(&name) {
                 Some(task) => Response::Task {
-                    task,
+                    task: Box::new(task),
                     runs: state.ledger.runs(&name),
                 },
                 None => Response::Error {
@@ -1357,7 +1359,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 Ok((task, member)) => {
                     let runs = state.ledger.runs_of(&member.id);
                     Response::Member {
-                        task,
+                        task: Box::new(task),
                         member: Box::new(member),
                         runs,
                     }
@@ -1433,9 +1435,12 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             }
         }
         Request::RepairMember { member, env } => handle_repair_member(state, &member, env).await,
-        Request::AdoptWorktree { dir, name, join } => {
-            handle_adopt_worktree(state, dir, name, join).await
-        }
+        Request::AdoptWorktree {
+            dir,
+            name,
+            join,
+            from,
+        } => handle_adopt_worktree(state, dir, name, join, from.as_deref()).await,
         Request::Screen { id, from } => match state.lock().await.pty(&id) {
             Some(pty) => Response::Screen {
                 screen: pty.screen(from),
@@ -1462,9 +1467,9 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::ListMessages { task } => {
             let state = state.lock().await;
             match task {
-                // Not a task: a chat's.
+                // Not a task: a chat's, or those of a project's supervisor.
                 Some(name) if state.ledger.task(&name).is_none() => {
-                    match state.ledger.resolve_chat(&name) {
+                    match state.ledger.chat_or_supervisor(&name) {
                         Ok(chat) => Response::Messages {
                             messages: state.ledger.chat_messages(&chat.id),
                         },
@@ -1492,6 +1497,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             join,
             env,
             from,
+            project,
         } => {
             let new = NewMembers {
                 task,
@@ -1499,6 +1505,7 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
                 source,
                 join,
                 from,
+                project,
             };
             handle_create_members(state, new, env).await
         }
@@ -1525,7 +1532,19 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
             name,
             session,
             provider,
-        } => handle_create_chat(state, provider, dir, name, session).await,
+            project,
+            from,
+        } => {
+            let new = NewChat {
+                dir,
+                name,
+                session,
+                provider: provider.unwrap_or_else(tam_proto::default_provider),
+                project,
+                from,
+            };
+            handle_create_chat(state, new).await
+        }
         Request::ListChats => Response::Chats {
             chats: state.lock().await.ledger.chats(),
         },
@@ -1555,13 +1574,20 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::ResolveTarget { target, from } => {
             handle_resolve_target(state, &target, from.as_deref()).await
         }
-        Request::OpenShell { on, env, wrapper } => {
+        Request::OpenShell {
+            on,
+            env,
+            wrapper,
+            project,
+            from,
+        } => {
             let launch = crate::agent::Launch {
                 env,
                 wrapper,
                 member: None,
             };
-            handle_open_shell(state, on, launch).await
+            let project = (project.as_deref(), from.as_deref());
+            handle_open_shell(state, on, launch, project).await
         }
         Request::ListShells => {
             let mut state = state.lock().await;
@@ -1574,6 +1600,27 @@ async fn dispatch(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response
         Request::RenameShell { id, name } => handle_rename_shell(state, &id, name.as_deref()).await,
         Request::Snooze { target, until } => snooze::handle_snooze(state, &target, until).await,
         Request::Wake { target } => snooze::handle_wake(state, &target).await,
+        Request::ListProjects => Response::Projects {
+            projects: state.lock().await.ledger.projects(),
+        },
+        Request::CreateProject {
+            name,
+            supervisor,
+            from,
+        } => projects::handle_create(state, &name, supervisor, from.as_deref()).await,
+        Request::ChangeProject {
+            project,
+            changes,
+            from,
+        } => projects::handle_change(state, &project, &changes, from.as_deref()).await,
+        Request::PlaceInProject {
+            project,
+            entries,
+            from,
+        } => projects::handle_place(state, project.as_deref(), &entries, from.as_deref()).await,
+        Request::CloseProject { project, from } => {
+            projects::handle_close(state, &project, from.as_deref()).await
+        }
     }
 }
 
@@ -2094,7 +2141,7 @@ async fn handle_create_task(
             info!(task = %name, "task created");
             state.broadcast(Event::TaskCreated { task: task.clone() });
             Response::Task {
-                task,
+                task: Box::new(task),
                 runs: Vec::new(),
             }
         }
@@ -2705,7 +2752,7 @@ async fn handle_repair_member(
     match state.ledger.member(&member.id) {
         Some((task, member)) => Response::Member {
             runs: state.ledger.runs_of(&member.id),
-            task,
+            task: Box::new(task),
             member: Box::new(member),
         },
         None => error(format!("'{label}' was dropped meanwhile")),
@@ -2719,6 +2766,7 @@ async fn handle_adopt_worktree(
     dir: PathBuf,
     name: Option<String>,
     join: Option<String>,
+    from: Option<&str>,
 ) -> Response {
     let error = |message: String| Response::Error { message };
     if name.is_some() && join.is_some() {
@@ -2756,6 +2804,12 @@ async fn handle_adopt_worktree(
             task.name
         ));
     }
+    let joined = join.as_deref().and_then(|task| state.ledger.task(task));
+    let there = joined.and_then(|task| task.project);
+    let project = match state.project_for(there.as_deref(), from) {
+        Ok(project) => project,
+        Err(why) => return error(why),
+    };
     let added = match &join {
         Some(task) if state.dropping.contains(task) => {
             return error(format!("task '{task}' is being dropped"));
@@ -2763,9 +2817,10 @@ async fn handle_adopt_worktree(
         Some(task) => state.ledger.add_member(task, &member),
         None => {
             let name = name.unwrap_or_else(|| member.branch.clone());
+            let members = std::slice::from_ref(&member);
             state
                 .ledger
-                .create_task(&name, std::slice::from_ref(&member))
+                .create_task_by(&name, members, None, project.as_deref())
         }
     };
     let task = match added {
@@ -2790,7 +2845,10 @@ async fn handle_adopt_worktree(
         state.broadcast(Event::TaskCreated { task: task.clone() });
     }
     let runs = state.ledger.runs(&task.name);
-    Response::Task { task, runs }
+    Response::Task {
+        task: Box::new(task),
+        runs,
+    }
 }
 
 /// Create worktrees as the members of a new task, or with `join` as new
@@ -2834,6 +2892,8 @@ struct NewMembers {
     join: bool,
     /// The caller's agent id.
     from: Option<String>,
+    /// The project asked for, by id or name.
+    project: Option<String>,
 }
 
 /// [`handle_create_members`], its steps timed.
@@ -2849,6 +2909,7 @@ async fn create_members(
         source,
         join,
         from: caller,
+        project,
     } = new;
     let task = task.as_str();
     let error = |why: String| Response::Error {
@@ -2860,10 +2921,20 @@ async fn create_members(
     if members.is_empty() {
         return error("no repository given".into());
     }
+    if join && project.is_some() {
+        return error("a task that is there is in its project already".into());
+    }
+    let project = (project.as_deref(), caller.as_deref());
     let worktrees = state.lock().await.worktrees.clone();
     let _held = worktrees.lock().await;
     phases.mark("lock_wait");
-    if let Err(why) = state.lock().await.can_create_members(task, join) {
+    let can_create = |state: &DaemonState| {
+        state.can_create_members(task, join)?;
+        // The one of the task that is joined.
+        let there = state.ledger.task(task).and_then(|t| t.project);
+        state.project_for(there.as_deref().or(project.0), project.1)
+    };
+    if let Err(why) = can_create(&*state.lock().await) {
         return error(why);
     }
 
@@ -2896,10 +2967,13 @@ async fn create_members(
     let mut state = state.lock().await;
     let by = state.sender_member(caller.as_deref());
     let by = by.as_deref();
-    let recorded = match state.can_create_members(task, join) {
+    let recorded = match can_create(&state) {
         Err(why) => Err(anyhow::anyhow!(why)),
-        Ok(()) if join => state.ledger.add_members_by(task, &members, by),
-        Ok(()) => state.ledger.create_task_by(task, &members, by),
+        Ok(_) if join => state.ledger.add_members_by(task, &members, by),
+        Ok(project) => {
+            let project = project.as_deref();
+            state.ledger.create_task_by(task, &members, by, project)
+        }
     };
     let info = match recorded {
         Ok(info) => info,
@@ -2937,7 +3011,7 @@ async fn create_members(
     }
     Response::Task {
         runs: state.ledger.runs(task),
-        task: info,
+        task: Box::new(info),
     }
 }
 
@@ -3372,7 +3446,7 @@ const WAIT_RECHECK: Duration = Duration::from_secs(1);
 
 impl DaemonState {
     /// The ids of the members (or chats) `targets` name (see
-    /// `Ledger::resolve_recipient`: a chat after everything else).
+    /// `Ledger::resolve_recipient`).
     fn resolve_members(&self, targets: &[String]) -> Result<Vec<String>, String> {
         if targets.is_empty() {
             return Err("no task member given".into());
@@ -4304,15 +4378,27 @@ impl DaemonState {
     }
 }
 
-async fn handle_create_chat(
-    state: &Arc<Mutex<DaemonState>>,
-    provider: Option<String>,
+struct NewChat {
     dir: PathBuf,
     name: Option<String>,
     session: Option<String>,
-) -> Response {
+    provider: String,
+    /// The project asked for, by id or name.
+    project: Option<String>,
+    /// The caller's agent id.
+    from: Option<String>,
+}
+
+async fn handle_create_chat(state: &Arc<Mutex<DaemonState>>, new: NewChat) -> Response {
+    let NewChat {
+        dir,
+        name,
+        session,
+        provider,
+        project,
+        from,
+    } = new;
     // Claude's or pi's files are read before the lock (as git runs).
-    let provider = provider.unwrap_or_else(tam_proto::default_provider);
     let agent = provider.clone();
     let given = session.clone();
     let checked = run_git(move || {
@@ -4333,10 +4419,13 @@ async fn handle_create_chat(
         }
     };
     let mut state = state.lock().await;
-    match state
-        .ledger
-        .create_chat(&dir, &provider, name.as_deref(), session.as_deref())
-    {
+    let project = match state.project_for(project.as_deref(), from.as_deref()) {
+        Ok(project) => project,
+        Err(message) => return Response::Error { message },
+    };
+    let (project, name, session) = (project.as_deref(), name.as_deref(), session.as_deref());
+    let ledger = &mut state.ledger;
+    match ledger.create_chat_in(project, &dir, &provider, name, session) {
         Ok(chat) => {
             let chat = match said {
                 Some(said) => state
@@ -4406,6 +4495,16 @@ async fn handle_close_chat(state: &Arc<Mutex<DaemonState>>, target: &str) -> Res
                 }
             }
         };
+        // The ledger refuses too, but only after its agent is stopped.
+        if let Some(project) = state.ledger.supervised_by(&id) {
+            return Response::Error {
+                message: format!(
+                    "this chat supervises project '{}': close the project first, or have another \
+                     chat supervise it",
+                    project.name
+                ),
+            };
+        }
         let (agent, closed) = state.close_chat(&id);
         let response = match closed {
             Ok((chat, runs)) => {
@@ -4661,7 +4760,8 @@ async fn handle_chat_history(
 
 impl DaemonState {
     /// The user answered what agent `agent_id` waited on (a permission, a
-    /// question): its task or chat wakes if snoozed, and a chat has a turn.
+    /// question): its task or chat wakes if snoozed, its project too, and a
+    /// chat has a turn.
     fn user_answered(&mut self, agent_id: &str) {
         self.wake_agent(agent_id, "answer");
         let chat = self.agents.get(agent_id).and_then(Agent::owner);
@@ -4781,7 +4881,7 @@ async fn handle_resolve_target(
     match state.ledger.resolve_recipient(caller.as_deref(), target) {
         Ok(Owner::Member(task, member)) => Response::Member {
             runs: state.ledger.runs_of(&member.id),
-            task,
+            task: Box::new(task),
             member: Box::new(member),
         },
         Ok(Owner::Chat(chat)) => Response::Chat {
@@ -4930,10 +5030,12 @@ fn shell_dir(dir: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
 
 /// Open a shell on a member's worktree, a main checkout or a directory,
 /// numbered in its place: the highest number open there plus one.
+/// `project`: the one asked for, and the caller's agent id.
 async fn handle_open_shell(
     state: &Arc<Mutex<DaemonState>>,
     on: tam_proto::ShellPlace,
     launch: crate::agent::Launch,
+    project: (Option<&str>, Option<&str>),
 ) -> Response {
     let error = |message: String| Response::Error {
         message: format!("cannot open a shell: {message}"),
@@ -4942,7 +5044,7 @@ async fn handle_open_shell(
         tam_proto::ShellPlace::Member(target) => {
             let state = state.lock().await;
             return match state.member_place(&target) {
-                Ok(place) => open_shell(state, place, launch),
+                Ok(place) => open_shell(state, place, launch, project),
                 Err(why) => error(why),
             };
         }
@@ -4961,12 +5063,12 @@ async fn handle_open_shell(
             };
             let state = state.lock().await;
             return match state.dir_place(dir, checkout) {
-                Ok(place) => open_shell(state, place, launch),
+                Ok(place) => open_shell(state, place, launch, project),
                 Err(why) => error(why),
             };
         }
     };
-    open_shell(state.lock().await, place, launch)
+    open_shell(state.lock().await, place, launch, project)
 }
 
 /// Open the shell, in one hold of the lock: its task cannot be claimed by a
@@ -4975,7 +5077,16 @@ fn open_shell(
     mut state: tokio::sync::MutexGuard<'_, DaemonState>,
     (place, dir, repo): (Place, PathBuf, Option<String>),
     mut launch: crate::agent::Launch,
+    (project, from): (Option<&str>, Option<&str>),
 ) -> Response {
+    let project = match state.project_for(project, from) {
+        Ok(project) => project,
+        Err(why) => {
+            return Response::Error {
+                message: format!("cannot open a shell: {why}"),
+            }
+        }
+    };
     // A shell that exited no longer holds its number.
     state.reap_shells();
     let number = shell::next_number(
@@ -4993,6 +5104,7 @@ fn open_shell(
         repo,
         number,
         seq,
+        project,
     };
     launch.member = match &opening.place {
         Place::Member(id) => Some(id.clone()),

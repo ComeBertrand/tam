@@ -984,7 +984,7 @@ pub struct PsProject {
 /// allow`): permission rules, as Claude Code's settings take them.
 #[derive(Serialize)]
 pub struct RulesView {
-    /// Those of its tasks: `{branch}` is the branch of the agent's worktree.
+    /// Those of its tasks: `{branch}` is the branch tam made for the task.
     pub tasks: Vec<String>,
     pub supervisor: Vec<String>,
 }

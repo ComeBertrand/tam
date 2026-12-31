@@ -11,9 +11,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use tam_proto::ProjectInfo;
-use tam_worktree::git;
+use tam_proto::{MemberInfo, ProjectInfo};
+use tam_worktree::{git, worktree};
 use tokio::sync::Mutex;
 use tracing::warn;
 
@@ -87,11 +88,11 @@ impl DaemonState {
 
 /// What the user lets the agent of `id` (a member or a chat) do without asking,
 /// for its start: the rules of its project. An agent may have made its task, on
-/// a branch it chose: those about that branch are left out for the repository's
-/// default one, where what goes is the user's to say, and for one whose name
-/// would allow more ([`project::rules_on`]).
+/// a branch it chose: the rules about that branch are left out when they would
+/// hold for another than the one tam made for it ([`another_branch`]), or for
+/// more than a branch ([`project::rules_on`]).
 pub(super) async fn rules(state: &Mutex<DaemonState>, id: &str) -> Vec<String> {
-    let (rules, member) = {
+    let (rules, branch) = {
         let state = state.lock().await;
         let Some(ProjectInfo {
             supervisor, rules, ..
@@ -100,7 +101,7 @@ pub(super) async fn rules(state: &Mutex<DaemonState>, id: &str) -> Vec<String> {
             return Vec::new();
         };
         match state.ledger.member(id) {
-            Some((_, member)) => (rules.tasks, member),
+            Some((_, member)) => (rules.tasks, member.branch),
             None if supervisor == id => return rules.supervisor,
             // Another chat has no branch of its own, nor work to push.
             None => return Vec::new(),
@@ -109,17 +110,60 @@ pub(super) async fn rules(state: &Mutex<DaemonState>, id: &str) -> Vec<String> {
     if !project::name_branch(&rules) {
         return rules;
     }
-    let dir = member.dir.clone();
-    let default = run_git(move || git::default_branch(&dir)).await;
-    let own = matches!(&default, Ok(default) if *default != member.branch);
-    let given = project::rules_on(own.then_some(&member.branch), &rules);
+    let another = another_branch(state, id).await;
+    let own = matches!(another, Ok(None));
+    let given = project::rules_on(own.then_some(&branch), &rules);
     if given.len() < rules.len() {
         warn!(
-            id = %id, branch = %member.branch, ?default,
+            id = %id, branch = %branch, ?another,
             "started without its project's rules about its branch"
         );
     }
     given
+}
+
+/// A repository of the task of member `id` where the branch named as the
+/// member's is not one that tam made for the task: it was there before (a
+/// release branch), or it is the default one, which it may be by now. What goes
+/// to such a branch is the user's to say. All of the task's repositories count:
+/// its agents go to each other's worktrees, and Claude takes a command that it
+/// is allowed in any of them.
+async fn another_branch(state: &Mutex<DaemonState>, id: &str) -> Result<Option<String>> {
+    let (branch, members) = {
+        let state = state.lock().await;
+        let member = state.ledger.member(id);
+        let (task, member) = member.with_context(|| format!("no task member '{id}'"))?;
+        let made = |m: MemberInfo| (state.ledger.has_new_branch(&m.id), m);
+        let members: Vec<_> = task.members.into_iter().map(made).collect();
+        (member.branch, members)
+    };
+    run_git(move || find_another(&branch, &members)).await
+}
+
+/// [`another_branch`], asked of git: `members` with whether tam made the branch
+/// of each.
+fn find_another(branch: &str, members: &[(bool, MemberInfo)]) -> Result<Option<String>> {
+    fn repo(member: &MemberInfo) -> &Path {
+        member.repo_root.as_deref().unwrap_or(&member.dir)
+    }
+    for (made, member) in members {
+        let repo_root = repo(member);
+        let is_another = if member.branch == branch {
+            !made || git::default_branch(repo_root)? == branch
+        } else {
+            // One that a member of the task is on is looked at with that one.
+            let taken = |(_, other): &(bool, MemberInfo)| {
+                other.branch == branch && worktree::same_path(repo(other), repo_root)
+            };
+            !members.iter().any(taken)
+                && (git::local_branch_exists(repo_root, branch)?
+                    || git::on_a_remote(repo_root, branch)?)
+        };
+        if is_another {
+            return Ok(Some(member.repo.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// What agent `id`'s permission request is answered, when it asks for nothing
@@ -131,14 +175,23 @@ pub(super) async fn granted(
     payload: Option<&Value>,
 ) -> Option<String> {
     let payload = payload.filter(|_| event == "PermissionRequest")?;
-    let access = {
+    let (access, owner, names_branch) = {
         let state = state.lock().await;
         let agent = state.agents.get(id)?;
         let owner = agent.owner()?;
-        provider::grants_access(agent.provider_name()).then(|| state.access(owner))?
+        let access = provider::grants_access(agent.provider_name()).then(|| state.access(owner))?;
+        let branch = state.ledger.member(owner).map(|(_, member)| member.branch);
+        let names = |branch: String| agent.rules().iter().any(|rule| rule.contains(&branch));
+        (access, owner.to_string(), branch.is_some_and(names))
     };
     // Outside the lock: it looks where the path leads on disk.
     let output = answer::granted(payload, &access)?;
+    // It has a rule about its branch from its start, which would hold too in a
+    // repository that joined its task since. Where that has such a branch from
+    // before, the user says whether the agent goes there.
+    if names_branch && !matches!(another_branch(state, &owner).await, Ok(None)) {
+        return None;
+    }
     let tool = payload.get("tool_name").and_then(Value::as_str);
     let given = json!({ "id": id, "tool": tool });
     state.lock().await.activity.record("access.given", given);

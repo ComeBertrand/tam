@@ -2914,7 +2914,7 @@ async fn handle_adopt_worktree(
             let members = std::slice::from_ref(&member);
             state
                 .ledger
-                .create_task_by(&name, members, None, project.as_deref())
+                .create_task_by(&name, members, &[], None, project.as_deref())
         }
     };
     let task = match added {
@@ -3087,16 +3087,20 @@ async fn create_members(
     };
     let observed = observe(members.iter().map(Recorded::from).collect()).await;
     phases.mark("observe");
+    let new = created.iter().filter(|c| c.added.new_branch);
+    let new: Vec<PathBuf> = new.map(|c| c.added.dir.clone()).collect();
 
     let mut state = state.lock().await;
     let by = state.sender_member(caller.as_deref());
     let by = by.as_deref();
     let recorded = match can_create(&state) {
         Err(why) => Err(anyhow::anyhow!(why)),
-        Ok(_) if join => state.ledger.add_members_by(task, &members, by),
+        Ok(_) if join => state.ledger.add_members_by(task, &members, &new, by),
         Ok(project) => {
             let project = project.as_deref();
-            state.ledger.create_task_by(task, &members, by, project)
+            state
+                .ledger
+                .create_task_by(task, &members, &new, by, project)
         }
     };
     let info = match recorded {

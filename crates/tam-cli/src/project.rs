@@ -616,6 +616,13 @@ fn allowed(project: &ProjectInfo, supervisor: bool) -> Vec<String> {
         "Project '{name}' lets {who} do this without asking you, {each}:"
     )];
     lines.extend(rules.iter().map(|rule| format!("  {rule}")));
+    if rules.iter().any(|rule| rule.contains("{branch}")) {
+        lines.push(
+            "{branch} is the branch tam made for the task: where there was one of that name \
+             before, its agents still ask you."
+                .into(),
+        );
+    }
     lines
 }
 
@@ -766,6 +773,17 @@ mod tests {
                 "  Bash(gh pr merge *)",
             ]
         );
+        let lines = allowed(&ready.info, false);
+        assert_eq!(lines[1], "  Bash(git push origin {branch})");
+        assert_eq!(
+            lines[3..],
+            [
+                "{branch} is the branch tam made for the task: where there was one of that name \
+              before, its agents still ask you."
+            ]
+        );
+        ready.info.rules.tasks.remove(0);
+        assert_eq!(allowed(&ready.info, false)[1..], ["  WebSearch"]);
         assert_eq!(
             allowed(&project.info, false),
             [

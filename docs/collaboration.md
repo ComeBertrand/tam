@@ -80,7 +80,7 @@ The members of a task work from one brief: the reference you give with `tam new 
 
 An agent can also read the other members' worktrees without asking, but not edit them. For Claude Code, tam adds them to the session's directories with a rule denying edits there, which covers Claude's file tools and the file commands it recognises in shell commands, not every program a command may run. For [pi](pi.md), tam's extension refuses pi's `edit` and `write` tools there; its bash still writes. The agent that supervises a [project](projects.md) reads the worktrees of all its tasks in the same way.
 
-A worktree that came after the agent started (a member joined its task, a task its project) is readable at once too: when Claude asks to read a file there, tam answers itself, for the rest of the session. Edits there are refused from then on; an agent that asks nothing (Claude in auto mode, pi) is refused them from its next start.
+A worktree that came after the agent started (a member joined its task, a task its project) is readable at once too: when Claude asks to read a file there, tam answers itself, for the rest of the session (it leaves the answer to you in [one case](projects.md#what-its-agents-do-without-asking): an agent allowed to push its own branch, and a repository that had a branch of that name before). Edits there are refused from then on; an agent that asks nothing (Claude in auto mode, pi) is refused them from its next start.
 
 A rule of yours that has Claude ask before it reads some files still has it ask you, but for the first request in a worktree that came later: tam cannot tell that one from any other, and answers it.
 

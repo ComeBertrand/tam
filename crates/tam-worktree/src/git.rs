@@ -198,6 +198,13 @@ pub fn remote_branch_exists(dir: &Path, name: &str) -> Result<bool> {
     Ok(result.is_ok())
 }
 
+/// Whether a remote, `origin` or another, has a branch `name`, as of the last
+/// fetch.
+pub fn on_a_remote(dir: &Path, name: &str) -> Result<bool> {
+    let refs = format!("refs/remotes/*/{name}");
+    Ok(!git(dir, &["for-each-ref", "--count=1", &refs])?.is_empty())
+}
+
 /// Detect the default branch via origin/HEAD, falling back to main then master.
 pub fn default_branch(dir: &Path) -> Result<String> {
     // Try origin/HEAD

@@ -161,7 +161,8 @@ pub enum ProjectCommand {
         name: String,
 
         /// A rule, in quotes: 'Bash(gh pr create *)'. {branch} in it is the
-        /// branch of the agent's own worktree: 'Bash(git push origin {branch})'
+        /// branch tam made for the agent's task: 'Bash(git push origin
+        /// {branch})'. Not given where there was one of that name before
         #[arg(value_name = "RULE", required = true)]
         rules: Vec<String>,
 

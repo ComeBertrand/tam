@@ -611,7 +611,7 @@ mod tests {
         let id = Some(project.id.as_str());
         let new = [member("api", "form")];
         let form = ledger
-            .create_task_by("form", &new, Some(&lead), id)
+            .create_task_by("form", &new, &[], Some(&lead), id)
             .unwrap();
         assert_eq!(form.project.as_deref(), id);
         let moved = ledger.place_in_project(id, &[task("alone"), task("form"), task("alone")]);
@@ -786,7 +786,7 @@ mod tests {
             .unwrap();
         let new = [member("api", "form")];
         let id = Some(project.id.as_str());
-        ledger.create_task_by("form", &new, None, id).unwrap();
+        ledger.create_task_by("form", &new, &[], None, id).unwrap();
         ledger
             .create_task("alone", &[member("api", "alone")])
             .unwrap();
@@ -912,7 +912,9 @@ mod tests {
         let id = Some(project.id.as_str());
         let of = |ledger: &Ledger, name: &str| ledger.task(name).unwrap().project;
         let members = [member("api", "form"), member("web", "form")];
-        let form = ledger.create_task_by("form", &members, None, id).unwrap();
+        let form = ledger
+            .create_task_by("form", &members, &[], None, id)
+            .unwrap();
         ledger.split_member(&form.members[1].id, "page").unwrap();
         assert_eq!(of(&ledger, "page").as_deref(), id);
         ledger

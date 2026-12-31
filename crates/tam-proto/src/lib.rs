@@ -514,8 +514,9 @@ pub struct ProjectInfo {
 /// given to Claude agents when they start.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRules {
-    /// For the agents of its tasks; `{branch}` in one is the branch of the
-    /// agent's worktree.
+    /// For the agents of its tasks; `{branch}` in one is the branch tam made
+    /// for the task. They do not have it when a repository of the task had one
+    /// of that name before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<String>,
     /// For the agent that supervises it, which has none of the others.

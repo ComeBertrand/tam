@@ -555,7 +555,7 @@ mod tests {
             };
             let name = format!("fix-{i}");
             let task = ledger
-                .create_task_by(&name, &[new], Some(&id), None)
+                .create_task_by(&name, &[new], &[], Some(&id), None)
                 .unwrap();
             ids.push(task.members[0].id.clone());
         }
@@ -581,7 +581,7 @@ mod tests {
             dir: "/w/api--sub".into(),
         };
         ledger
-            .create_task_by("sub", &[new], Some(&ids[0]), None)
+            .create_task_by("sub", &[new], &[], Some(&ids[0]), None)
             .unwrap();
         let note = session_note(&ledger, &ids[0], &TaskAccess::default()).unwrap();
         let sub = "worktree /w/api--sub\ntam tells you how they go";

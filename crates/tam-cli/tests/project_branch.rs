@@ -65,7 +65,9 @@ async fn a_projects_branch_and_rules_from_the_command_line() {
     assert_eq!(
         env.ok(&pushes).await,
         "Project 'checkout' lets the agents of its tasks do this without asking you, each from \
-         its next start:\n  Bash(git push origin {branch})\n  Bash(gh pr create *)\n"
+         its next start:\n  Bash(git push origin {branch})\n  Bash(gh pr create *)\n{branch} is the \
+         branch tam made for the task: where there was one of that name before, its agents still \
+         ask you.\n"
     );
     let merge = ["--supervisor", "Bash(gh pr merge *)", "--json"];
     let (code, doc) = env.json(&[&allow[..], &merge].concat()).await;

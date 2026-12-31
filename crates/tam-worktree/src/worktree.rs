@@ -42,6 +42,9 @@ pub struct Added {
     /// The local branch did not exist before: it was created with the
     /// worktree (from a remote branch, or a start point).
     pub branch_created: bool,
+    /// There was none of that name here, nor on any remote as of the last
+    /// fetch.
+    pub new_branch: bool,
 }
 
 /// Why [`add`] failed.
@@ -187,6 +190,8 @@ pub fn add(repo: &Path, dir: &Path, branch: &str, start: Start<'_>) -> Result<Ad
         dir: dir.to_path_buf(),
         branch: branch.to_string(),
         branch_created: checkout != Checkout::Local,
+        new_branch: matches!(checkout, Checkout::New(_))
+            && !git::on_a_remote(repo, branch).unwrap_or(true),
     };
     let result = match &checkout {
         Checkout::Local | Checkout::Remote => git::worktree_add(repo, dir, branch),
@@ -1039,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn test_add_tells_whether_it_created_the_branch() {
+    fn test_add_tells_whether_it_created_the_branch_and_whether_it_is_new() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
@@ -1058,10 +1063,10 @@ mod tests {
         );
 
         let new = add(&repo, &tmp.path().join("wt/new"), "new", Start::Default).unwrap();
-        assert!(new.branch_created);
+        assert!(new.branch_created && new.new_branch);
         assert!(new.dir.join("README.md").exists());
         let old = add(&repo, &tmp.path().join("wt/old"), "old", Start::Default).unwrap();
-        assert!(!old.branch_created);
+        assert!(!old.branch_created && !old.new_branch);
         let from = add(
             &repo,
             &tmp.path().join("wt/from"),
@@ -1069,7 +1074,7 @@ mod tests {
             Start::Ref("old"),
         )
         .unwrap();
-        assert!(from.branch_created);
+        assert!(from.branch_created && from.new_branch);
         let tracking = add(
             &clone,
             &tmp.path().join("wt/r"),
@@ -1077,8 +1082,19 @@ mod tests {
             Start::Default,
         )
         .unwrap();
-        assert!(tracking.branch_created);
+        assert!(tracking.branch_created && !tracking.new_branch);
         assert!(branch_exists(&clone, "remote-only"));
+
+        // One of another remote's too, by its whole name.
+        for there in ["fork/theirs", "fork/fix/mine"] {
+            let there = format!("refs/remotes/{there}");
+            git_cmd(&clone, &["update-ref", &there, "HEAD"]);
+        }
+        for (branch, is_new) in [("theirs", false), ("mine", true)] {
+            let added = add(&clone, &tmp.path().join(branch), branch, Start::Default).unwrap();
+            assert!(added.branch_created);
+            assert_eq!(added.new_branch, is_new, "{branch}");
+        }
     }
 
     #[test]

@@ -276,9 +276,9 @@ pub fn name_branch(rules: &[String]) -> bool {
     rules.iter().any(|rule| rule.contains(BRANCH))
 }
 
-/// The rules of a project's tasks for the agent of a worktree on `branch`;
-/// `None`: without those about its branch, as for one whose name could be read
-/// as something else there.
+/// The rules of a project's tasks for the agent of a worktree whose branch is
+/// `branch`, which tam made for it; `None`: without those about its branch, as
+/// for one whose name could be read as something else there.
 pub fn rules_on(branch: Option<&String>, rules: &[String]) -> Vec<String> {
     let branch = branch.filter(|name| is_plain(name));
     let rules = rules.iter();
@@ -436,12 +436,25 @@ pub fn branch_note(project: &ProjectInfo) -> String {
     )
 }
 
+/// `text`, with what `{branch}` stands for when it names a rule about it, for
+/// the one that supervises: it names the tasks, and so their branches.
+fn explained(mut text: String) -> String {
+    if text.contains(BRANCH) {
+        text.push_str(
+            " {branch} stands for the branch tam made for the task: when one of its repositories \
+             had a branch of that name before, its agents are not given that rule, and ask the \
+             user.",
+        );
+    }
+    text
+}
+
 /// What the project's agents may do without asking the user, for the one that
 /// supervises it, which was given `own` as it started.
 fn rules_note(project: &ProjectInfo, own: &[String]) -> String {
     let name = &project.name;
     let tasks = listed(&project.rules.tasks);
-    match (tasks.is_empty(), own.is_empty()) {
+    explained(match (tasks.is_empty(), own.is_empty()) {
         (true, true) => format!(
             "What its agents need to do without asking the user each time, such as pushing their \
              branch, only the user allows, once for the project: when the plan needs it, give them \
@@ -462,7 +475,7 @@ fn rules_note(project: &ProjectInfo, own: &[String]) -> String {
              Only they change it (tam project allow).",
             listed(own)
         ),
-    }
+    })
 }
 
 /// Rules in a sentence, as many as fit.
@@ -486,12 +499,12 @@ pub fn rules_changed(project: &ProjectInfo) -> String {
         true => format!("{who}: nothing"),
         false => format!("{who}: {}", listed(rules)),
     };
-    format!(
+    explained(format!(
         "The user changed what the project's agents may do without asking them. {}. {}. An agent \
          gets it when it starts: tam stop <task>, then tam run <task>, which resumes its session.",
         say("Those of its tasks", &project.rules.tasks),
         say("You", &project.rules.supervisor),
-    )
+    ))
 }
 
 /// What is in project `name`: its lines, as many as fit, and how many more.
@@ -817,7 +830,8 @@ mod tests {
         assert!(note.contains("The project's branch is goal, in each repository"));
         assert!(note.contains("it targets goal; CI passed on its last commit"));
         let allowed = "The user lets the agents of its tasks do this without asking: Bash(git \
-                       push origin {branch}). Only they change it (tam project allow).";
+                       push origin {branch}). Only they change it (tam project allow). {branch} \
+                       stands for the branch tam made for the task: when one of its repositories";
         assert!(note.contains(allowed), "{note}");
         let merge = ["Bash(gh pr merge *)".to_string()];
         assert!(lead(&project, &merge).contains(". And you: Bash(gh pr merge *). Only they"));
@@ -825,8 +839,17 @@ mod tests {
             rules_changed(&project),
             "The user changed what the project's agents may do without asking them. Those of its \
              tasks: Bash(git push origin {branch}). You: nothing. An agent gets it when it starts: \
-             tam stop <task>, then tam run <task>, which resumes its session."
+             tam stop <task>, then tam run <task>, which resumes its session. {branch} stands for \
+             the branch tam made for the task: when one of its repositories had a branch of that \
+             name before, its agents are not given that rule, and ask the user."
         );
+        project.rules.tasks = vec!["WebSearch".into()];
+        for text in [lead(&project, &merge), rules_changed(&project)] {
+            assert!(
+                text.contains("WebSearch") && !text.contains(BRANCH),
+                "{text}"
+            );
+        }
     }
 
     #[test]

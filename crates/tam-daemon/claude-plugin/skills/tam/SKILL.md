@@ -109,8 +109,9 @@ tam project set <name> --branch <branch>
 ```
 
 What its agents may do without asking (push their branch, open a pull request) is the
-user's to allow, once for the project. No agent can: suggest the command to the user,
-`{branch}` being each agent's own branch.
+user's to allow, once for the project. No agent can: suggest the command to the user.
+`{branch}` is the branch tam made for the task: when one of its repositories had a branch
+of that name before, its agents do not get that rule, and ask the user.
 
 ```bash
 tam project allow <name> 'Bash(git push origin {branch})' 'Bash(gh pr create *)'

@@ -814,6 +814,23 @@ async fn settings(world: &World, id: &str) -> Value {
     panic!("no settings of {id}");
 }
 
+/// Claude's request for a file outside the directories of its session.
+fn asks(tool: &str, path: PathBuf) -> Value {
+    json!({ "tool_name": tool, "tool_input": { "file_path": path }, "permission_suggestions":
+        [{ "type": "addDirectories", "directories": ["/d"], "destination": "session" }] })
+}
+
+/// The hook of a permission request of agent `id`.
+fn asked_by(id: &str, mut payload: Value) -> Request {
+    payload["hook_event_name"] = "PermissionRequest".into();
+    Request::HookEvent {
+        agent_id: id.into(),
+        event: "PermissionRequest".into(),
+        payload: Some(payload),
+        env: Default::default(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn it_reads_all_of_the_project_and_writes_its_file() {
     let world = world().await;
@@ -847,19 +864,6 @@ async fn it_reads_all_of_the_project_and_writes_its_file() {
 
     // The one that supervises was started before: what it asks for is given
     // as it asks, with the rest. Nobody is told that it waits.
-    let asks = |tool: &str, path: PathBuf| {
-        json!({ "tool_name": tool, "tool_input": { "file_path": path }, "permission_suggestions":
-            [{ "type": "addDirectories", "directories": ["/d"], "destination": "session" }] })
-    };
-    let asked_by = |id: &str, mut payload: Value| {
-        payload["hook_event_name"] = "PermissionRequest".into();
-        Request::HookEvent {
-            agent_id: id.into(),
-            event: "PermissionRequest".into(),
-            payload: Some(payload),
-            env: Default::default(),
-        }
-    };
     let request = |payload: Value| asked_by(lead, payload);
     conn.hook(lead, "UserPromptSubmit", json!({ "prompt": "go" }))
         .await;
@@ -1311,11 +1315,125 @@ async fn its_agents_do_what_the_user_lets_them() {
     let allowed = again(&mut conn, &page.id).await;
     assert_eq!(allowed, json!(["Bash(git push origin page)"]));
 
-    // Not to push the default branch, wherever the main checkout is, nor by
-    // another name.
+    // Not to push the default branch by another name.
     git(&api, &["checkout", "-q", "-b", "elsewhere"]);
     for trunk in ["main", "+main", "heads/main"] {
         let trunk = world.new_task(&mut conn, Some(lead), &api, trunk).await;
         assert_eq!(again(&mut conn, &trunk.id).await, Value::Null);
     }
+}
+
+/// What the agent of `id`, started now, may do without asking.
+async fn allowed(world: &World, conn: &mut Conn, id: &str) -> Value {
+    world.run(conn, id).await;
+    settings(world, id).await["allow"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_agents_push_only_the_branches_tam_made_for_them() {
+    let world = world().await;
+    writes_its_settings(&world);
+    let mut conn = world.conn().await;
+    let (api, project) = supervised(&world, &mut conn).await;
+    let lead = project.supervisor.as_str();
+    let push = "Bash(git push origin {branch})";
+    let rules = ProjectChange::Rules {
+        rules: vec![push.into(), "WebSearch".into()],
+        supervisor: false,
+        off: false,
+    };
+    change(&mut conn, rules, None).await;
+    let on = |branch: &str| json!([push.replace("{branch}", branch), "WebSearch"]);
+    let without = json!(["WebSearch"]);
+
+    // One made again on the branch the first left.
+    for given in [on("form"), without.clone()] {
+        let form = world.new_task(&mut conn, Some(lead), &api, "form").await;
+        assert_eq!(allowed(&world, &mut conn, &form.id).await, given);
+        let dropped = conn.request(&drop_task("form", false, None)).await;
+        assert!(matches!(dropped, Response::Dropped { .. }), "{dropped:?}");
+    }
+
+    // Branches that were there: on origin alone, though tam makes the local
+    // one, then here.
+    let origin = world.root.join("origin.git");
+    git(&world.root, &["init", "-q", "--bare", "origin.git"]);
+    git(&api, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&api, &["push", "-q", "origin", "main", "main:v1"]);
+    git(&api, &["branch", "v2"]);
+    assert_eq!(git(&api, &["branch", "--list", "v1"]), "");
+    for branch in ["v1", "v2"] {
+        let task = world.new_task(&mut conn, Some(lead), &api, branch).await;
+        let rules = allowed(&world, &mut conn, &task.id).await;
+        assert_eq!(rules, without, "{branch}");
+        let start = json!({ "source": "compact" });
+        let note = conn.hook(&task.id, "SessionStart", start).await.unwrap();
+        assert!(note.contains("typed as it is here: WebSearch."), "{note}");
+    }
+
+    // An agent goes to the other worktrees of its task, where the command it is
+    // allowed would push the branch of that repository.
+    let web = world.repo("web");
+    let both = world.new_task(&mut conn, Some(lead), &api, "both").await;
+    for (name, given) in [("v2", &without), ("both", &on("both"))] {
+        let joins = world.create(Some(lead), &web, name, true);
+        let joined = conn.task(&joins).await.members[1].id.clone();
+        let rules = allowed(&world, &mut conn, &joined).await;
+        assert_eq!(&rules, given, "{name}");
+    }
+    assert_eq!(allowed(&world, &mut conn, &both.id).await, on("both"));
+
+    // A worktree tam did not make.
+    let adopted = |repo: &Path, branch: &str, join: Option<&str>| {
+        let dir = world.root.join("w").join(branch);
+        let add = ["worktree", "add", "-q", "-b", branch, dir.to_str().unwrap()];
+        git(repo, &add);
+        Request::AdoptWorktree {
+            dir,
+            name: None,
+            join: join.map(String::from),
+            from: Some(lead.into()),
+        }
+    };
+    let mine = conn.task(&adopted(&api, "mine", None)).await;
+    let mine = mine.members[0].id.clone();
+    assert_eq!(allowed(&world, &mut conn, &mine).await, without);
+
+    // The other worktree may be on another branch: what counts is whether its
+    // repository, if it is another one, has one of that name, here or on a
+    // remote.
+    let linked = world.root.join("linked");
+    std::os::unix::fs::symlink(&api, &linked).unwrap();
+    git(&web, &["branch", "in-web"]);
+    let there = "refs/remotes/origin/on-origin";
+    git(&web, &["update-ref", there, "HEAD"]);
+    for (repo, name, given) in [
+        (&web, "in-web", &without),
+        (&web, "on-origin", &without),
+        (&api, "in-api", &on("in-api")),
+    ] {
+        let task = world.new_task(&mut conn, Some(lead), &linked, name).await;
+        let beside = format!("beside-{name}");
+        conn.task(&adopted(repo, &beside, Some(name))).await;
+        let rules = allowed(&world, &mut conn, &task.id).await;
+        assert_eq!(&rules, given, "{name}");
+    }
+
+    // One that joins while an agent with the rule runs: tam lets it read there
+    // unless the rule would hold for a branch that was there.
+    git(&web, &["branch", "late"]);
+    for (name, reads) in [("late", false), ("later", true)] {
+        let runs = world.new_task(&mut conn, Some(lead), &api, name).await;
+        assert_eq!(allowed(&world, &mut conn, &runs.id).await, on(name));
+        let joins = world.create(Some(lead), &web, name, true);
+        let there = conn.task(&joins).await.members[1].dir.join("a.rs");
+        let asked = conn.request(&asked_by(&runs.id, asks("Read", there))).await;
+        let given = matches!(asked, Response::HookOutput { .. });
+        assert_eq!(given, reads, "{name}: {asked:?}");
+    }
+
+    // One tam made that is the default branch by now.
+    git(&web, &["branch", "-m", "main", "master"]);
+    let trunk = world.new_task(&mut conn, Some(lead), &web, "main").await;
+    assert_eq!(allowed(&world, &mut conn, &trunk.id).await, without);
 }

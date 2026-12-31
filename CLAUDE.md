@@ -925,7 +925,8 @@ adopt). `tam-cli` depends on all three.
   local one is strictly behind that or missing, else for the local one
   (`worktree::branch_start`, #113; `--no-track`; diverged: `check_new` says so,
   in `Response::Task.notes`, which the client prints); it
-  reports whether it created the branch, and what git leaves when it fails: the worktree on a failing
+  reports whether it created the branch, whether that one is new (`Added::new_branch`: none of that name
+  here nor on a remote), and what git leaves when it fails: the worktree on a failing
   `post-checkout` hook, the branch alone when the directory cannot be
   created). A failure, or a ledger write that fails (a drop may
   claim a joined task meanwhile: checked again), undoes what was created
@@ -1618,14 +1619,26 @@ adopt). `tam-cli` depends on all three.
   other chats, and pi, get none. `project::rule` takes what Claude reads as one
   (it skips any other by itself, and says so on that agent's screen alone; the
   hooks of the same `--settings` stay). `{branch}` is the member's recorded
-  branch (`rules_on`). An agent may make a task on a branch it names, so a rule
-  with it is left out for one on the default branch, or on one whose name could
-  mean something else in a command (`is_plain`: `+main`, `heads/main`, `a;b`);
-  in a supervisor's list it is refused: that agent sets the project's branch, so
-  it would widen what it may do. Given at a start (`access::rules`, before the
-  lock: git says which branch is the default one) and kept with the agent
-  (`Agent::rules`): what a note says it may do is what it was started with,
-  never what changed since.
+  branch (`rules_on`). An agent may make a task on a branch it names, a release
+  one too, so a rule with it is only given for a branch that tam made with the
+  worktree (`MemberAdded.new_branch`, `Ledger::has_new_branch`: the daemon's word,
+  never in a request; absent, so no, for a worktree adopted or recorded by an
+  older tam). It has to hold in each repository of the task
+  (`access::another_branch`): its agents have each other's worktrees in their
+  sessions, and Claude (2.1.358) takes an allowed command after a `cd` there in an
+  earlier call (a `cd` out of the session's directories is refused, in auto mode
+  undone). So when a repository that has a branch of that name from before joins the
+  task of an agent started with such a rule, `access::granted` leaves it to the user
+  whether that agent goes there. Known limits: a clone or a submodule inside a
+  worktree, and that user's yes for the session, to a question that names the file
+  alone.
+  It is left out too for the default branch, which one tam made may be by now, and
+  for one whose name could mean something else in a command (`is_plain`: `+main`,
+  `heads/main`, `a;b`); in a supervisor's list it is refused: that agent sets the
+  project's branch, so it would widen what it may do. Given at a start
+  (`access::rules`, before the lock: git says which branch is the default one) and
+  kept with the agent (`Agent::rules`): what a note says it may do is what it was
+  started with, never what changed since.
 - **Projects in the dashboard (#116)** — `tui/projects.rs`. `App::projects`, from
   `ListProjects` at start, then the events. The list shows one view at a time:
   `App::project` is the open one's id, `None` the main view.
@@ -2018,7 +2031,9 @@ cargo test
   that run, its shells, its file and what it reads; its branch: whose tasks start
   from it and where, a repository without it, the remote's copy ahead or
   diverged, who is told; its rules: refused, given at the next start, to whom,
-  what the notes say meanwhile), the CLI's `peers.rs`,
+  on which branches, in each repository of the task and one that joins later, what
+  the notes say meanwhile), `ledger.rs` (a branch tam made: kept across
+  compaction, a merge and a split), the CLI's `peers.rs`,
   `ask.rs` and `tests/supervisor.rs` (the real `tam` as its agent), `ui.rs` and
   `task.rs` (what waits for it), `tests/project_branch.rs` (`set --branch`,
   `allow`, what `show` and `ps` say of them), `tui/branch.rs` and
